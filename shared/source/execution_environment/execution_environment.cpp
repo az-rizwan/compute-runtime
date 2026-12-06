@@ -10,6 +10,7 @@
 #include "shared/source/built_ins/built_ins.h"
 #include "shared/source/built_ins/sip.h"
 #include "shared/source/debug_settings/debug_settings_manager.h"
+#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/direct_submission/direct_submission_controller.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/affinity_mask.h"
@@ -119,14 +120,13 @@ void ExecutionEnvironment::calculateMaxOsContextCount() {
         auto osContextCount = static_cast<uint32_t>(engineInstances.size());
         auto subDevicesCount = GfxCoreHelper::getSubDevicesCount(hwInfo);
         bool hasRootCsr = subDevicesCount > 1;
+        const bool lowPriorityContextGroupSupported = rootDeviceEnvironment->isLowPriorityContextGroupSupported();
 
-        uint32_t numRegularEngines = 0;
-        uint32_t numHpEngines = 0;
+        uint32_t numContextGroupEngines = 0;
         for (const auto &engine : engineInstances) {
-            if (engine.second == EngineUsage::regular) {
-                numRegularEngines++;
-            } else if (engine.second == EngineUsage::highPriority) {
-                numHpEngines++;
+            const bool lowPriorityContextGroupEngine = engine.second == EngineUsage::lowPriority && lowPriorityContextGroupSupported;
+            if (engine.second == EngineUsage::regular || engine.second == EngineUsage::highPriority || lowPriorityContextGroupEngine) {
+                numContextGroupEngines++;
             }
         }
 
@@ -134,18 +134,30 @@ void ExecutionEnvironment::calculateMaxOsContextCount() {
         uint32_t numSecondaryContexts = 0;
         if (gfxCoreHelper.areSecondaryContextsSupported()) {
 
-            auto groupCount = gfxCoreHelper.getContextGroupContextsCount();
-            if (rootDeviceEnvironment->osInterface && rootDeviceEnvironment->osInterface->getAggregatedProcessCount() > 1) {
-                groupCount = std::max(groupCount / rootDeviceEnvironment->osInterface->getAggregatedProcessCount(), 2u);
-            }
-            numSecondaryContexts += numRegularEngines * groupCount;
-            numSecondaryContexts += numHpEngines * groupCount;
-            osContextCount -= (numRegularEngines + numHpEngines);
+            auto groupCount = rootDeviceEnvironment->getContextGroupContextsCountForAggregatedProcesses();
+            numSecondaryContexts += numContextGroupEngines * groupCount;
+            osContextCount -= numContextGroupEngines;
 
-            numRootContexts *= groupCount;
+            uint32_t rootContextGroupsCount = 1;
+            if (hasRootCsr && rootDeviceEnvironment->isRootLowPriorityContextGroupSupported(rootDeviceEnvironment->getRootDeviceBitfield())) {
+                rootContextGroupsCount++;
+            }
+            numRootContexts *= rootContextGroupsCount * groupCount;
         }
 
         MemoryManager::maxOsContextCount += (numSecondaryContexts + osContextCount) * subDevicesCount + numRootContexts;
+    }
+}
+
+void ExecutionEnvironment::registerDirectSubmission(CommandStreamReceiver &csr) {
+    if (auto controller = initializeDirectSubmissionController()) {
+        controller->registerDirectSubmission(&csr);
+    }
+}
+
+void ExecutionEnvironment::unregisterDirectSubmission(CommandStreamReceiver &csr) {
+    if (directSubmissionController) {
+        directSubmissionController->unregisterDirectSubmission(&csr);
     }
 }
 
@@ -171,7 +183,7 @@ DirectSubmissionController *ExecutionEnvironment::initializeDirectSubmissionCont
 
 void ExecutionEnvironment::initializeUnifiedMemoryReuseCleaner(bool isAnyDirectSubmissionLightEnabled) {
     std::lock_guard<std::mutex> lock(initializeUnifiedMemoryReuseCleanerMutex);
-    auto initializeUnifiedMemoryReuseCleaner = UnifiedMemoryReuseCleaner::isSupported() && !isAnyDirectSubmissionLightEnabled;
+    auto initializeUnifiedMemoryReuseCleaner = UnifiedMemoryReuseCleaner::isSupported();
 
     if (debugManager.flags.ExperimentalUSMAllocationReuseCleaner.get() != -1) {
         initializeUnifiedMemoryReuseCleaner = debugManager.flags.ExperimentalUSMAllocationReuseCleaner.get() == 1;
@@ -245,6 +257,16 @@ bool ExecutionEnvironment::getSubDeviceHierarchy(uint32_t index, std::tuple<uint
     }
 }
 
+static bool parseAffinityMaskIndex(const std::string &value, uint32_t &index) {
+    char *endPtr = nullptr;
+    auto parsedValue = std::strtoull(value.c_str(), &endPtr, 0);
+    if (endPtr == value.c_str() || parsedValue > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    index = static_cast<uint32_t>(parsedValue);
+    return true;
+}
+
 void ExecutionEnvironment::parseAffinityMask() {
     const auto &affinityMaskString = debugManager.flags.ZE_AFFINITY_MASK.get();
 
@@ -287,7 +309,14 @@ void ExecutionEnvironment::parseAffinityMask() {
     uint32_t deviceIndex = 0;
     for (const auto &entry : affinityMaskEntries) {
         auto subEntries = StringHelpers::split(entry, ".");
-        uint32_t entryIndex = StringHelpers::toUint32t(subEntries[0]);
+        uint32_t entryIndex = 0u;
+        uint32_t subDeviceIndex = 0u;
+        if (subEntries.empty() || subEntries.size() > 2 ||
+            !parseAffinityMaskIndex(subEntries[0], entryIndex) ||
+            (subEntries.size() == 2 && !parseAffinityMaskIndex(subEntries[1], subDeviceIndex))) {
+            PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "Error: Invalid ZE_AFFINITY_MASK format - %s\n", entry.c_str());
+            continue;
+        }
 
         if (entryIndex >= numDevices) {
             continue;
@@ -311,16 +340,10 @@ void ExecutionEnvironment::parseAffinityMask() {
             auto subDevicesCount = GfxCoreHelper::getSubDevicesCount(hwInfo);
 
             if (subEntries.size() > 1) {
-                uint32_t subDeviceIndex = StringHelpers::toUint32t(subEntries[1]);
-
                 if (subDeviceIndex < subDevicesCount) {
-                    if (subEntries.size() == 2) {
-                        // Store the Physical Hierarchy for this SubDevice mapped to the Device Index passed to the user.
-                        mapOfSubDeviceIndices[entryIndex] = std::make_tuple(entryIndex, subDeviceIndex, subDevicesCount);
-                        affinityMaskHelper[entryIndex].enableGenericSubDevice(subDeviceIndex); // Mask: X.Y
-                    } else {
-                        UNRECOVERABLE_IF(subEntries.size() != 3);
-                    }
+                    // Store the Physical Hierarchy for this SubDevice mapped to the Device Index passed to the user.
+                    mapOfSubDeviceIndices[entryIndex] = std::make_tuple(entryIndex, subDeviceIndex, subDevicesCount);
+                    affinityMaskHelper[entryIndex].enableGenericSubDevice(subDeviceIndex); // Mask: X.Y
                 }
             } else {
                 affinityMaskHelper[entryIndex].enableAllGenericSubDevices(subDevicesCount); // Mask: X
@@ -338,6 +361,12 @@ void ExecutionEnvironment::parseAffinityMask() {
         filteredEnvironments.emplace_back(rootDeviceEnvironments[i].release());
     }
 
+    // Peer access is evaluated only within a product family, so hidden devices of other families cannot import allocations.
+    rootDevicesHiddenByAffinityMask = std::any_of(rootDeviceEnvironments.begin(), rootDeviceEnvironments.end(), [&filteredEnvironments](const auto &hiddenEnvironment) {
+        return hiddenEnvironment && std::any_of(filteredEnvironments.begin(), filteredEnvironments.end(), [&hiddenEnvironment](const auto &keptEnvironment) {
+                   return hiddenEnvironment->getHardwareInfo()->platform.eProductFamily == keptEnvironment->getHardwareInfo()->platform.eProductFamily;
+               });
+    });
     rootDeviceEnvironments.swap(filteredEnvironments);
 }
 

@@ -6,6 +6,8 @@
 
 project(ocloc_tests)
 
+RESTORE_LEO_PLATFORMS()
+
 set(IGDRCL_SRCS_cloc
     ${OCLOC_DIRECTORY}/source/offline_compiler.cpp
     ${OCLOC_DIRECTORY}/source/offline_linker.cpp
@@ -102,14 +104,20 @@ set(IGDRCL_SRCS_offline_compiler_tests
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/memory_management.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/memory_management.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/file_io.cpp
-    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/test_files.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture.h
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture_os.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/signal_utils.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/signal_utils_common.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/ult_output_guard.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/create_directory.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/debug_settings_reader_creator.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/mock_io_functions.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/test_macros/test_excludes.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/test_macros/test_matcher_registry.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/custom_event_listener.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/ult_main_helpers.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/ult_main_helpers.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/virtual_file_system_listener.cpp
     ${IGDRCL_SRCS_cloc}
     ${IGDRCL_SRCS_offline_compiler_mock}
@@ -123,6 +131,8 @@ if(WIN32)
   list(APPEND IGDRCL_SRCS_offline_compiler_tests
        ${NEO_SHARED_DIRECTORY}/os_interface/windows/os_thread_win.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/signal_utils.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/stream_capture_windows.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/ult_output_guard_windows.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/sys_calls.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/windows/ocloc_supported_devices_helper_windows_tests.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/windows/ocloc_api_windows_tests.cpp
@@ -137,6 +147,8 @@ else()
        ${NEO_SHARED_DIRECTORY}/os_interface/linux/os_thread_linux.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/sys_calls_linux_ult.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/signal_utils.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/stream_capture_linux.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/ult_output_guard_linux.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/linux/ocloc_supported_devices_helper_linux_tests.cpp
        ${CMAKE_CURRENT_SOURCE_DIR}/linux/ocloc_api_linux_tests.cpp
   )

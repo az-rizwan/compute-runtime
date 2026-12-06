@@ -50,6 +50,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_base.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_before_xe_hpc.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_product_config_default.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_xe3p_and_later.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_xe_hp_and_later.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_xe_hpc_and_later.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/compiler_product_helper_from_xe_hpc_to_xe3p.inl
@@ -58,6 +59,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/completion_stamp.h
     ${CMAKE_CURRENT_SOURCE_DIR}/constants.h
     ${CMAKE_CURRENT_SOURCE_DIR}/debug_helpers.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/deferred_deleter_helper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/deferred_deleter_helper.h
     ${CMAKE_CURRENT_SOURCE_DIR}/device_bitfield.h
     ${CMAKE_CURRENT_SOURCE_DIR}/device_caps_reader.h
@@ -65,6 +67,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/driver_model_type.h
     ${CMAKE_CURRENT_SOURCE_DIR}/dirty_state_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dirty_state_helpers.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/enable_product.h
     ${CMAKE_CURRENT_SOURCE_DIR}/enable_product.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/engine_control.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/engine_control.h
@@ -85,6 +88,9 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/flush_stamp.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/flush_stamp.h
     ${CMAKE_CURRENT_SOURCE_DIR}/get_info.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_from_xe2_hpg_to_xe3.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_from_xe3_to_xe3p.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_from_xe_hpc_to_xe2_hpg.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/hardware_context_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/hardware_context_controller.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hash.h
@@ -107,6 +113,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/hw_mapper.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hw_walk_order.h
     ${CMAKE_CURRENT_SOURCE_DIR}/image_implicit_args_tag_node.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/image_plane.h
     ${CMAKE_CURRENT_SOURCE_DIR}/in_order_cmd_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/in_order_cmd_helpers.h
     ${CMAKE_CURRENT_SOURCE_DIR}/is_pod_v.h
@@ -134,6 +141,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/pause_on_gpu_properties.h
     ${CMAKE_CURRENT_SOURCE_DIR}/per_thread_data.h
     ${CMAKE_CURRENT_SOURCE_DIR}/pipe_control_args.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/pipe_control_traits.h
     ${CMAKE_CURRENT_SOURCE_DIR}/pipeline_select_args.h
     ${CMAKE_CURRENT_SOURCE_DIR}/pipeline_select_helper.h
     ${CMAKE_CURRENT_SOURCE_DIR}/populate_factory.h
@@ -177,6 +185,7 @@ set(NEO_CORE_HELPERS
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions${BRANCH_DIR_SUFFIX}device_ids_configs.h
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions${BRANCH_DIR_SUFFIX}hw_cmds.h
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions${BRANCH_DIR_SUFFIX}igca_targets.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/definitions${BRANCH_DIR_SUFFIX}legacy_product_abbreviations.h
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions/engine_group_types.h
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions/command_encoder_args.h
     ${CMAKE_CURRENT_SOURCE_DIR}/definitions/indirect_detection_versions.h

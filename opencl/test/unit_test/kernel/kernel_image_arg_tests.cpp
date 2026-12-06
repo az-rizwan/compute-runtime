@@ -11,6 +11,7 @@
 #include "shared/test/common/mocks/mock_allocation_properties.h"
 #include "shared/test/common/mocks/mock_csr.h"
 #include "shared/test/common/mocks/mock_device.h"
+#include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test.h"
 
 #include "opencl/source/helpers/cl_memory_properties_helpers.h"
@@ -219,6 +220,16 @@ TEST_F(KernelImageArgTest, givenInvalidImageWhenSettingArgImageThenInvalidArgVal
     retVal = pKernel->setArg(0, memObj, 0u);
 
     EXPECT_EQ(retVal, CL_INVALID_ARG_VALUE);
+}
+
+TEST_F(KernelImageArgTest, givenBufferWhenSettingImageArgThenInvalidMemObjectErrorIsReturned) {
+    cl_mem buffer = clCreateBuffer(context.get(), CL_MEM_READ_WRITE, sizeof(float), nullptr, &retVal);
+    ASSERT_EQ(CL_SUCCESS, retVal);
+
+    retVal = clSetKernelArg(pMultiDeviceKernel.get(), 0, sizeof(cl_mem), &buffer);
+    EXPECT_EQ(CL_INVALID_MEM_OBJECT, retVal);
+
+    clReleaseMemObject(buffer);
 }
 
 TEST_F(KernelImageArgTest, givenImageWithReadOnlyAccessAndWriteOnlyArgWhenCheckCorrectImageAccessQualifierIsCalledThenReturnsInvalidArgValue) {

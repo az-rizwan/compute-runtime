@@ -22,13 +22,13 @@ bool isLeoForcedOn() {
     return debugManager.flags.EnableLEO.get() == 1;
 }
 
-bool isLeoForcedOff() {
-    return debugManager.flags.EnableLEO.get() == 0;
-}
-
 bool ensureLeoLibraryLoaded() {
+    if (!l0ForwardingState) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(l0ForwardingState->mutex);
     loadL0Library();
-    return l0ForwardingState && l0ForwardingState->library && l0ForwardingState->library->isLoaded();
+    return l0ForwardingState->library && l0ForwardingState->library->isLoaded();
 }
 
 bool isLeoPlatformHandle(cl_platform_id platform) {
@@ -75,12 +75,8 @@ void leoTeardown() {
     l0ForwardingState = nullptr;
 }
 
+// Requires l0ForwardingState->mutex to be held.
 static void loadL0Library() {
-    if (!l0ForwardingState || l0ForwardingState->loaded) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(l0ForwardingState->mutex);
     if (l0ForwardingState->loaded) {
         return;
     }
@@ -123,13 +119,6 @@ cl_int forwardClGetPlatformInfo(cl_platform_id platform, cl_platform_info paramN
         return l0ForwardingState->clGetPlatformInfoFunc(platform, paramName, paramValueSize, paramValue, paramValueSizeRet);
     }
     return CL_INVALID_PLATFORM;
-}
-
-void *forwardClGetExtensionFunctionAddress(const char *funcName) {
-    if (l0ForwardingState && l0ForwardingState->clGetExtensionFunctionAddressFunc) [[likely]] {
-        return l0ForwardingState->clGetExtensionFunctionAddressFunc(funcName);
-    }
-    return nullptr;
 }
 
 cl_int forwardClEnqueueMarkerWithSyncObjectINTEL(cl_command_queue commandQueue, cl_event *event, cl_context *context) {

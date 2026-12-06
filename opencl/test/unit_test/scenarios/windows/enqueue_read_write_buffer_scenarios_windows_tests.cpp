@@ -5,10 +5,12 @@
  *
  */
 
+#include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/helpers/compiler_product_helper.h"
 #include "shared/source/memory_manager/internal_allocation_storage.h"
 #include "shared/source/os_interface/windows/wddm_device_command_stream.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/os_interface/windows/mock_wddm_memory_manager.h"
 #include "shared/test/common/test_macros/hw_test.h"
@@ -79,9 +81,6 @@ struct EnqueueBufferWindowsTest : public ClHardwareParse,
 };
 
 HWTEST_F(EnqueueBufferWindowsTest, givenMisalignedHostPtrWhenEnqueueReadBufferCalledThenStateBaseAddressAddressIsAlignedAndMatchesKernelDispatchInfoParams) {
-    if (executionEnvironment->memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     initializeFixture<FamilyType>();
     const auto &compilerProductHelper = device->getRootDeviceEnvironment().getHelper<CompilerProductHelper>();
     if (compilerProductHelper.isForceToStatelessRequired()) {
@@ -96,13 +95,12 @@ HWTEST_F(EnqueueBufferWindowsTest, givenMisalignedHostPtrWhenEnqueueReadBufferCa
     ASSERT_NE(0u, cmdQ->lastEnqueuedKernels.size());
     Kernel *kernel = cmdQ->lastEnqueuedKernels[0];
 
-    auto hostPtrAllocation = cmdQ->getGpgpuCommandStreamReceiver().getInternalAllocationStorage()->getTemporaryAllocations().peekHead();
-
-    while (hostPtrAllocation != nullptr) {
-        if (hostPtrAllocation->getUnderlyingBuffer() == misalignedPtr) {
-            break;
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(cmdQ->getGpgpuCommandStreamReceiver().getInternalAllocationStorage()->getTemporaryAllocations());
+    GraphicsAllocation *hostPtrAllocation = nullptr;
+    for (size_t index = 0; index < temporaryAllocations.peekSize() && hostPtrAllocation == nullptr; index++) {
+        if (temporaryAllocations.peekAt(index)->getUnderlyingBuffer() == misalignedPtr) {
+            hostPtrAllocation = temporaryAllocations.peekAt(index);
         }
-        hostPtrAllocation = hostPtrAllocation->next;
     }
     ASSERT_NE(nullptr, hostPtrAllocation);
 
@@ -113,13 +111,14 @@ HWTEST_F(EnqueueBufferWindowsTest, givenMisalignedHostPtrWhenEnqueueReadBufferCa
     auto &kernelInfo = kernel->getKernelInfo();
 
     if (hwInfo->capabilityTable.gpuAddressSpace == MemoryConstants::max48BitAddress) {
-        const auto &surfaceStateDst = getSurfaceState<FamilyType>(&cmdQ->getIndirectHeap(IndirectHeap::Type::surfaceState, 0), 1);
-
         const auto &arg1AsPtr = kernelInfo.getArgDescriptorAt(1).as<ArgDescPointer>();
+        const auto bindingTableIndex = static_cast<uint32_t>(arg1AsPtr.bindful / sizeof(typename FamilyType::RENDER_SURFACE_STATE));
+        const auto &surfaceStateDst = getSurfaceState<FamilyType>(&cmdQ->getIndirectHeap(IndirectHeap::Type::surfaceState, 0), bindingTableIndex);
+
         if (arg1AsPtr.pointerSize == sizeof(uint64_t)) {
             auto pKernelArg = (uint64_t *)(kernel->getCrossThreadData() + arg1AsPtr.stateless);
             EXPECT_EQ(alignDown(gpuVa, 4), static_cast<uint64_t>(*pKernelArg));
-            EXPECT_EQ(*pKernelArg, surfaceStateDst->getSurfaceBaseAddress());
+            EXPECT_EQ(device->getGmmHelper()->decanonize(*pKernelArg), surfaceStateDst->getSurfaceBaseAddress());
 
         } else if (arg1AsPtr.pointerSize == sizeof(uint32_t)) {
             auto pKernelArg = (uint32_t *)(kernel->getCrossThreadData() + arg1AsPtr.stateless);
@@ -128,8 +127,9 @@ HWTEST_F(EnqueueBufferWindowsTest, givenMisalignedHostPtrWhenEnqueueReadBufferCa
         }
     }
 
-    auto arg3AsVal = kernelInfo.getArgDescriptorAt(3).as<ArgDescValue>();
-    EXPECT_EQ(sizeof(uint32_t), arg3AsVal.elements[0].size);
-    auto dstOffset = (uint32_t *)(kernel->getCrossThreadData() + arg3AsVal.elements[0].offset);
+    const auto &dstOffsetElements = kernelInfo.getArgDescriptorAt(3).as<ArgDescValue>().elements;
+    auto dstOffsetElement = std::find_if(dstOffsetElements.begin(), dstOffsetElements.end(), [](const auto &element) { return element.sourceOffset == 0; });
+    ASSERT_NE(dstOffsetElements.end(), dstOffsetElement);
+    auto dstOffset = reinterpret_cast<const uint32_t *>(ptrOffset(kernel->getCrossThreadData(), dstOffsetElement->offset));
     EXPECT_EQ(ptrDiff(misalignedPtr, alignDown(misalignedPtr, 4)), *dstOffset);
 }

@@ -26,7 +26,7 @@ ze_result_t BcsSplit::appendImmediateSplitCall(CommandListCoreFamilyImmediate<gf
     auto signalEvent = Event::fromHandle(hSignalEvent);
 
     ze_result_t result = ZE_RESULT_SUCCESS;
-    auto cmdListsForSplit = this->getCmdListsForSplit(direction, size);
+    auto cmdListsForSplit = this->getCmdListsForSplit(direction, size, cmdList->getImmediateQueuePriority() == ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH);
     auto engineCount = cmdListsForSplit.size();
 
     const bool useSignalEventForSubcopy = aggregatedEventsMode && cmdList->isUsingAdditionalBlitProperties() && Event::isAggregatedEvent(signalEvent) &&
@@ -82,7 +82,10 @@ ze_result_t BcsSplit::appendImmediateSplitCall(CommandListCoreFamilyImmediate<gf
                 .skipAddingWaitEventsToResidency = false,
                 .dualStreamCopyOffloadOperation = false,
             };
-            subCmdList->addEventsToCmdList(1u, &barrierEventHandle, waitEventsParameters);
+            const auto waitResult = subCmdList->addEventsToCmdList(1u, &barrierEventHandle, waitEventsParameters);
+            if (waitResult != ZE_RESULT_SUCCESS) {
+                return waitResult;
+            }
         }
 
         ze_event_handle_t eventHandle;
@@ -106,20 +109,23 @@ ze_result_t BcsSplit::appendImmediateSplitCall(CommandListCoreFamilyImmediate<gf
         }
     }
 
-    appendPostSubCopySync<gfxCoreFamily>(cmdList, eventHandles, signalEvent, markerEvent, useSignalEventForSubcopy, hasRelaxedOrderingDependencies);
+    const auto postSubCopySyncResult = this->appendPostSubCopySync<gfxCoreFamily>(cmdList, eventHandles, signalEvent, markerEvent, useSignalEventForSubcopy, hasRelaxedOrderingDependencies);
+    if (postSubCopySyncResult != ZE_RESULT_SUCCESS) {
+        return postSubCopySyncResult;
+    }
 
     return result;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void BcsSplit::appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainCmdList,
-                                     StackVec<ze_event_handle_t, 16> &subCopyEvents,
-                                     Event *signalEvent,
-                                     Event *markerEvent,
-                                     bool useSignalEventForSubCopy,
-                                     bool hasRelaxedOrderingDependencies) {
+ze_result_t BcsSplit::appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainCmdList,
+                                            StackVec<ze_event_handle_t, 16> &subCopyEvents,
+                                            Event *signalEvent,
+                                            Event *markerEvent,
+                                            bool useSignalEventForSubCopy,
+                                            bool hasRelaxedOrderingDependencies) {
 
-    const bool dualStreamCopyOffload = mainCmdList->isDualStreamCopyOffloadOperation(mainCmdList->isCopyOffloadEnabled());
+    const bool dualStreamCopyOffload = mainCmdList->isImmediateType() && mainCmdList->isDualStreamCopyOffloadOperation(mainCmdList->isCopyOffloadEnabled());
 
     if (useSignalEventForSubCopy && mainCmdList->isInOrderExecutionEnabled()) {
         auto &inOrderExecHelper = signalEvent->getInOrderExecEventHelper();
@@ -141,7 +147,10 @@ void BcsSplit::appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainC
             .skipAddingWaitEventsToResidency = false,
             .dualStreamCopyOffloadOperation = dualStreamCopyOffload,
         };
-        mainCmdList->addEventsToCmdList(static_cast<uint32_t>(subCopyEvents.size()), subCopyEvents.data(), waitEventsParameters);
+        const auto waitResult = mainCmdList->addEventsToCmdList(static_cast<uint32_t>(subCopyEvents.size()), subCopyEvents.data(), waitEventsParameters);
+        if (waitResult != ZE_RESULT_SUCCESS) {
+            return waitResult;
+        }
     }
 
     const auto isCopyCmdList = mainCmdList->isCopyOnly(dualStreamCopyOffload);
@@ -168,6 +177,8 @@ void BcsSplit::appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainC
         auto lock = events.obtainLock();
         mainCmdList->assignInOrderExecInfoToEvent(markerEvent, false);
     }
+
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -224,7 +235,7 @@ ze_result_t BcsSplit::appendSubSplitCommon(CommandListCoreFamily<gfxCoreFamily> 
 
     if (useSignalEventForSubcopy) {
         subCmdList->getCmdContainer().addToResidencyContainer(subCmdList->getInOrderExecInfo()->getDeviceCounterAllocation());
-        subCmdList->getCmdContainer().addToResidencyContainer(subCmdList->getInOrderExecInfo()->getHostCounterAllocation());
+        subCmdList->addInOrderHostCountersToResidency(subCmdList->getCmdContainer());
     }
 
     auto result = appendCall(subCmdList, localCopyParams, localSize, subCopyOutEventHandle, aggregatedEventIncrementVal);
@@ -251,7 +262,7 @@ ze_result_t BcsSplit::appendRecordedInOrderSplitCall(CommandListCoreFamily<gfxCo
     auto cmdListsForSplit = cmdList->getRegularCmdListsForSplit(size, splitSettings.perEngineMaxSize, this->cmdLists.size());
     auto engineCount = cmdListsForSplit.size();
 
-    const bool useSignalEventForSubcopy = Event::isAggregatedEvent(signalEvent) && (signalEvent->getInOrderIncrementValue(1) % engineCount == 0);
+    const bool useSignalEventForSubcopy = cmdList->isUsingAdditionalBlitProperties() && Event::isAggregatedEvent(signalEvent) && (signalEvent->getInOrderIncrementValue(1) % engineCount == 0);
 
     Event *markerEvent = nullptr;
     BcsSplitParams::SplitEventPackage *eventPackage = nullptr;

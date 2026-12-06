@@ -286,6 +286,24 @@ class Mock<IInformation_1_0> : public IInformation_1_0 {
     ADDMETHOD_NOBASE(GetParams, MetricsDiscovery::TInformationParams_1_0 *, nullptr, ());
 };
 
+// metricSetParams.ApiMask stays zero, so no metric group is enumerated until the test sets it.
+struct MockOaConcurrentGroup {
+    MockOaConcurrentGroup();
+    MockOaConcurrentGroup(const MockOaConcurrentGroup &) = delete;
+    MockOaConcurrentGroup &operator=(const MockOaConcurrentGroup &) = delete;
+
+    Mock<IConcurrentGroup_1_13> concurrentGroup;
+    TConcurrentGroupParams_1_13 concurrentGroupParams = {};
+    Mock<IEquation_1_0> ioReadEquation;
+    TEquationElement_1_0 ioEquationElement = {};
+    Mock<IInformation_1_0> ioMeasurement;
+    MetricsDiscovery::TInformationParams_1_0 ioMeasurementParams = {};
+    Mock<IMetricSet_1_13> metricSet;
+    TMetricSetParams_1_11 metricSetParams = {};
+    Mock<IMetric_1_13> metric;
+    TMetricParams_1_13 metricParams = {};
+};
+
 template <>
 struct Mock<MetricEnumeration> : public MetricEnumeration {
     Mock(::L0::OaMetricSourceImp &metricSource);
@@ -339,6 +357,8 @@ template <>
 struct Mock<OaMetricGroupImp> : public OaMetricGroupImp {
     ~Mock() override = default;
     Mock(MetricSource &metricSource) : OaMetricGroupImp(metricSource) {}
+
+    using OaMetricGroupImp::pReferenceConcurrentGroup;
 
     ADDMETHOD_NOBASE(metricGet, ze_result_t, ZE_RESULT_SUCCESS, (uint32_t *, zet_metric_handle_t *));
     ADDMETHOD_NOBASE(calculateMetricValues, ze_result_t, ZE_RESULT_SUCCESS, (const zet_metric_group_calculation_type_t, size_t, const uint8_t *, uint32_t *, zet_typed_value_t *));

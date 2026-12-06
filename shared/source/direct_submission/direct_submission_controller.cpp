@@ -54,11 +54,6 @@ void DirectSubmissionController::registerDirectSubmission(CommandStreamReceiver 
         directSubmissions.emplace(csr, DirectSubmissionState());
     }
     this->overrideDirectSubmissionTimeouts(csr->getProductHelper());
-
-    if (debugManager.flags.DirectSubmissionControllerContextGroupIdleDetection.get() == -1 &&
-        !csr->getProductHelper().isDirectSubmissionContextGroupIdleDetectionEnabled()) {
-        isCsrsContextGroupIdleDetectionEnabled = false;
-    }
 }
 
 void DirectSubmissionController::overrideDirectSubmissionTimeouts(const ProductHelper &productHelper) {
@@ -127,9 +122,8 @@ void DirectSubmissionController::checkNewSubmissions() {
     std::lock_guard<std::mutex> lock(this->directSubmissionsMutex);
     std::optional<TaskCountType> bcsTaskCount{};
 
-    const auto now = getCpuTimestamp();
     if (isCsrsContextGroupIdleDetectionEnabled) {
-        updateContextGroupsProgress(now);
+        updateContextGroupsProgress(getCpuTimestamp());
     }
 
     for (auto &[csr, state] : directSubmissions) {
@@ -150,36 +144,25 @@ void DirectSubmissionController::checkNewSubmissions() {
                 continue;
             }
             if (isCsrIdleDetectionEnabled && hasContextGroupProgressed(csr)) {
-                state.idleSince.reset();
                 continue;
             }
             bool isCopyEngineIdle = true;
             if (!isBcs && csr->getProductHelper().checkBcsForDirectSubmissionStop()) {
                 isCopyEngineIdle = isCopyEngineOnDeviceIdle(csr->getRootDeviceIndex(), bcsTaskCount);
             }
-            auto lock = csr->obtainUniqueOwnership();
+            auto lock = csr->tryObtainUniqueOwnership();
+            if (!lock.owns_lock()) {
+                continue;
+            }
             if (!isCsrIdleDetectionEnabled || (isDirectSubmissionIdle(csr, lock) && isCopyEngineIdle)) {
-                const auto idleTimeout = isBcs ? this->timeout / this->bcsTimeoutDivisor : this->timeout;
-                if (!state.idleSince.has_value()) {
-                    state.idleSince = getCpuTimestamp();
-                } else if (now - state.idleSince.value() >= idleTimeout) {
-                    csr->stopDirectSubmission(false, false);
-                    state.isActive = false;
-                    state.isStopped = true;
-                    state.idleSince.reset();
-                    --activeSubmissionsCount;
-                }
-            } else {
-                state.idleSince.reset();
+                csr->stopDirectSubmission(false, false);
+                state.isActive = false;
+                state.isStopped = true;
+                --activeSubmissionsCount;
             }
             state.taskCount = csr->peekTaskCount();
         } else {
-            if (isCsrsContextGroupIdleDetectionEnabled && csr->getOsContext().isPartOfContextGroup()) {
-                groupLastActivityTime[csr->getContextGroupId()] = now;
-            }
-
             state.isStopped = false;
-            state.idleSince = now;
             state.taskCount = taskCount;
         }
     }
@@ -198,9 +181,13 @@ void DirectSubmissionController::updateContextGroupsProgress(SteadyClock::time_p
         }
         const auto taskCount = csr->peekTaskCount();
         this->contextGroupsProgress[csr->getContextGroupId()].currentTaskCountsSum += taskCount;
-        if (state.isActive && taskCount != state.taskCount) {
+        if (!state.isActive) {
+            continue;
+        }
+        if (taskCount != state.sampledTaskCount) {
             this->groupLastActivityTime[csr->getContextGroupId()] = now;
         }
+        state.sampledTaskCount = taskCount;
     }
     for (auto &[contextGroupId, progress] : this->contextGroupsProgress) {
         progress.hasProgressed = progress.currentTaskCountsSum != progress.taskCountsSum;
@@ -237,7 +224,10 @@ bool DirectSubmissionController::isCsrIdleAfterTagFlush(CommandStreamReceiver *c
         }
         osTime->getCpuTime(&currCpuTimeInNS);
     }
-    csrLock.lock();
+    csrLock = csr->tryObtainUniqueOwnership();
+    if (!csrLock.owns_lock()) {
+        return false;
+    }
     return !csr->isBusyWithoutHang(this->lastHangCheckTime);
 }
 
@@ -268,7 +258,10 @@ bool DirectSubmissionController::isDirectSubmissionIdle(CommandStreamReceiver *c
     const bool otherMembersIdle = areOtherContextGroupMembersIdle(csr);
 
     // Re-acquire the main CSR lock before returning
-    csrLock.lock();
+    csrLock = csr->tryObtainUniqueOwnership();
+    if (!csrLock.owns_lock()) {
+        return false;
+    }
 
     // If other CSRs weren't idle, return false
     if (!otherMembersIdle) {

@@ -42,46 +42,29 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     static constexpr SizeT onStackCaps = onStackCapacity;
 
-    StackVec() {
-        switchToStackMem();
-    }
+    StackVec() {}
 
     template <typename ItType>
     StackVec(ItType beginIt, ItType endIt) {
-        switchToStackMem();
         size_t count = (endIt - beginIt);
         if (count > onStackCapacity) {
             dynamicMem = new std::vector<DataType>(beginIt, endIt);
             return;
         }
 
-        while (beginIt != endIt) {
-            push_back(*beginIt);
-            ++beginIt;
-        }
-        onStackSize = static_cast<SizeT>(count);
+        copyToStackMem(beginIt, endIt);
     }
 
-    StackVec(const StackVec &rhs) {
-        switchToStackMem();
-        if (onStackCaps < rhs.size()) {
-            dynamicMem = new std::vector<DataType>(rhs.begin(), rhs.end());
-            return;
-        }
-
-        for (const auto &v : rhs) {
-            push_back(v);
-        }
+    StackVec(const StackVec &rhs)
+        : StackVec(rhs.begin(), rhs.end()) {
     }
 
     explicit StackVec(size_t initialSize)
         : StackVec() {
-        switchToStackMem();
         resize(initialSize);
     }
 
     StackVec(std::initializer_list<DataType> init) {
-        switchToStackMem();
         reserve(init.size());
         for (const auto &obj : init) {
             push_back(obj);
@@ -104,24 +87,19 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
             return *this;
         }
 
-        for (const auto &v : rhs) {
-            push_back(v);
-        }
+        copyToStackMem(rhs.begin(), rhs.end());
 
         return *this;
     }
 
     StackVec(StackVec &&rhs) noexcept {
-        onStackMem = reinterpret_cast<DataType *const>(onStackMemRawBytes);
         if (rhs.usesDynamicMem()) {
             this->dynamicMem = rhs.dynamicMem;
             rhs.switchToStackMem();
             return;
         }
 
-        for (const auto &v : rhs) {
-            push_back(v);
-        }
+        copyToStackMem(rhs.begin(), rhs.end());
         rhs.clear();
     }
 
@@ -138,11 +116,6 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
             }
             this->dynamicMem = rhs.dynamicMem;
             rhs.switchToStackMem();
-            return *this;
-        }
-
-        if (usesDynamicMem()) {
-            this->dynamicMem->assign(rhs.begin(), rhs.end());
             return *this;
         }
 
@@ -356,7 +329,7 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
     }
 
     bool usesDynamicMem() const {
-        return reinterpret_cast<uintptr_t>(this->onStackMem) != reinterpret_cast<uintptr_t>(onStackMemRawBytes) && this->dynamicMem;
+        return this->dynamicMem != nullptr;
     }
 
     DataType *data() {
@@ -415,6 +388,14 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
         }
     }
 
+    template <typename ItType>
+    void copyToStackMem(ItType beginIt, ItType endIt) {
+        for (; beginIt != endIt; ++beginIt) {
+            new (reinterpret_cast<DataType *>(this->onStackMemRawBytes) + this->onStackSize) DataType(*beginIt);
+            ++this->onStackSize;
+        }
+    }
+
     void isDynamicMemNeeded() {
         if (onStackSize == onStackCaps) {
             ensureDynamicMem();
@@ -447,13 +428,10 @@ class StackVec { // NOLINT(clang-analyzer-optin.performance.Padding)
         }
     }
     void switchToStackMem() {
-        onStackMem = reinterpret_cast<DataType *const>(onStackMemRawBytes);
+        this->dynamicMem = nullptr;
     }
 
-    union {
-        std::vector<DataType> *dynamicMem;
-        DataType *onStackMem;
-    };
+    std::vector<DataType> *dynamicMem = nullptr;
 
     alignas(alignof(DataType)) char onStackMemRawBytes[sizeof(DataType[onStackCaps])];
     SizeT onStackSize = 0U;

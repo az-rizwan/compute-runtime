@@ -6,6 +6,8 @@
  */
 
 #include "shared/source/memory_manager/memory_manager.h"
+#include "shared/test/common/mocks/mock_execution_environment.h"
+#include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 
 #include "gtest/gtest.h"
@@ -24,6 +26,8 @@ struct GraphicsAllocationViewTest : public ::testing::Test {
     const uint64_t gpuAddress = 0x1000000u;
     void *cpuPtr = reinterpret_cast<void *>(0x2000000u);
 
+    MockExecutionEnvironment executionEnvironment;
+    GmmHelper *gmmHelper = executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper();
     std::unique_ptr<MockGraphicsAllocation> parentAllocation;
 };
 
@@ -188,20 +192,20 @@ TEST_F(GraphicsAllocationViewTest, whenSettingIsImportedOnViewThenParentIsUpdate
 }
 
 TEST_F(GraphicsAllocationViewTest, whenCreatingViewThenViewInheritsPropertiesFromParent) {
-    auto gmm1 = reinterpret_cast<Gmm *>(0x1234);
-    auto gmm2 = reinterpret_cast<Gmm *>(0x5678);
-
     parentAllocation->setCoherent(true);
     parentAllocation->setEvictable(false);
-    parentAllocation->setFlushL3Required(false);
     parentAllocation->setUncacheable(true);
     parentAllocation->set32BitAllocation(true);
     parentAllocation->setLockedMemory(true);
     parentAllocation->setQualifiesFor2MBPages(true);
     parentAllocation->storageInfo.memoryBanks = 0x3u;
     parentAllocation->resizeGmms(2);
-    parentAllocation->setGmm(gmm1, 0);
-    parentAllocation->setGmm(gmm2, 1);
+    auto ownedGmm1 = std::make_unique<MockGmm>(gmmHelper);
+    auto ownedGmm2 = std::make_unique<MockGmm>(gmmHelper);
+    auto gmm1 = ownedGmm1.get();
+    auto gmm2 = ownedGmm2.get();
+    parentAllocation->setGmm(std::move(ownedGmm1), 0);
+    parentAllocation->setGmm(std::move(ownedGmm2), 1);
 
     std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(viewOffset, viewSize));
 
@@ -212,7 +216,6 @@ TEST_F(GraphicsAllocationViewTest, whenCreatingViewThenViewInheritsPropertiesFro
 
     EXPECT_EQ(parentAllocation->isCoherent(), view->isCoherent());
     EXPECT_EQ(parentAllocation->peekEvictable(), view->peekEvictable());
-    EXPECT_EQ(parentAllocation->isFlushL3Required(), view->isFlushL3Required());
     EXPECT_EQ(parentAllocation->isUncacheable(), view->isUncacheable());
     EXPECT_EQ(parentAllocation->is32BitAllocation(), view->is32BitAllocation());
     EXPECT_EQ(parentAllocation->isLockedMemory(), view->isLockedMemory());
@@ -227,13 +230,32 @@ TEST_F(GraphicsAllocationViewTest, whenCreatingViewThenViewInheritsPropertiesFro
     EXPECT_EQ(gmm2, view->getGmm(1));
 }
 
-TEST_F(GraphicsAllocationViewTest, whenGettingResidencyDataOnViewThenParentResidencyDataIsReturned) {
+TEST_F(GraphicsAllocationViewTest, givenParentGmmReplacedAfterCreatingViewWhenGettingGmmFromViewThenParentCurrentGmmIsReturned) {
+    parentAllocation->setGmm(std::make_unique<MockGmm>(gmmHelper), 0);
+
+    std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(viewOffset, viewSize));
+    auto ownedReplacingGmm = std::make_unique<MockGmm>(gmmHelper);
+    auto replacingGmm = ownedReplacingGmm.get();
+    parentAllocation->setGmm(std::move(ownedReplacingGmm), 0);
+
+    EXPECT_EQ(replacingGmm, view->getDefaultGmm());
+}
+
+TEST_F(GraphicsAllocationViewTest, whenSettingGmmsOnViewThenAbortIsThrown) {
     std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(viewOffset, viewSize));
 
-    auto &parentResidencyData = parentAllocation->getResidencyData();
-    auto &viewResidencyData = view->getResidencyData();
+    EXPECT_THROW(view->setGmm(nullptr, 0), std::exception);
+    EXPECT_THROW(view->resizeGmms(2), std::exception);
+}
 
-    EXPECT_EQ(&parentResidencyData, &viewResidencyData);
+TEST_F(GraphicsAllocationViewTest, whenSettingOwnedGmmOnViewThenAbortIsThrownBeforeParentGmmIsFreed) {
+    auto ownedParentGmm = std::make_unique<MockGmm>(gmmHelper);
+    auto parentGmm = ownedParentGmm.get();
+    parentAllocation->setGmm(std::move(ownedParentGmm), 0);
+    std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(viewOffset, viewSize));
+
+    EXPECT_THROW(view->setGmm(std::unique_ptr<Gmm>{}, 0), std::exception);
+    EXPECT_EQ(parentGmm, parentAllocation->getDefaultGmm());
 }
 
 TEST_F(GraphicsAllocationViewTest, whenSettingInspectionIdOnViewThenParentIsUpdated) {

@@ -12,7 +12,6 @@
 #include "shared/source/helpers/options.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
-#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -64,7 +63,6 @@ struct RootDeviceEnvironment : NonCopyableClass {
     uint32_t getRootDeviceIndex() const;
     void setHwInfoAndInitHelpers(const HardwareInfo *hwInfo);
     void setHwInfo(const HardwareInfo *hwInfo);
-    bool isFullRangeSvm() const;
     bool isWddmOnLinux() const;
 
     MOCKABLE_VIRTUAL void initAubCenter(bool localMemoryEnabled, const std::string &aubFileName, CommandStreamReceiverType csrType);
@@ -81,7 +79,7 @@ struct RootDeviceEnvironment : NonCopyableClass {
     GmmHelper *getGmmHelper() const;
     GmmClientContext *getGmmClientContext() const;
     MOCKABLE_VIRTUAL CompilerInterface *getCompilerInterface();
-    MOCKABLE_VIRTUAL SipExternalLib *getSipExternalLibInterface();
+    SipExternalLib *getSipExternalLibInterface();
     BuiltIns *getBuiltIns();
     BindlessHeapsHelper *getBindlessHeapsHelper() const;
     AssertHandler *getAssertHandler(Device *neoDevice);
@@ -92,6 +90,8 @@ struct RootDeviceEnvironment : NonCopyableClass {
     bool setNumberOfCcs(uint32_t numberOfCcs);
     uint32_t getNumberOfCcs() const;
     bool isNumberOfCcsLimited() const;
+    void setNumberOfCcsExposedByKmd(uint32_t numberOfCcs);
+    uint32_t getNumberOfCcsExposedByKmd() const;
     void initProductHelper();
     void initHelpers();
     void initGfxCoreHelper();
@@ -106,6 +106,10 @@ struct RootDeviceEnvironment : NonCopyableClass {
     template <typename HelperType>
     HelperType &getHelper() const;
     const ProductHelper &getProductHelper() const;
+    bool isLowPriorityContextGroupSupported() const;
+    bool isRootLowPriorityContextGroupSupported(const DeviceBitfield &rootDeviceBitfield) const;
+    DeviceBitfield getRootDeviceBitfield() const;
+    uint32_t getContextGroupContextsCountForAggregatedProcesses() const;
     GraphicsAllocation *getDummyAllocation() const;
     void releaseDummyAllocation();
 
@@ -127,6 +131,7 @@ struct RootDeviceEnvironment : NonCopyableClass {
 
     std::unique_ptr<CompilerInterface> compilerInterface;
     std::unique_ptr<SipExternalLib> sipExternalLib;
+    bool sipExternalLibLookupDone = false;
     std::unique_ptr<BuiltIns> builtins;
     std::unique_ptr<Debugger> debugger;
     std::unique_ptr<SWTagsManager> tagsManager;
@@ -146,9 +151,13 @@ struct RootDeviceEnvironment : NonCopyableClass {
     AffinityMaskHelper deviceAffinityMask{true};
 
   protected:
-    using GraphicsAllocationUniquePtrType = std::unique_ptr<GraphicsAllocation, std::function<void(GraphicsAllocation *)>>;
-    GraphicsAllocationUniquePtrType dummyAllocation = nullptr;
+    struct DummyAllocationDeleter {
+        void operator()(GraphicsAllocation *allocation) const;
+        ExecutionEnvironment &executionEnvironment;
+    };
+    std::unique_ptr<GraphicsAllocation, DummyAllocationDeleter> dummyAllocation{nullptr, DummyAllocationDeleter{executionEnvironment}};
 
+    uint32_t numberOfCcsExposedByKmd = 0;
     bool limitedNumberOfCcs = false;
     bool isWddmOnLinuxEnable = false;
     bool exposeSingleDevice = false;

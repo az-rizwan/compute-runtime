@@ -829,6 +829,67 @@ TEST_F(AotDeviceInfoTests, givenUnknownIsaWhenSearchForAnAcronymThenEmptyIsRetur
     EXPECT_TRUE(name.empty());
 }
 
+TEST(ProductConfigHelperIgcaTargetTests, givenIgcaTargetNameWhenParsingThenTargetAndFeatureSetsAreReturnedOrNoneIfNameIsInvalid) {
+    using namespace IgcaFeatureSet;
+    const std::pair<std::string_view, IgcaTarget> testCases[] = {
+        {"60", {60, 0}},
+        {"40r", {40, render}},
+        {"60c", {60, compute}},
+        {"15ra", {15, render | exact}},
+        {"20ca", {20, compute | exact}},
+        {"60rca", {60, render | compute | exact}},
+        {"", {}},
+        {"r", {}},
+        {"0c", {}},
+        {"60a", {}},
+        {"60x", {}},
+        {"60C", {}},
+        {"60cc", {}},
+        {"60ac", {}},
+        {"60caa", {}},
+        {" 60c", {}},
+        {"4294967296c", {}},
+    };
+    for (const auto &[igcaTargetName, expectedIgcaTarget] : testCases) {
+        const auto igcaTarget = ProductConfigHelper::parseIgcaTarget(igcaTargetName);
+        EXPECT_EQ(expectedIgcaTarget.target, igcaTarget.target) << igcaTargetName;
+        EXPECT_EQ(expectedIgcaTarget.featureSets, igcaTarget.featureSets) << igcaTargetName;
+    }
+}
+
+TEST(ProductConfigHelperIgcaTargetTests, givenModuleAndDeviceIgcaTargetsWhenCheckingCompatibilityThenLowerOrEqualTargetWithDeviceFeatureSetsIsCompatibleAndExactTargetOnlyOnSameTarget) {
+    const std::tuple<std::string_view, std::string_view, bool> testCases[] = {
+        {"", "40r", true},
+        {"40r", "40r", true},
+        {"10r", "40r", true},
+        {"40", "40r", true},
+        {"10", "40r", true},
+        {"50r", "40r", false},
+        {"50", "40r", false},
+        {"20c", "40r", false},
+        {"40ra", "40r", true},
+        {"15ra", "40r", false},
+        {"50ra", "40r", false},
+        {"40ca", "40r", false},
+        {"20c", "20c", true},
+        {"20r", "20c", false},
+        {"15ra", "15ra", true},
+        {"15r", "15ra", true},
+        {"10r", "15ra", true},
+        {"10ra", "15ra", false},
+        {"15ca", "15ra", false},
+        {"20c", "20ca", true},
+        {"20r", "20ca", false},
+        {"40", "60", true},
+        {"60c", "60", false},
+    };
+    for (const auto &[moduleIgcaTargetName, deviceIgcaTargetName, expectedCompatible] : testCases) {
+        const auto moduleIgcaTarget = ProductConfigHelper::parseIgcaTarget(moduleIgcaTargetName);
+        const auto deviceIgcaTarget = ProductConfigHelper::parseIgcaTarget(deviceIgcaTargetName);
+        EXPECT_EQ(expectedCompatible, ProductConfigHelper::isIgcaTargetCompatible(moduleIgcaTarget, deviceIgcaTarget)) << moduleIgcaTargetName << " on " << deviceIgcaTargetName;
+    }
+}
+
 TEST(ProductConfigHelperIgcaTargetTests, givenIgcaProductsWhenGettingIgcaTargetThenDecodedValueIsReturned) {
     for (const auto &[igcaProduct, encodedIgcaTarget] : AOT::igcaProductTargets) {
         IgcaTarget igcaTarget{};
@@ -838,15 +899,31 @@ TEST(ProductConfigHelperIgcaTargetTests, givenIgcaProductsWhenGettingIgcaTargetT
     }
 }
 
+TEST(ProductConfigHelperIgcaTargetTests, givenIgcaProductsWhenGettingIgcaTargetThenExactFeatureSetIsNotReturned) {
+    for (const auto &[igcaProduct, encodedIgcaTarget] : AOT::igcaProductTargets) {
+        IgcaTarget igcaTarget{};
+        EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(static_cast<uint32_t>(igcaProduct)), igcaTarget));
+        EXPECT_EQ(0u, igcaTarget.featureSets & IgcaFeatureSet::exact);
+    }
+}
+
 TEST(ProductConfigHelperIgcaTargetTests, givenKnownProductConfigsWhenGettingIgcaTargetThenExpectedTargetAndFeatureSetsAreReturned) {
     IgcaTarget igcaTarget{};
     EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(AOT::TGL), igcaTarget));
     EXPECT_EQ(10u, igcaTarget.target);
     EXPECT_EQ(IgcaFeatureSet::render, igcaTarget.featureSets);
 
+    EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(AOT::DG2_G10_A0), igcaTarget));
+    EXPECT_EQ(15u, igcaTarget.target);
+    EXPECT_EQ(IgcaFeatureSet::render, igcaTarget.featureSets);
+
     EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(AOT::PVC_XT_C0), igcaTarget));
     EXPECT_EQ(20u, igcaTarget.target);
-    EXPECT_EQ(IgcaFeatureSet::compute | IgcaFeatureSet::exact, igcaTarget.featureSets);
+    EXPECT_EQ(IgcaFeatureSet::compute, igcaTarget.featureSets);
+
+    EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(AOT::ARL_H_B0), igcaTarget));
+    EXPECT_EQ(35u, igcaTarget.target);
+    EXPECT_EQ(IgcaFeatureSet::render, igcaTarget.featureSets);
 
     EXPECT_TRUE(ProductConfigHelper::getIgcaTarget(NEO::HardwareIpVersion(AOT::CRI_A0), igcaTarget));
     EXPECT_EQ(60u, igcaTarget.target);

@@ -67,6 +67,17 @@ uint32_t L0GfxCoreHelperHw<Family>::getCmdListWaitOnMemoryDataSize() const {
 }
 
 template <typename Family>
+bool L0GfxCoreHelperHw<Family>::isGraphPatchPreambleBarrierSupported(bool patchPreambleCrossSync) const {
+    if constexpr (!Family::isQwordInOrderCounter) {
+        return false;
+    }
+    if (NEO::debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.get() != -1) {
+        return (NEO::debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.get() == 1);
+    }
+    return patchPreambleCrossSync;
+}
+
+template <typename Family>
 bool L0GfxCoreHelperHw<Family>::hasUnifiedPostSyncAllocationLayout() const {
     return (getImmediateWritePostSyncOffset() == NEO::ImplicitScalingDispatch<Family>::getTimeStampPostSyncOffset());
 }
@@ -129,11 +140,6 @@ bool L0GfxCoreHelperHw<Family>::isDefaultCmdListWithCopyOffloadSupported(bool ad
 
 template <typename Family>
 bool L0GfxCoreHelperHw<Family>::isCopyOffloadForOutOfOrderImmediateCmdListSupported() const {
-    return false;
-}
-
-template <typename Family>
-bool L0GfxCoreHelperHw<Family>::bcsSplitAggregatedModeEnabled() const {
     return false;
 }
 

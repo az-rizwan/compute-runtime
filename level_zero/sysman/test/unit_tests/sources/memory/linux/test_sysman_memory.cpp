@@ -5,7 +5,10 @@
  *
  */
 
+#include "shared/test/common/helpers/default_hw_info.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/linux/mock_ioctl_helper.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test_checks_shared.h"
 
@@ -27,12 +30,17 @@ namespace Sysman {
 namespace ult {
 
 static const uint32_t memoryHandleComponentCount = 1u;
+constexpr uint64_t mockCpuVisibleSizeRegionOne = 256 * MemoryConstants::megaByte;
+constexpr uint64_t mockCpuVisibleUsedRegionOne = 64 * MemoryConstants::megaByte;
+constexpr uint64_t mockCpuVisibleSizeRegionFour = 512 * MemoryConstants::megaByte;
+constexpr uint64_t mockCpuVisibleUsedRegionFour = 128 * MemoryConstants::megaByte;
 
 class SysmanMemoryMockIoctlHelper : public NEO::MockIoctlHelper {
 
   public:
     using NEO::MockIoctlHelper::MockIoctlHelper;
     bool returnEmptyMemoryInfo = false;
+    bool returnCpuVisibleMemoryInfo = false;
     int32_t mockErrorNumber = 0;
 
     std::unique_ptr<MemoryInfo> createMemoryInfo() override {
@@ -40,7 +48,16 @@ class SysmanMemoryMockIoctlHelper : public NEO::MockIoctlHelper {
             errno = mockErrorNumber;
             return {};
         }
-        return NEO::MockIoctlHelper::createMemoryInfo();
+        auto memoryInfo = NEO::MockIoctlHelper::createMemoryInfo();
+        if (!returnCpuVisibleMemoryInfo) {
+            return memoryInfo;
+        }
+        auto regionInfo = memoryInfo->getDrmRegionInfos();
+        regionInfo[1].cpuVisibleSize = mockCpuVisibleSizeRegionOne;
+        regionInfo[1].cpuVisibleUsed = mockCpuVisibleUsedRegionOne;
+        regionInfo[2].cpuVisibleSize = mockCpuVisibleSizeRegionFour;
+        regionInfo[2].cpuVisibleUsed = mockCpuVisibleUsedRegionFour;
+        return std::make_unique<MemoryInfo>(regionInfo, this->drm);
     }
 };
 
@@ -161,7 +178,7 @@ TEST_F(SysmanDeviceMemoryFixtureI915, GivenValidMemoryHandleWhenCallingMemoryGet
         return 0;
     });
     auto pLinuxMemoryImp = std::make_unique<PublicLinuxMemoryImp>(pOsSysman, true, 0);
-    zes_mem_state_t state;
+    zes_mem_state_t state = {};
     ze_result_t result = pLinuxMemoryImp->getState(&state);
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
     EXPECT_EQ(state.health, ZES_MEM_HEALTH_UNKNOWN);
@@ -175,7 +192,7 @@ TEST_F(SysmanDeviceMemoryFixtureI915, GivenValidMemoryHandleWhenCallingZesSysman
     auto handles = getMemoryHandles(memoryHandleComponentCount);
     for (auto handle : handles) {
         ASSERT_NE(nullptr, handle);
-        zes_mem_state_t state;
+        zes_mem_state_t state = {};
 
         ze_result_t result = zesMemoryGetState(handle, &state);
 
@@ -193,7 +210,7 @@ TEST_F(SysmanDeviceMemoryFixtureI915, GivenValidMemoryHandleWhenCallingZesSysman
     auto handles = getMemoryHandles(memoryHandleComponentCount);
     for (auto handle : handles) {
         ASSERT_NE(nullptr, handle);
-        zes_mem_state_t state;
+        zes_mem_state_t state = {};
 
         ze_result_t result = zesMemoryGetState(handle, &state);
 
@@ -223,6 +240,53 @@ HWTEST2_F(SysmanDeviceMemoryFixtureI915, GivenMemoryVendorIdExtensionWhenCalling
     }
 }
 
+HWTEST2_F(SysmanDeviceMemoryFixtureI915, GivenMemoryHandleOfUnsupportedProductWhenCallingMemoryBandwidthSampleApisThenUnsupportedFeatureIsReturned, IsNotCRI) {
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    zes_intel_mem_bandwidth_exp_t bandwidth = {ZES_INTEL_STRUCTURE_TYPE_MEM_BANDWIDTH_EXP};
+    uint8_t sample[64] = {};
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelMemoryBandwidthSampleGetExp(handle, sizeof(sample), sample));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelMemoryBandwidthSampleCalculateExp(handle, sizeof(sample), sample, sample, &bandwidth));
+    }
+}
+
+HWTEST2_F(SysmanDeviceMemoryFixtureI915, GivenMemoryBandwidthSamplePropertiesExtensionWhenCallingZesMemoryGetPropertiesThenSampleSizeAndMaxSampleIntervalAreReturned, IsCRI) {
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        zes_mem_properties_t properties = {};
+        zes_intel_mem_bandwidth_sample_properties_exp_t sampleProperties = {ZES_INTEL_STRUCTURE_TYPE_MEM_BANDWIDTH_SAMPLE_PROPERTIES_EXP};
+        properties.pNext = &sampleProperties;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesMemoryGetProperties(handle, &properties));
+        EXPECT_EQ(properties.pNext, &sampleProperties);
+        EXPECT_GT(sampleProperties.sampleSize, 0u);
+        EXPECT_DOUBLE_EQ(sampleProperties.maxSampleInterval, 2.5);
+    }
+}
+
+HWTEST2_F(SysmanDeviceMemoryFixtureI915, GivenMemoryBandwidthSamplePropertiesExtensionAndUnsupportedProductWhenCallingZesMemoryGetPropertiesThenUnsupportedFeatureIsReturned, IsNotCRI) {
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        zes_mem_properties_t properties = {};
+        zes_intel_mem_bandwidth_sample_properties_exp_t sampleProperties = {ZES_INTEL_STRUCTURE_TYPE_MEM_BANDWIDTH_SAMPLE_PROPERTIES_EXP};
+        properties.pNext = &sampleProperties;
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesMemoryGetProperties(handle, &properties));
+    }
+}
+
+HWTEST2_F(SysmanDeviceMemoryFixtureI915, GivenMemoryHandleAndTooSmallSampleWhenCallingMemoryBandwidthSampleApisThenInvalidSizeIsReturned, IsCRI) {
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    zes_intel_mem_bandwidth_exp_t bandwidth = {ZES_INTEL_STRUCTURE_TYPE_MEM_BANDWIDTH_EXP};
+    uint8_t sample[1] = {};
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_SIZE, zesIntelMemoryBandwidthSampleGetExp(handle, sizeof(sample), sample));
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_SIZE, zesIntelMemoryBandwidthSampleCalculateExp(handle, sizeof(sample), sample, sample, &bandwidth));
+    }
+}
+
 TEST_F(SysmanDeviceMemoryFixtureI915, GivenMemoryVendorIdExtensionAndVendorIdIsKnownWhenCallingZesMemoryGetPropertiesThenVendorNameIsReturned) {
     auto handles = getMemoryHandles(memoryHandleComponentCount);
 
@@ -239,6 +303,7 @@ TEST_F(SysmanDeviceMemoryFixtureI915, GivenMemoryVendorIdExtensionAndVendorIdIsK
     const std::vector<std::pair<uint32_t, std::string>> knownVendors = {
         {mockSamsungMemoryVendorIdValue, "Samsung"},
         {mockCxmtMemoryVendorIdValue, "CXMT"},
+        {mockCxshMemoryVendorIdValue, "CXSH"},
         {mockMicronMemoryVendorIdValue, "Micron"},
     };
 
@@ -302,6 +367,84 @@ TEST_F(SysmanDeviceMemoryFixtureI915, GivenUnsupportedExtensionStypeWhenCallingZ
         EXPECT_EQ(vendorIdProperties.length, 0xBEEFu);
         EXPECT_STREQ(vendorIdProperties.vendorName, "untouched");
     }
+}
+
+TEST_F(SysmanDeviceMemoryFixtureI915, GivenCpuVisibleExtensionWhenCallingZesMemoryGetStateThenCpuVisibleSizeAndUsedAreReturned) {
+    REQUIRE_DISCRETE_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto ioctlHelper = static_cast<SysmanMemoryMockIoctlHelper *>(pDrm->ioctlHelper.get());
+    ioctlHelper->returnCpuVisibleMemoryInfo = true;
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        zes_intel_mem_cpu_visible_exp_state_t cpuVisibleState = {};
+        cpuVisibleState.stype = ZES_INTEL_STRUCTURE_TYPE_MEMORY_CPU_VISIBLE_EXP_STATE;
+        zes_mem_state_t state = {};
+        state.pNext = &cpuVisibleState;
+
+        EXPECT_EQ(zesMemoryGetState(handle, &state), ZE_RESULT_SUCCESS);
+        EXPECT_EQ(state.pNext, &cpuVisibleState);
+        EXPECT_EQ(state.size, NEO::probedSizeRegionOne);
+        EXPECT_EQ(state.free, NEO::unallocatedSizeRegionOne);
+        EXPECT_EQ(cpuVisibleState.cpuVisibleSize, mockCpuVisibleSizeRegionOne);
+        EXPECT_EQ(cpuVisibleState.cpuVisibleUsed, mockCpuVisibleUsedRegionOne);
+    }
+}
+
+TEST_F(SysmanDeviceMemoryFixtureI915, GivenCpuVisibleExtensionWhenCallingGetStateForSubdeviceThenCpuVisibleValuesOfSubdeviceRegionAreReturned) {
+    REQUIRE_DISCRETE_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto ioctlHelper = static_cast<SysmanMemoryMockIoctlHelper *>(pDrm->ioctlHelper.get());
+    ioctlHelper->returnCpuVisibleMemoryInfo = true;
+    auto pLinuxMemoryImp = std::make_unique<PublicLinuxMemoryImp>(pOsSysman, true, 1);
+
+    zes_intel_mem_cpu_visible_exp_state_t cpuVisibleState = {};
+    cpuVisibleState.stype = ZES_INTEL_STRUCTURE_TYPE_MEMORY_CPU_VISIBLE_EXP_STATE;
+    zes_mem_state_t state = {};
+    state.pNext = &cpuVisibleState;
+
+    EXPECT_EQ(pLinuxMemoryImp->getState(&state), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(state.size, NEO::probedSizeRegionFour);
+    EXPECT_EQ(state.free, NEO::unallocatedSizeRegionFour);
+    EXPECT_EQ(cpuVisibleState.cpuVisibleSize, mockCpuVisibleSizeRegionFour);
+    EXPECT_EQ(cpuVisibleState.cpuVisibleUsed, mockCpuVisibleUsedRegionFour);
+}
+
+TEST_F(SysmanDeviceMemoryFixtureI915, GivenUnsupportedExtensionStypeWhenCallingZesMemoryGetStateThenInvalidArgumentIsReturned) {
+    REQUIRE_DISCRETE_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        zes_base_state_t unsupportedState = {};
+        unsupportedState.stype = ZES_STRUCTURE_TYPE_MEM_STATE;
+        zes_intel_mem_cpu_visible_exp_state_t cpuVisibleState = {};
+        cpuVisibleState.stype = ZES_INTEL_STRUCTURE_TYPE_MEMORY_CPU_VISIBLE_EXP_STATE;
+        cpuVisibleState.pNext = &unsupportedState;
+        zes_mem_state_t state = {};
+        state.pNext = &cpuVisibleState;
+
+        EXPECT_EQ(zesMemoryGetState(handle, &state), ZE_RESULT_ERROR_INVALID_ARGUMENT);
+    }
+}
+
+TEST_F(SysmanDeviceMemoryFixtureI915, GivenCpuVisibleExtensionAndMemoryInfoCreationFailsWhenCallingZesMemoryGetStateThenCpuVisibleValuesAreZero) {
+    REQUIRE_DISCRETE_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto ioctlHelper = static_cast<SysmanMemoryMockIoctlHelper *>(pDrm->ioctlHelper.get());
+    ioctlHelper->returnEmptyMemoryInfo = true;
+    ioctlHelper->mockErrorNumber = EBUSY;
+    auto handles = getMemoryHandles(memoryHandleComponentCount);
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        zes_intel_mem_cpu_visible_exp_state_t cpuVisibleState = {};
+        cpuVisibleState.stype = ZES_INTEL_STRUCTURE_TYPE_MEMORY_CPU_VISIBLE_EXP_STATE;
+        cpuVisibleState.cpuVisibleSize = 0xDEADu;
+        cpuVisibleState.cpuVisibleUsed = 0xBEEFu;
+        zes_mem_state_t state = {};
+        state.pNext = &cpuVisibleState;
+
+        EXPECT_EQ(zesMemoryGetState(handle, &state), ZE_RESULT_ERROR_UNKNOWN);
+        EXPECT_EQ(cpuVisibleState.cpuVisibleSize, 0u);
+        EXPECT_EQ(cpuVisibleState.cpuVisibleUsed, 0u);
+    }
+    errno = 0;
 }
 
 class SysmanMultiDeviceMemoryFixture : public SysmanMultiDeviceFixture {
@@ -381,6 +524,32 @@ TEST_F(SysmanMultiDeviceMemoryFixture, GivenMemInfoIsEmptyWhenCallingGetStateThe
     EXPECT_EQ(result, ZE_RESULT_ERROR_UNKNOWN);
     EXPECT_EQ(state.free, 0u);
     EXPECT_EQ(state.size, 0u);
+}
+
+TEST_F(SysmanMultiDeviceMemoryFixture, GivenIntegratedDeviceAndCpuVisibleExtensionWhenCallingGetStateThenCpuVisibleValuesAreZero) {
+    REQUIRE_INTEGRATED_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto handles = getMemoryHandles(pOsSysman->getSubDeviceCount());
+    zes_intel_mem_cpu_visible_exp_state_t cpuVisibleState = {};
+    cpuVisibleState.stype = ZES_INTEL_STRUCTURE_TYPE_MEMORY_CPU_VISIBLE_EXP_STATE;
+    cpuVisibleState.cpuVisibleSize = 0xDEADu;
+    cpuVisibleState.cpuVisibleUsed = 0xBEEFu;
+    zes_mem_state_t state = {};
+    state.pNext = &cpuVisibleState;
+
+    EXPECT_EQ(zesMemoryGetState(handles[0], &state), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(cpuVisibleState.cpuVisibleSize, 0u);
+    EXPECT_EQ(cpuVisibleState.cpuVisibleUsed, 0u);
+}
+
+TEST_F(SysmanMultiDeviceMemoryFixture, GivenIntegratedDeviceAndUnsupportedExtensionStypeWhenCallingGetStateThenInvalidArgumentIsReturned) {
+    REQUIRE_INTEGRATED_DEVICE_OR_SKIP(*defaultHwInfo);
+    auto handles = getMemoryHandles(pOsSysman->getSubDeviceCount());
+    zes_base_state_t unsupportedState = {};
+    unsupportedState.stype = ZES_STRUCTURE_TYPE_MEM_STATE;
+    zes_mem_state_t state = {};
+    state.pNext = &unsupportedState;
+
+    EXPECT_EQ(zesMemoryGetState(handles[0], &state), ZE_RESULT_ERROR_INVALID_ARGUMENT);
 }
 
 } // namespace ult

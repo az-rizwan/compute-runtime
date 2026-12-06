@@ -12,10 +12,14 @@
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/memory_manager/memory_allocation.h"
 #include "shared/source/os_interface/os_context.h"
+#include "shared/source/os_interface/os_library.h"
 #include "shared/test/common/fixtures/device_fixture.h"
+#include "shared/test/common/fixtures/sip_external_lib_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/engine_descriptor_helper.h"
+#include "shared/test/common/helpers/mock_file_io.h"
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
+#include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_builtins.h"
 #include "shared/test/common/mocks/mock_compiler_interface.h"
@@ -36,9 +40,6 @@
 #include <map>
 
 using namespace NEO;
-namespace NEO {
-extern std::map<std::string, std::stringstream> virtualFileList;
-}
 
 struct RawBinarySipFixture : public DeviceWithoutSipFixture {
     void setUp() {
@@ -82,7 +83,14 @@ struct RawBinarySipFixture : public DeviceWithoutSipFixture {
     std::unique_ptr<VariableBackup<uint32_t>> backupFailAfterNFopenCount;
 };
 
-using RawBinarySipTest = Test<RawBinarySipFixture>;
+struct RawBinarySipTest : public Test<RawBinarySipFixture> {
+    void SetUp() override {
+        Test<RawBinarySipFixture>::SetUp();
+        if (SipKernel::isExternalLibRequired(pDevice->getGfxCoreHelper())) {
+            GTEST_SKIP();
+        }
+    }
+};
 
 TEST_F(RawBinarySipTest, givenRawBinaryFileWhenInitSipKernelThenSipIsLoadedFromFile) {
     bool ret = SipKernel::initSipKernel(SipKernelType::csr, *pDevice);
@@ -108,6 +116,35 @@ TEST_F(RawBinarySipTest, givenRawBinaryFileWhenInitSipKernelThenSipIsLoadedFromF
 
     auto header = SipKernel::getSipKernel(*pDevice, nullptr).getStateSaveAreaHeader();
     EXPECT_NE(0u, header.size());
+
+    SipKernel::freeSipKernels(&pDevice->getRootDeviceEnvironmentRef(), pDevice->getMemoryManager());
+}
+
+TEST_F(RawBinarySipTest, givenRawBinaryFileWithStateSaveAreaHeaderWhenInitCsrSipKernelThenPreemptionSurfaceSizeIsSetFromHeader) {
+    auto fileContent = MockSipData::createStateSaveAreaHeader(3);
+    IoFunctions::mockFtellReturn = static_cast<long int>(fileContent.size());
+    IoFunctions::mockFreadReturn = fileContent.size();
+    VariableBackup<char *> freadBufferBackup{&IoFunctions::mockFreadBuffer, fileContent.data()};
+    pDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->capabilityTable.requiredPreemptionSurfaceSize = 0;
+
+    EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+
+    auto sipKernel = pDevice->getRootDeviceEnvironment().sipKernels[static_cast<uint32_t>(SipKernelType::csr)].get();
+    ASSERT_NE(nullptr, sipKernel);
+    auto expectedSize = sipKernel->getStateSaveAreaSize(pDevice);
+    EXPECT_NE(0u, expectedSize);
+    EXPECT_EQ(expectedSize, pDevice->getHardwareInfo().capabilityTable.requiredPreemptionSurfaceSize);
+
+    SipKernel::freeSipKernels(&pDevice->getRootDeviceEnvironmentRef(), pDevice->getMemoryManager());
+}
+
+TEST_F(RawBinarySipTest, givenRawBinaryFileWithoutStateSaveAreaHeaderWhenInitCsrSipKernelThenPreemptionSurfaceSizeIsNotChanged) {
+    constexpr size_t defaultPreemptionSurfaceSize = 0x1234;
+    pDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->capabilityTable.requiredPreemptionSurfaceSize = defaultPreemptionSurfaceSize;
+
+    EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+
+    EXPECT_EQ(defaultPreemptionSurfaceSize, pDevice->getHardwareInfo().capabilityTable.requiredPreemptionSurfaceSize);
 
     SipKernel::freeSipKernels(&pDevice->getRootDeviceEnvironmentRef(), pDevice->getMemoryManager());
 }
@@ -1101,12 +1138,12 @@ HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibNotRequiredAndGetSipBinaryF
     EXPECT_EQ(SipClassType::externalLib, SipKernel::selectSipClassType(gfxCoreHelper));
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndLoadBinarySipFromFileSetWhenSelectingSipClassThenRawBinaryFromFileIsSelected) {
+HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndLoadBinarySipFromFileSetWhenSelectingSipClassThenExternalLibIsSelected) {
     DebugManagerStateRestore restorer;
     debugManager.flags.LoadBinarySipFromFile.set("sip.bin");
     MockGfxCoreHelperHw<FamilyType> gfxCoreHelper;
     gfxCoreHelper.sipExternalLibRequired = true;
-    EXPECT_EQ(SipClassType::rawBinaryFromFile, SipKernel::selectSipClassType(gfxCoreHelper));
+    EXPECT_EQ(SipClassType::externalLib, SipKernel::selectSipClassType(gfxCoreHelper));
 }
 
 HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibNotRequiredAndLoadBinarySipFromFileSetWhenSelectingSipClassThenRawBinaryFromFileIsSelected) {
@@ -1116,12 +1153,12 @@ HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibNotRequiredAndLoadBinarySip
     EXPECT_EQ(SipClassType::rawBinaryFromFile, SipKernel::selectSipClassType(gfxCoreHelper));
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenGetSipBinaryFromExternalLibAndLoadBinarySipFromFileSetWhenSelectingSipClassThenRawBinaryFromFileIsSelected) {
+HWTEST_F(DebugExternalLibSipTest, givenGetSipBinaryFromExternalLibAndLoadBinarySipFromFileSetWhenSelectingSipClassThenExternalLibIsSelected) {
     DebugManagerStateRestore restorer;
     debugManager.flags.GetSipBinaryFromExternalLib.set(1);
     debugManager.flags.LoadBinarySipFromFile.set("sip.bin");
     MockGfxCoreHelperHw<FamilyType> gfxCoreHelper;
-    EXPECT_EQ(SipClassType::rawBinaryFromFile, SipKernel::selectSipClassType(gfxCoreHelper));
+    EXPECT_EQ(SipClassType::externalLib, SipKernel::selectSipClassType(gfxCoreHelper));
 }
 
 HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibNotRequiredWhenCheckingIfExternalLibIsRequiredThenFalseIsReturned) {
@@ -1142,61 +1179,141 @@ HWTEST_F(DebugExternalLibSipTest, givenGetSipBinaryFromExternalLibSetWhenCheckin
     EXPECT_TRUE(SipKernel::isExternalLibRequired(gfxCoreHelper));
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndLoadBinarySipFromFileSetWhenCheckingIfExternalLibIsRequiredThenTrueIsReturned) {
+TEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndNotAvailableWhenInitSipKernelThenFalseIsReturnedAndErrorIsPrinted) {
     DebugManagerStateRestore restorer;
-    debugManager.flags.LoadBinarySipFromFile.set("sip.bin");
-    MockGfxCoreHelperHw<FamilyType> gfxCoreHelper;
-    gfxCoreHelper.sipExternalLibRequired = true;
-    EXPECT_TRUE(SipKernel::isExternalLibRequired(gfxCoreHelper));
-}
-
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndNotAvailableWhenInitSipKernelThenAbortIsCalled) {
-    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*pDevice->executionEnvironment->rootDeviceEnvironments[0]};
-    gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = true;
+    debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+    debugManager.flags.PrintDebugMessages.set(1);
     VariableBackup<bool> mockSipBackup(&MockSipData::useMockSip, false);
     VariableBackup sipClassBackup(&MockSipKernel::classType);
     pDevice->getRootDeviceEnvironmentRef().sipExternalLib.reset();
-    EXPECT_THROW(SipKernel::initSipKernel(SipKernelType::dbgBindless, *pDevice), std::exception);
+    pDevice->getRootDeviceEnvironmentRef().sipExternalLibLookupDone = true;
+    StreamCapture capture;
+    capture.captureStderr();
+
+    EXPECT_FALSE(SipKernel::initSipKernel(SipKernelType::dbgBindless, *pDevice));
+
+    EXPECT_EQ(std::string("SIP external library is required but not available.\n"), capture.getCapturedStderr());
+    EXPECT_EQ(nullptr, pDevice->getRootDeviceEnvironment().sipKernels[static_cast<uint32_t>(SipKernelType::dbgBindless)]);
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndAvailableWhenInitSipKernelThenSipKernelIsCreatedFromExternalLib) {
-    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*pDevice->executionEnvironment->rootDeviceEnvironments[0]};
-    gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = true;
-    VariableBackup<bool> mockSipBackup(&MockSipData::useMockSip, false);
-    VariableBackup sipClassBackup(&MockSipKernel::classType);
-    auto lib = new MockSipExternalLib();
-    lib->getSipKernelBinaryRetBinary = std::vector<char>{0x1, 0x2, 0x3, 0x4};
-    lib->getSipKernelBinaryStateSaveAreaHeader = std::vector<char>{'t', 's', 's', 'a', 'r', 'e', 'a', 0};
-    pDevice->getRootDeviceEnvironmentRef().sipExternalLib.reset(lib);
+struct SipKernelFromSipExternalLibTest : public DebugExternalLibSipTest, public SipExternalLibFixture {
+    void SetUp() override {
+        DebugExternalLibSipTest::SetUp();
+        MockSipData::useMockSip = false;
+        debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+        this->injectSipLib(*this->pDevice);
+        this->sipExternalLib->getStateSaveAreaSizeRetValue = MemoryConstants::pageSize;
+    }
+
+    const SipKernel *getInitializedSipKernel(SipKernelType type) const {
+        return this->pDevice->getRootDeviceEnvironment().sipKernels[static_cast<uint32_t>(type)].get();
+    }
+
+    DebugManagerStateRestore restorer;
+    VariableBackup<bool> mockSipBackup{&MockSipData::useMockSip};
+    VariableBackup<SipClassType> sipClassBackup{&MockSipKernel::classType};
+};
+
+TEST_F(SipKernelFromSipExternalLibTest, givenSipExternalLibFailingToCreateSipKernelBinaryWhenInitSipKernelThenFalseIsReturned) {
+    sipExternalLib->getSipKernelBinaryRetValue = -1;
+
+    EXPECT_FALSE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_EQ(nullptr, getInitializedSipKernel(SipKernelType::csr));
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenSipExternalLibFailingToCreateRegisterDescriptorMapWhenInitSipKernelThenFalseIsReturned) {
+    sipExternalLib->createRegisterDescriptorMapRetValue = false;
+
+    EXPECT_FALSE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_EQ(nullptr, getInitializedSipKernel(SipKernelType::csr));
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenCsrSipKernelTypeWhenInitSipKernelThenSipKernelIsCreatedFromSipExternalLibAndPreemptionSurfaceSizeIsSet) {
+    auto builtIns = new MockBuiltins();
+    MockRootDeviceEnvironment::resetBuiltins(&pDevice->getRootDeviceEnvironmentRef(), builtIns);
+
+    EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_FALSE(builtIns->getSipKernelCalled);
+    EXPECT_EQ(SipClassType::externalLib, MockSipKernel::classType);
+    EXPECT_EQ(SipKernelType::csr, sipExternalLib->getSipKernelBinaryCapturedType);
+    auto sipKernel = getInitializedSipKernel(SipKernelType::csr);
+    ASSERT_NE(nullptr, sipKernel);
+    EXPECT_EQ(sipExternalLib->getSipKernelBinaryRetBinary, sipKernel->getBinary());
+    EXPECT_EQ(sipExternalLib->getSipKernelBinaryStateSaveAreaHeader, sipKernel->getStateSaveAreaHeader());
+    EXPECT_EQ(MemoryConstants::pageSize, pDevice->getHardwareInfo().capabilityTable.requiredPreemptionSurfaceSize);
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenLoadBinarySipFromFileWhenInitSipKernelThenSipBinaryIsReplacedFromFileAndRestComesFromSipExternalLib) {
+    char fileBinary[] = {'f', 'i', 'l', 'e', 's', 'i', 'p', '!'};
+    VariableBackup<long int> ftellBackup{&IoFunctions::mockFtellReturn, static_cast<long int>(sizeof(fileBinary))};
+    VariableBackup<size_t> freadBackup{&IoFunctions::mockFreadReturn, sizeof(fileBinary)};
+    VariableBackup<char *> freadBufferBackup{&IoFunctions::mockFreadBuffer, fileBinary};
+    debugManager.flags.LoadBinarySipFromFile.set("sip.bin");
+
+    EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+
+    EXPECT_EQ(SipClassType::externalLib, MockSipKernel::classType);
+    auto sipKernel = getInitializedSipKernel(SipKernelType::csr);
+    ASSERT_NE(nullptr, sipKernel);
+    EXPECT_EQ(std::vector<char>(std::begin(fileBinary), std::end(fileBinary)), sipKernel->getBinary());
+    EXPECT_EQ(0, memcmp(fileBinary, sipKernel->getSipAllocation()->getUnderlyingBuffer(), sizeof(fileBinary)));
+    EXPECT_EQ(sipExternalLib->getSipKernelBinaryStateSaveAreaHeader, sipKernel->getStateSaveAreaHeader());
+    EXPECT_EQ(MemoryConstants::pageSize, pDevice->getHardwareInfo().capabilityTable.requiredPreemptionSurfaceSize);
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenLoadBinarySipFromFileThatCannotBeReadWhenInitSipKernelThenFalseIsReturned) {
+    VariableBackup<FILE *> fopenBackup{&IoFunctions::mockFopenReturned, nullptr};
+    debugManager.flags.LoadBinarySipFromFile.set("sip.bin");
+
+    EXPECT_FALSE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_EQ(nullptr, getInitializedSipKernel(SipKernelType::csr));
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenSipExternalLibKernelWithoutStateSaveAreaHeaderWhenInitCsrSipKernelThenAbortIsCalled) {
+    sipExternalLib->getSipKernelBinaryStateSaveAreaHeader = {};
+
+    EXPECT_THROW(SipKernel::initSipKernel(SipKernelType::csr, *pDevice), std::exception);
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenDbgBindlessSipKernelTypeWhenInitSipKernelThenSipKernelIsCreatedFromSipExternalLib) {
+
     EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::dbgBindless, *pDevice));
     EXPECT_EQ(SipClassType::externalLib, MockSipKernel::classType);
-    EXPECT_NE(nullptr, pDevice->getRootDeviceEnvironment().sipKernels[static_cast<uint32_t>(SipKernelType::dbgBindless)].get());
-    SipKernel::freeSipKernels(&pDevice->getRootDeviceEnvironmentRef(), pDevice->getMemoryManager());
+    EXPECT_EQ(SipKernelType::dbgBindless, sipExternalLib->getSipKernelBinaryCapturedType);
+    EXPECT_NE(nullptr, getInitializedSipKernel(SipKernelType::dbgBindless));
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredWhenGetSipExternalLibInterfaceIsCalledThenNullptrReturned) {
-    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*pDevice->executionEnvironment->rootDeviceEnvironments[0]};
-    gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = true;
+TEST_F(SipKernelFromSipExternalLibTest, givenFailingSipAllocationWhenInitSipKernelThenFalseIsReturned) {
+    auto mockMemoryManager = new MockMemoryManager();
+    mockMemoryManager->isMockHostMemoryManager = true;
+    mockMemoryManager->forceFailureInPrimaryAllocation = true;
+    pDevice->executionEnvironment->memoryManager.reset(mockMemoryManager);
+
+    EXPECT_FALSE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_EQ(nullptr, getInitializedSipKernel(SipKernelType::csr));
+}
+
+TEST_F(SipKernelFromSipExternalLibTest, givenSipKernelAlreadyInitializedWhenInitSipKernelThenSipExternalLibIsNotUsedAgain) {
+    pDevice->getRootDeviceEnvironmentRef().sipKernels[static_cast<uint32_t>(SipKernelType::csr)] = std::make_unique<SipKernel>(SipKernelType::csr, nullptr, std::vector<char>(), std::vector<char>());
+
+    EXPECT_TRUE(SipKernel::initSipKernel(SipKernelType::csr, *pDevice));
+    EXPECT_EQ(SipClassType::externalLib, MockSipKernel::classType);
+    EXPECT_EQ(0u, sipExternalLib->getSipKernelBinaryCalled);
+}
+
+TEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndFailingToLoadWhenGetSipExternalLibInterfaceIsCalledThenNullptrReturned) {
+    VariableBackup<decltype(NEO::OsLibrary::loadFunc)> loadFuncBackup{&NEO::OsLibrary::loadFunc, [](const OsLibraryCreateProperties &) -> OsLibrary * { return nullptr; }};
+    DebugManagerStateRestore restorer;
+    debugManager.flags.GetSipBinaryFromExternalLib.set(1);
     EXPECT_EQ(nullptr, pDevice->getSipExternalLibInterface());
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredWhenGetStateSaveAreaSizeCalledThenSizeIsReturned) {
-    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*pDevice->executionEnvironment->rootDeviceEnvironments[0]};
-    gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = true;
-    auto lib = new MockSipExternalLib();
-    lib->getStateSaveAreaSizeRetValue = 17381;
-    pDevice->getRootDeviceEnvironmentRef().sipExternalLib.reset(lib);
+TEST_F(SipKernelFromSipExternalLibTest, givenSipExternalLibRequiredWhenGetStateSaveAreaSizeCalledThenSizeIsReturned) {
+    sipExternalLib->getStateSaveAreaSizeRetValue = 17381;
     EXPECT_EQ(alignUp(17381u, MemoryConstants::pageSize), SipKernel::getSipKernel(*pDevice, nullptr).getStateSaveAreaSize(pDevice));
 }
 
-HWTEST_F(DebugExternalLibSipTest, givenSipExternalLibRequiredAndDebugSipKernelWhenGetStateSaveAreaSizeCalledThenSizeIsReturned) {
-    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*pDevice->executionEnvironment->rootDeviceEnvironments[0]};
-    gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = true;
-    auto lib = new MockSipExternalLib();
-    lib->getSipKernelBinaryRetBinary = std::vector<char>{0x1, 0x2, 0x3, 0x4};
-    lib->getSipKernelBinaryStateSaveAreaHeader = std::vector<char>{'t', 's', 's', 'a', 'r', 'e', 'a', 0};
-    lib->getSipKernelBinaryRetValue = 0;
-    lib->getStateSaveAreaSizeRetValue = 17381;
-    pDevice->getRootDeviceEnvironmentRef().sipExternalLib.reset(lib);
+TEST_F(SipKernelFromSipExternalLibTest, givenSipExternalLibRequiredAndDebugSipKernelWhenGetStateSaveAreaSizeCalledThenSizeIsReturned) {
+    sipExternalLib->getStateSaveAreaSizeRetValue = 17381;
     EXPECT_EQ(alignUp(17381u, MemoryConstants::pageSize), SipKernel::getDebugSipKernel(*pDevice).getStateSaveAreaSize(pDevice));
 }

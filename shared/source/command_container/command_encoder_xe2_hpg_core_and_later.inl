@@ -5,9 +5,7 @@
  *
  */
 
-#include "shared/source/gmm_helper/client_context/gmm_client_context.h"
 #include "shared/source/gmm_helper/gmm.h"
-#include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/hw_walk_order.h"
@@ -66,8 +64,6 @@ template <typename InterfaceDescriptorType>
 void EncodeDispatchKernel<Family>::encodeSlmSizePerSubSlice(InterfaceDescriptorType *pInterfaceDescriptor, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeSlmSizePerSubSliceArgs &slmArgs) {
     using PREFERRED_SLM_ALLOCATION_SIZE = typename InterfaceDescriptorType::PREFERRED_SLM_ALLOCATION_SIZE;
 
-    const uint32_t threadGroupCountSharingSubsliceSlm = EncodeDispatchKernel<Family>::calculateThreadGroupCountSharingSubsliceSlm(rootDeviceEnvironment, slmArgs);
-
     const auto &releaseHelper = rootDeviceEnvironment.getReleaseHelper();
     const uint32_t alignedSlmSizePerThreadGroup = EncodeDispatchKernel<Family>::alignSlmSizePerThreadGroup(slmArgs.slmTotalSizePerThreadGroup, releaseHelper);
 
@@ -80,7 +76,9 @@ void EncodeDispatchKernel<Family>::encodeSlmSizePerSubSlice(InterfaceDescriptorT
     case SlmPolicy::slmPolicyLargeSlm:
         [[fallthrough]];
     default:
-        slmSizePerSubslice = alignedSlmSizePerThreadGroup * threadGroupCountSharingSubsliceSlm;
+        if (alignedSlmSizePerThreadGroup != 0u) {
+            slmSizePerSubslice = alignedSlmSizePerThreadGroup * EncodeDispatchKernel<Family>::calculateThreadGroupCountSharingSubsliceSlm(rootDeviceEnvironment, slmArgs);
+        }
         break;
     }
 
@@ -107,15 +105,22 @@ void EncodeDispatchKernel<Family>::encodeSlmSizePerSubSlice(InterfaceDescriptorT
 template <typename Family>
 template <typename WalkerType, typename InterfaceDescriptorType>
 void EncodeDispatchKernel<Family>::encodeComputeDispatchAllWalker(WalkerType &walkerCmd, const InterfaceDescriptorType *idd, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeWalkerArgs &walkerArgs) {
-    bool computeDispatchAllWalkerEnable = walkerArgs.kernelExecutionType == KernelExecutionType::concurrent || (rootDeviceEnvironment.getProductHelper().adjustDispatchAllRequired(*rootDeviceEnvironment.getHardwareInfo()) &&
-                                                                                                                idd &&
+    walkerCmd.setComputeDispatchAllWalkerEnable(EncodeDispatchKernel<Family>::isComputeDispatchAllWalkerEnabled(walkerCmd, idd, rootDeviceEnvironment, walkerArgs));
+}
+
+template <typename Family>
+template <typename WalkerType, typename InterfaceDescriptorType>
+bool EncodeDispatchKernel<Family>::isComputeDispatchAllWalkerEnabled(const WalkerType &walkerCmd, const InterfaceDescriptorType *idd, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeWalkerArgs &walkerArgs) {
+    bool computeDispatchAllWalkerEnable = walkerArgs.kernelExecutionType == KernelExecutionType::concurrent || (idd &&
                                                                                                                 idd->getThreadGroupDispatchSize() == InterfaceDescriptorType::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_1 &&
-                                                                                                                walkerCmd.getThreadGroupIdXDimension() * walkerCmd.getThreadGroupIdYDimension() * walkerCmd.getThreadGroupIdZDimension() * idd->getNumberOfThreadsInGpgpuThreadGroup() < walkerArgs.maxFrontEndThreads);
+                                                                                                                isDispatchAllWalkerCandidate(rootDeviceEnvironment,
+                                                                                                                                             walkerCmd.getThreadGroupIdXDimension() * walkerCmd.getThreadGroupIdYDimension() * walkerCmd.getThreadGroupIdZDimension() * idd->getNumberOfThreadsInGpgpuThreadGroup(),
+                                                                                                                                             walkerArgs.maxFrontEndThreads));
     int32_t overrideComputeDispatchAllWalkerEnable = debugManager.flags.ComputeDispatchAllWalkerEnableInComputeWalker.get();
     if (overrideComputeDispatchAllWalkerEnable != -1) {
         computeDispatchAllWalkerEnable = !!overrideComputeDispatchAllWalkerEnable;
     }
-    walkerCmd.setComputeDispatchAllWalkerEnable(computeDispatchAllWalkerEnable);
+    return computeDispatchAllWalkerEnable;
 }
 
 template <typename Family>
@@ -124,16 +129,14 @@ void EncodeSurfaceState<Family>::disableCompressionFlags(R_SURFACE_STATE *surfac
 
 template <typename Family>
 void EncodeSurfaceState<Family>::appendImageCompressionParams(R_SURFACE_STATE *surfaceState, GraphicsAllocation *allocation,
-                                                              GmmHelper *gmmHelper, bool imageFromBuffer, ImagePlane plane) {
+                                                              bool imageFromBuffer, ImagePlane plane) {
     if (!allocation->isCompressionEnabled()) {
         return;
     }
 
     using COMPRESSION_FORMAT = typename R_SURFACE_STATE::COMPRESSION_FORMAT;
 
-    auto gmmResourceInfo = allocation->getDefaultGmm()->gmmResourceInfo.get();
-
-    auto compressionFormat = gmmHelper->getClientContext()->getSurfaceStateCompressionFormat(gmmResourceInfo->getResourceFormat());
+    auto compressionFormat = allocation->getDefaultGmm()->gmmResourceInfo->getSurfaceStateCompressionFormat();
 
     surfaceState->setCompressionFormat(static_cast<COMPRESSION_FORMAT>(compressionFormat));
 }
@@ -193,7 +196,7 @@ void appendMidthreadPreemptionDelayTimer(StateComputeModeType &stateComputeMode,
 }
 
 template <typename Family>
-void EncodeSurfaceState<Family>::setCoherencyType(R_SURFACE_STATE *surfaceState, COHERENCY_TYPE coherencyType) {
+void EncodeSurfaceState<Family>::setCoherencyType(R_SURFACE_STATE *surfaceState, bool cpuCoherent) {
 }
 
 template <typename Family>

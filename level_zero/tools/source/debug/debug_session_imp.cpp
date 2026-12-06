@@ -13,6 +13,7 @@
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/helpers/basic_math.h"
+#include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/file_io.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/hw_info.h"
@@ -29,13 +30,14 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 
 namespace L0 {
 
 using SipTransferAddr = DebugSessionImp::SipTransferAddr;
 using SipRegisterPacker = DebugSessionImp::SipRegisterPacker;
 
-static NEO::SipLibThreadId euThreadIdToSip(EuThread::ThreadId threadId) {
+NEO::SipLibThreadId DebugSessionImp::euThreadIdToSip(EuThread::ThreadId threadId) {
     return NEO::SipLibThreadId{
         .slice = static_cast<uint32_t>(threadId.slice),
         .subslice = static_cast<uint32_t>(threadId.subslice),
@@ -399,7 +401,7 @@ ze_result_t DebugSessionImp::interrupt(ze_device_thread_t thread) {
     return ZE_RESULT_SUCCESS;
 }
 
-uint32_t DebugSessionImp::readSipMemory(void *userArg, uint32_t offset, uint32_t size, void *destination) {
+uint32_t NEO_SIP_MEMORY_CALLBACK DebugSessionImp::readSipMemory(void *userArg, uint32_t offset, uint32_t size, void *destination) {
     struct SipMemoryAccessArgs *args = reinterpret_cast<struct SipMemoryAccessArgs *>(userArg);
     if (args->debugSession->readGpuMemory(args->contextHandle, static_cast<char *>(destination), size, offset + args->gpuVa) != ZE_RESULT_SUCCESS) {
         return 0;
@@ -407,7 +409,7 @@ uint32_t DebugSessionImp::readSipMemory(void *userArg, uint32_t offset, uint32_t
     return size;
 }
 
-uint32_t DebugSessionImp::writeSipMemory(void *userArg, uint32_t offset, uint32_t size, void *source) {
+uint32_t NEO_SIP_MEMORY_CALLBACK DebugSessionImp::writeSipMemory(void *userArg, uint32_t offset, uint32_t size, void *source) {
     struct SipMemoryAccessArgs *args = reinterpret_cast<struct SipMemoryAccessArgs *>(userArg);
     if (args->debugSession->writeGpuMemory(args->contextHandle, static_cast<const char *>(source), size, offset + args->gpuVa) != ZE_RESULT_SUCCESS) {
         return 0;
@@ -1353,6 +1355,72 @@ NEO::SipRegisterType DebugSessionImp::getSipRegisterType(zet_debug_regset_type_i
     return SipRegisterType::eInvalid;
 }
 
+static bool isRegisterCountThreadSpecific(NEO::SipRegisterType type) {
+    return (type == NEO::SipRegisterType::eGRF) ||
+           (type == NEO::SipRegisterType::eScalar);
+}
+
+bool DebugSessionImp::getRegisterAccessProperties(EuThread::ThreadId *threadId, uint32_t *pCount, zet_debug_regset_properties_t *pRegisterSetProperties) {
+    auto sipExternalLib = getSipExternalLibInterface();
+
+    for (uint32_t i = 0; i < *pCount; i++) {
+        auto sipRegisterType = getSipRegisterType(static_cast<zet_debug_regset_type_intel_gpu_t>(pRegisterSetProperties[i].type));
+        if (!isRegisterCountThreadSpecific(sipRegisterType)) {
+            continue;
+        }
+        uint32_t registerCount = 0;
+        uint32_t registerStartOffset = 0;
+        if (!sipExternalLib->getSipLibRegisterAccess(this->getSipHandle(allThreads[*threadId]->getMemoryHandle()), euThreadIdToSip(*threadId), sipRegisterType, &registerCount, &registerStartOffset)) {
+            return false;
+        }
+        pRegisterSetProperties[i].count = registerCount;
+    }
+
+    return true;
+}
+
+bool DebugSessionImp::openSipWrapper(uint64_t contextHandle, uint64_t gpuVa) {
+    auto sipExternalLib = getSipExternalLibInterface();
+    UNRECOVERABLE_IF(!sipExternalLib);
+    auto sipSessionIt = sipSessions.try_emplace(contextHandle).first;
+    auto &sipSession = sipSessionIt->second;
+    if (sipSession.handle != nullptr) {
+        sipExternalLib->closeSipSession(sipSession.handle);
+    }
+    sipSession = {nullptr, {this, contextHandle, gpuVa}};
+    if (!sipExternalLib->openSipSession(&sipSession.handle, &DebugSessionImp::readSipMemory, &DebugSessionImp::writeSipMemory, &sipSession.args)) {
+        sipSessions.erase(sipSessionIt);
+        return false;
+    }
+    return true;
+}
+
+void *DebugSessionImp::getSipHandle(uint64_t contextHandle) {
+    if (auto it = sipSessions.find(contextHandle); it != sipSessions.end()) {
+        return it->second.handle;
+    }
+    return nullptr;
+}
+
+void DebugSessionImp::closeExternalSipHandles() {
+    if (sipSessions.empty()) {
+        return;
+    }
+    auto sipExternalLib = getSipExternalLibInterface();
+    for (auto &[contextHandle, sipSession] : sipSessions) {
+        sipExternalLib->closeSipSession(sipSession.handle);
+    }
+    sipSessions.clear();
+}
+
+DebugSessionImp::~DebugSessionImp() {
+    closeExternalSipHandles();
+}
+
+bool DebugSessionImp::getThreadSipCounter(const void *stateSaveArea, L0::EuThread *thread, const NEO::StateSaveAreaHeader *stateSaveAreaHeader, uint64_t *sipThreadCounter) {
+    return getThreadSipCounterWithMemHandle(stateSaveArea, thread, stateSaveAreaHeader, sipThreadCounter, thread->getMemoryHandle());
+}
+
 std::optional<NEO::RegsetDescExt> DebugSessionImp::typeToRegsetDescExt(zet_debug_regset_type_intel_gpu_t type, L0::Device *device) {
     auto sipLibInterface = device->getNEODevice()->getSipExternalLibInterface();
     switch (type) {
@@ -1761,7 +1829,7 @@ ze_result_t DebugSessionImp::registersAccessHelper(const EuThread *thread, const
     }
 
     size_t startRegOffset = 0;
-    auto sipLibInterface = connectedDevice->getNEODevice()->getSipExternalLibInterface();
+    auto sipLibInterface = getSipExternalLibInterface();
     if (sipLibInterface) {
         uint32_t registerCount = 0;
         uint32_t registerStartOffset = 0;
@@ -1969,7 +2037,7 @@ ze_result_t DebugSessionImp::cmdRegisterAccessHelperV5(const EuThread::ThreadId 
         return ZE_RESULT_ERROR_UNKNOWN;
     }
 
-    auto sipLibInterface = connectedDevice->getNEODevice()->getSipExternalLibInterface();
+    auto sipLibInterface = getSipExternalLibInterface();
     UNRECOVERABLE_IF(!sipLibInterface);
     uint32_t registerStartOffset = 0;
     bool ok = sipLibInterface->getSipLibRegisterAccess(this->getSipHandle(memoryHandle), euThreadIdToSip(thread.getThreadId()), NEO::SipRegisterType::eCommand, nullptr, &registerStartOffset);
@@ -2466,6 +2534,116 @@ ze_result_t DebugSessionImp::readMemViaSipTransaction(NEO::SipKernel::Command co
 
     const uint64_t memoryHandle = allThreads.at(threadId)->getMemoryHandle();
     return readGpuMemory(memoryHandle, static_cast<char *>(buffer), size, addrs.gpuMemOffset);
+}
+
+template <class BufferType, bool write>
+ze_result_t DebugSessionImp::slmMemoryAccess(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, BufferType buffer) {
+    ze_result_t status;
+
+    if (!sipSupportsSlm) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_VERSION;
+    }
+
+    NEO::SipCommandRegisterValues sipCommand = {{0}};
+
+    uint64_t offset = desc->address & maxNBitValue(slmAddressSpaceTag);
+    // SIP accesses SLM in units of slmSendBytesSize at offset alignment of slmSendBytesSize
+    uint32_t frontPadding = offset % slmSendBytesSize;
+    uint64_t alignedOffset = offset - frontPadding;
+    uint32_t remainingSlmSendUnits = static_cast<uint32_t>(std::ceil(static_cast<float>(size) / slmSendBytesSize));
+
+    if ((size + frontPadding) > (remainingSlmSendUnits * slmSendBytesSize)) {
+        remainingSlmSendUnits++;
+    }
+
+    auto tmpBuffer = std::make_unique<char[]>(remainingSlmSendUnits * slmSendBytesSize);
+
+    if constexpr (write) {
+        size_t tailPadding = (size % slmSendBytesSize) ? slmSendBytesSize - (size % slmSendBytesSize) : 0;
+        if ((frontPadding || tailPadding)) {
+            zet_debug_memory_space_desc_t alignedDesc = *desc;
+            alignedDesc.address = desc->address - frontPadding;
+            size_t alignedSize = remainingSlmSendUnits * slmSendBytesSize;
+
+            status = slmMemoryAccess<void *, false>(threadId, &alignedDesc, alignedSize, tmpBuffer.get());
+            if (status != ZE_RESULT_SUCCESS) {
+                return status;
+            }
+        }
+
+        memcpy_s(tmpBuffer.get() + frontPadding, size, buffer, size);
+    }
+
+    status = waitForCmdReady(threadId, sipRetryCount);
+    if (status != ZE_RESULT_SUCCESS) {
+        return status;
+    }
+
+    uint32_t loops = static_cast<uint32_t>(std::ceil(static_cast<float>(remainingSlmSendUnits) / maxUnitsPerLoop));
+    uint32_t accessUnits = 0;
+    uint32_t countReadyBytes = 0;
+    sipCommand.sip_commandValues.offset = alignedOffset;
+
+    for (uint32_t loop = 0; loop < loops; loop++) {
+
+        if (remainingSlmSendUnits >= maxUnitsPerLoop) {
+            accessUnits = maxUnitsPerLoop;
+        } else {
+            accessUnits = remainingSlmSendUnits;
+        }
+
+        if constexpr (write) {
+            sipCommand.sip_commandValues.command = static_cast<uint32_t>(NEO::SipKernel::Command::slmWrite);
+            sipCommand.sip_commandValues.size = static_cast<uint32_t>(accessUnits);
+            memcpy_s(sipCommand.sip_commandValues.buffer, accessUnits * slmSendBytesSize, tmpBuffer.get() + countReadyBytes, accessUnits * slmSendBytesSize);
+        } else {
+            sipCommand.sip_commandValues.command = static_cast<uint32_t>(NEO::SipKernel::Command::slmRead);
+            sipCommand.sip_commandValues.size = static_cast<uint32_t>(accessUnits);
+        }
+
+        status = cmdRegisterAccessHelper(threadId, sipCommand, true);
+        if (status != ZE_RESULT_SUCCESS) {
+            return status;
+        }
+
+        status = resumeImp(std::vector<EuThread::ThreadId>{threadId}, threadId.tileIndex);
+        if (status != ZE_RESULT_SUCCESS) {
+            return status;
+        }
+
+        status = waitForCmdReady(threadId, sipRetryCount);
+        if (status != ZE_RESULT_SUCCESS) {
+            return status;
+        }
+
+        if constexpr (!write) { // Read need an extra access to retrieve data
+            status = cmdRegisterAccessHelper(threadId, sipCommand, false);
+            if (status != ZE_RESULT_SUCCESS) {
+                return status;
+            }
+
+            memcpy_s(tmpBuffer.get() + countReadyBytes, accessUnits * slmSendBytesSize, sipCommand.sip_commandValues.buffer, accessUnits * slmSendBytesSize);
+        }
+
+        remainingSlmSendUnits -= accessUnits;
+        countReadyBytes += accessUnits * slmSendBytesSize;
+        alignedOffset += accessUnits * slmSendBytesSize;
+        sipCommand.sip_commandValues.offset = alignedOffset;
+    }
+
+    if constexpr (!write) {
+        memcpy_s(buffer, size, tmpBuffer.get() + frontPadding, size);
+    }
+
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t DebugSessionImp::slmMemoryReadV1(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, void *buffer) {
+    return slmMemoryAccess<void *, false>(threadId, desc, size, buffer);
+}
+
+ze_result_t DebugSessionImp::slmMemoryWriteV1(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, const void *buffer) {
+    return slmMemoryAccess<const void *, true>(threadId, desc, size, buffer);
 }
 
 ze_result_t DebugSessionImp::slmMemoryReadV2(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, void *buffer) {

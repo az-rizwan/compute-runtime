@@ -21,6 +21,7 @@
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/local_id_gen.h"
 #include "shared/source/helpers/pipe_control_args.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/source/helpers/timestamp_packet.h"
 #include "shared/source/image/image_surface_state.h"
@@ -34,6 +35,7 @@
 #include "shared/source/utilities/tag_allocator.h"
 
 #include "encode_surface_state_args.h"
+#include "metrics_library_api_1_0.h"
 
 namespace NEO {
 
@@ -73,6 +75,11 @@ bool GfxCoreHelperHw<Family>::isReducedSurfaceStateInUse(const RootDeviceEnviron
 template <typename Family>
 size_t GfxCoreHelperHw<Family>::getScratchSurfaceStateSize(const RootDeviceEnvironment &rootDeviceEnvironment) const {
     return getRenderSurfaceStateSize(rootDeviceEnvironment);
+}
+
+template <typename Family>
+size_t GfxCoreHelperHw<Family>::getSamplerStateSize() const {
+    return EncodeStates<Family>::getSamplerStateSize();
 }
 
 template <typename Family>
@@ -153,10 +160,10 @@ void GfxCoreHelperHw<Family>::programScratchSurfaceState(const RootDeviceEnviron
     bool isCompressionEnabled = gfxAlloc ? gfxAlloc->isCompressionEnabled() : false;
     if (isCompressionEnabled && !forceNonAuxMode) {
         // Its expected to not program pitch/qpitch/baseAddress for Aux surface in CCS scenarios
-        EncodeSurfaceState<Family>::setCoherencyType(&state, RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);
+        EncodeSurfaceState<Family>::setCoherencyType(&state, false);
         EncodeSurfaceState<Family>::setBufferAuxParamsForCCS(&state);
     } else {
-        EncodeSurfaceState<Family>::setCoherencyType(&state, RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT);
+        EncodeSurfaceState<Family>::setCoherencyType(&state, true);
         state.setAuxiliarySurfaceMode(AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE);
     }
     setL1CachePolicy(useL1Cache, &state, rootDeviceEnvironment.getHardwareInfo());
@@ -301,18 +308,21 @@ void MemorySynchronizationCommands<GfxFamily>::setSingleBarrier(void *commandsBu
 
     pipeControl.setConstantCacheInvalidationEnable(args.constantCacheInvalidationEnable);
     pipeControl.setInstructionCacheInvalidateEnable(args.instructionCacheInvalidateEnable);
-    pipeControl.setPipeControlFlushEnable(args.pipeControlFlushEnable);
-    pipeControl.setRenderTargetCacheFlushEnable(args.renderTargetCacheFlushEnable);
     pipeControl.setStateCacheInvalidationEnable(args.stateCacheInvalidationEnable);
     pipeControl.setTextureCacheInvalidationEnable(args.textureCacheInvalidationEnable);
-    pipeControl.setVfCacheInvalidationEnable(args.vfCacheInvalidationEnable);
     pipeControl.setTlbInvalidate(args.tlbInvalidation);
     pipeControl.setNotifyEnable(args.notifyEnable);
     pipeControl.setDcFlushEnable(args.dcFlushEnable);
-    pipeControl.setDepthCacheFlushEnable(args.depthCacheFlushEnable);
-    pipeControl.setDepthStallEnable(args.depthStallEnable);
     pipeControl.setProtectedMemoryDisable(args.protectedMemoryDisable);
     pipeControl.setCommandCacheInvalidateEnable(args.commandCacheInvalidateEnable);
+
+    if constexpr (UsesRenderPipeControlFlags<GfxFamily>) {
+        pipeControl.setPipeControlFlushEnable(args.pipeControlFlushEnable);
+        pipeControl.setRenderTargetCacheFlushEnable(args.renderTargetCacheFlushEnable);
+        pipeControl.setVfCacheInvalidationEnable(args.vfCacheInvalidationEnable);
+        pipeControl.setDepthCacheFlushEnable(args.depthCacheFlushEnable);
+        pipeControl.setDepthStallEnable(args.depthStallEnable);
+    }
 
     if constexpr (GfxFamily::isUsingGenericMediaStateClear) {
         pipeControl.setGenericMediaStateClear(args.genericMediaStateClear);
@@ -323,20 +333,22 @@ void MemorySynchronizationCommands<GfxFamily>::setSingleBarrier(void *commandsBu
         if (flushCachesMask & FlushCachesBitmask::dcFlush) {
             pipeControl.setDcFlushEnable(true);
         }
-        if (flushCachesMask & FlushCachesBitmask::renderTargetCache) {
-            pipeControl.setRenderTargetCacheFlushEnable(true);
-        }
         if (flushCachesMask & FlushCachesBitmask::instructionCache) {
             pipeControl.setInstructionCacheInvalidateEnable(true);
         }
         if (flushCachesMask & FlushCachesBitmask::textureCache) {
             pipeControl.setTextureCacheInvalidationEnable(true);
         }
-        if (flushCachesMask & FlushCachesBitmask::pipeControl) {
-            pipeControl.setPipeControlFlushEnable(true);
-        }
-        if (flushCachesMask & FlushCachesBitmask::vfCache) {
-            pipeControl.setVfCacheInvalidationEnable(true);
+        if constexpr (UsesRenderPipeControlFlags<GfxFamily>) {
+            if (flushCachesMask & FlushCachesBitmask::renderTargetCache) {
+                pipeControl.setRenderTargetCacheFlushEnable(true);
+            }
+            if (flushCachesMask & FlushCachesBitmask::pipeControl) {
+                pipeControl.setPipeControlFlushEnable(true);
+            }
+            if (flushCachesMask & FlushCachesBitmask::vfCache) {
+                pipeControl.setVfCacheInvalidationEnable(true);
+            }
         }
         if (flushCachesMask & FlushCachesBitmask::constantCache) {
             pipeControl.setConstantCacheInvalidationEnable(true);
@@ -350,19 +362,20 @@ void MemorySynchronizationCommands<GfxFamily>::setSingleBarrier(void *commandsBu
     }
     if (debugManager.flags.DoNotFlushCaches.get()) {
         pipeControl.setDcFlushEnable(false);
-        pipeControl.setRenderTargetCacheFlushEnable(false);
         pipeControl.setInstructionCacheInvalidateEnable(false);
         pipeControl.setTextureCacheInvalidationEnable(false);
-        pipeControl.setPipeControlFlushEnable(false);
-        pipeControl.setVfCacheInvalidationEnable(false);
         pipeControl.setConstantCacheInvalidationEnable(false);
         pipeControl.setStateCacheInvalidationEnable(false);
+        if constexpr (UsesRenderPipeControlFlags<GfxFamily>) {
+            pipeControl.setRenderTargetCacheFlushEnable(false);
+            pipeControl.setPipeControlFlushEnable(false);
+            pipeControl.setVfCacheInvalidationEnable(false);
+        }
     }
 
     if (postSyncMode != PostSyncMode::noWrite) {
         args.postSyncCmd = commandsBuffer;
-        pipeControl.setAddress(static_cast<uint32_t>(gpuAddress & 0x0000FFFFFFFFULL));
-        pipeControl.setAddressHigh(static_cast<uint32_t>(gpuAddress >> 32));
+        pipeControl.setAddress(gpuAddress);
     }
 
     if (postSyncMode == PostSyncMode::timestamp) {
@@ -545,9 +558,12 @@ void MemorySynchronizationCommands<GfxFamily>::addStateCacheFlush(LinearStream &
 
     PIPE_CONTROL cmd = GfxFamily::cmdInitPipeControl;
     cmd.setCommandStreamerStallEnable(true);
-    cmd.setRenderTargetCacheFlushEnable(true);
+    if constexpr (UsesRenderPipeControlFlags<GfxFamily>) {
+        cmd.setRenderTargetCacheFlushEnable(true);
+    }
     cmd.setStateCacheInvalidationEnable(true);
     cmd.setTextureCacheInvalidationEnable(true);
+    cmd.setDcFlushEnable(getDcFlushEnable(true, rootDeviceEnvironment));
 
     auto commandsBuffer = commandStream.getSpace(sizeof(PIPE_CONTROL));
     *reinterpret_cast<PIPE_CONTROL *>(commandsBuffer) = cmd;
@@ -568,7 +584,7 @@ void MemorySynchronizationCommands<GfxFamily>::addInstructionCacheFlush(LinearSt
 
 template <typename GfxFamily>
 const StackVec<size_t, 3> GfxCoreHelperHw<GfxFamily>::getDeviceSubGroupSizes() const {
-    return {8, 16, 32};
+    return {std::begin(GfxFamily::deviceSubGroupSizes), std::end(GfxFamily::deviceSubGroupSizes)};
 }
 
 template <typename GfxFamily>
@@ -617,7 +633,7 @@ void GfxCoreHelperHw<GfxFamily>::encodeImageSurfaceState(void *outMemory, const 
 template <typename GfxFamily>
 void GfxCoreHelperHw<GfxFamily>::applyImageSurfaceStateMipAndMediaBlock(void *outMemory,
                                                                         const ImageInfo &imageInfo,
-                                                                        Gmm *gmm,
+                                                                        const Gmm &gmm,
                                                                         uint32_t mipLevel,
                                                                         bool isMediaBlockImage,
                                                                         const RootDeviceEnvironment &rootDeviceEnvironment) const {
@@ -629,9 +645,7 @@ void GfxCoreHelperHw<GfxFamily>::applyImageSurfaceStateMipAndMediaBlock(void *ou
         const uint32_t clampedMip = std::min(mipLevel, mipCountLod);
         surfaceState->setSurfaceMinLOD(clampedMip);
         surfaceState->setMIPCountLOD(mipCountLod);
-        if (gmm != nullptr) {
-            ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(surfaceState, gmm);
-        }
+        ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(surfaceState, gmm);
     }
 
     if (isMediaBlockImage) {
@@ -703,7 +717,7 @@ bool GfxCoreHelperHw<GfxFamily>::isRelaxedOrderingSupported() const {
 
 template <typename GfxFamily>
 uint32_t GfxCoreHelperHw<GfxFamily>::overrideMaxWorkGroupSize(uint32_t maxWG) const {
-    return std::min(maxWG, 1024u);
+    return std::min(maxWG, GfxFamily::maxWorkGroupSizeLimit);
 }
 
 template <typename GfxFamily>
@@ -754,6 +768,7 @@ void GfxCoreHelperHw<GfxFamily>::initializeDefaultHpCopyEngine(const HardwareInf
 template <typename GfxFamily>
 void GfxCoreHelperHw<GfxFamily>::initializeFromProductHelper(const ProductHelper &productHelper, bool hwQueuesSupported) {
     secondaryContextsEnabled = productHelper.areSecondaryContextsSupported() && hwQueuesSupported;
+    dedicatedHpCopyEngineSupported = productHelper.isDedicatedHighPriorityCopyEngineSupported();
 }
 
 template <typename GfxFamily>

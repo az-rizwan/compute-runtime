@@ -34,21 +34,16 @@ GmmResourceUsageType CacheSettingsHelper::getGmmUsageType(AllocationType allocat
     }
 }
 
-// The CPU fills ISA through a persistent mmap, so unlike the generic ISA usage type this one
-// has to guarantee a cacheable resource on a coherent PAT index.
-GmmResourceUsageType CacheSettingsHelper::getGmmUsageTypeForKmdMappedIsa(AllocationType allocationType, bool forceUncached, const ProductHelper &productHelper, const HardwareInfo &hwInfo) {
-    DEBUG_BREAK_IF(allocationType != AllocationType::kernelIsa && allocationType != AllocationType::kernelIsaInternal);
+// The CPU accesses these allocations directly (ISA through a persistent mmap, a lockable buffer through
+// a lock), so unlike the generic usage types this one has to guarantee a cacheable resource on a coherent PAT index.
+GmmResourceUsageType CacheSettingsHelper::getGmmUsageTypeForCpuMappedKmdAllocation(AllocationType allocationType, bool forceUncached, const ProductHelper &productHelper, const HardwareInfo &hwInfo) {
+    DEBUG_BREAK_IF(allocationType != AllocationType::kernelIsa && allocationType != AllocationType::kernelIsaInternal && allocationType != AllocationType::buffer);
 
     const auto usageType = getGmmUsageType(allocationType, forceUncached, productHelper, hwInfo);
     if (isUncachedType(usageType)) {
         return usageType;
     }
     return GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER;
-}
-
-GmmResourceUsageType CacheSettingsHelper::getGmmUsageTypeForStateHeap(bool forceUncached) {
-    return forceUncached ? GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER_CACHELINE_MISALIGNED
-                         : GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER;
 }
 
 bool CacheSettingsHelper::isUncachedType(GmmResourceUsageType gmmResourceUsageType) {
@@ -154,17 +149,20 @@ GmmResourceUsageType CacheSettingsHelper::getDefaultUsageTypeWithCachingDisabled
 // A GPU-written cacheline shared with CPU-owned data needs 2-way coherency, or must bypass GPU caches
 // when the release has only the app-transient coherent PAT.
 GmmResourceUsageType CacheSettingsHelper::getGmmUsageTypeForUserPtr(bool isCacheFlushRequired, const void *userPtr, size_t size, const HardwareInfo &hwInfo, const ReleaseHelper &releaseHelper) {
+    if (isCacheFlushRequired && !isL3Capable(userPtr, size)) {
+        return getGmmUsageTypeForCachelineMisalignedUserPtr(hwInfo, releaseHelper);
+    }
+    return GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER;
+}
+
+GmmResourceUsageType CacheSettingsHelper::getGmmUsageTypeForCachelineMisalignedUserPtr(const HardwareInfo &hwInfo, const ReleaseHelper &releaseHelper) {
     if (debugManager.flags.Disable2WayCoherencyOverride.get()) {
         return GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER;
     }
-
-    const bool isCachelineMisalignedDestination = isCacheFlushRequired && !isL3Capable(userPtr, size);
     if (releaseHelper.isAppTransientCoherentPatRequired()) {
-        return isCachelineMisalignedDestination ? GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER_CACHELINE_MISALIGNED
-                                                : GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER;
+        return GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER_CACHELINE_MISALIGNED;
     }
-
-    if (isCachelineMisalignedDestination && hwInfo.caps.misalignedUserPtr2WayCoherent) {
+    if (hwInfo.caps.misalignedUserPtr2WayCoherent) {
         return GMM_RESOURCE_USAGE_HW_CONTEXT;
     }
     return GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER;

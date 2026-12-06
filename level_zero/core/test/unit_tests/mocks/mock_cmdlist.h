@@ -39,6 +39,7 @@ struct WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>>
     : public ::L0::CommandListCoreFamily<gfxCoreFamily> {
     using GfxFamily = typename NEO::GfxFamilyMapper<gfxCoreFamily>::GfxFamily;
     using BaseClass = ::L0::CommandListCoreFamily<gfxCoreFamily>;
+    using BaseClass::activeCopyOffloadQueueIndex;
     using BaseClass::addHostFunctionToPatchCommands;
     using BaseClass::addPatchScratchAddress;
     using BaseClass::addPatchScratchAddressInCrossThreadData;
@@ -83,7 +84,8 @@ struct WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>>
     using BaseClass::copyOffloadMode;
     using BaseClass::copyOffloadStreamRecordingActive;
     using BaseClass::copyOffloadStreamUsed;
-    using BaseClass::copyOffloadSubCmdList;
+    using BaseClass::copyOffloadSubCmdLists;
+    using BaseClass::copyOffloadWriteStreamAllowed;
     using BaseClass::copyOperationFenceSupported;
     using BaseClass::currentBindingTablePoolBaseAddress;
     using BaseClass::currentDynamicStateBaseAddress;
@@ -124,6 +126,7 @@ struct WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>>
     using BaseClass::inOrderExecInfo;
     using BaseClass::internalUsage;
     using BaseClass::interruptEvents;
+    using BaseClass::isAppendSplitNeeded;
     using BaseClass::isInOrderCounterSignalPending;
     using BaseClass::isInOrderNonWalkerSignalingRequired;
     using BaseClass::isPreImageReadFlushRequired;
@@ -150,9 +153,11 @@ struct WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>>
     using BaseClass::pendingSubmissionPauses;
     using BaseClass::pipelineSelectStateTracking;
     using BaseClass::programPauseOnEnqueueCommands;
+    using BaseClass::queryKernelTimestampsDataAllocations;
+    using BaseClass::queryKernelTimestampsDataUsedSize;
+    using BaseClass::queryKernelTimestampsHostData;
     using BaseClass::requiredStreamState;
     using BaseClass::requiresQueueUncachedMocs;
-    using BaseClass::resetBcsSplitEvents;
     using BaseClass::resolveAlignedAllocation;
     using BaseClass::resolveImagePitchesAndBufferSize;
     using BaseClass::scratchAddressPatchingEnabled;
@@ -234,6 +239,7 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     : public L0::CommandListCoreFamilyImmediate<gfxCoreFamily> {
     using GfxFamily = typename NEO::GfxFamilyMapper<gfxCoreFamily>::GfxFamily;
     using BaseClass = L0::CommandListCoreFamilyImmediate<gfxCoreFamily>;
+    using BaseClass::activeCopyOffloadQueueIndex;
     using BaseClass::allowCbWaitEventsNoopDispatch;
     using BaseClass::appendBlitFill;
     using BaseClass::appendLaunchKernelWithParams;
@@ -267,7 +273,9 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     using BaseClass::dummyBlitWa;
     using BaseClass::duplicatedInOrderCounterStorageEnabled;
     using BaseClass::engineGroupType;
+    using BaseClass::estimateAdditionalSizeAppendRegularCommandLists;
     using BaseClass::estimateCommandSizeForImageCopyBlit;
+    using BaseClass::estimateCommandSizeForImageToImageCopyBlit;
     using BaseClass::eventSignalPipeControl;
     using BaseClass::externalSemaphoreHostFunctionData;
     using BaseClass::finalStreamState;
@@ -277,6 +285,8 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     using BaseClass::getHostPtrAlloc;
     using BaseClass::getInOrderIncrementValue;
     using BaseClass::handleInOrderImplicitDependencies;
+    using BaseClass::hasPendingInOrderWork;
+    using BaseClass::hasPendingStagingDependency;
     using BaseClass::heaplessModeEnabled;
     using BaseClass::hostSynchronize;
     using BaseClass::immediateCmdListHeapSharing;
@@ -287,6 +297,7 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     using BaseClass::inOrderExecInfo;
     using BaseClass::internalUsage;
     using BaseClass::interruptEvents;
+    using BaseClass::isAppendSplitNeeded;
     using BaseClass::isCopyOffloadAllowed;
     using BaseClass::isInOrderCounterSignalPending;
     using BaseClass::isInOrderNonWalkerSignalingRequired;
@@ -297,6 +308,7 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     using BaseClass::isWalkerPostSyncSkipEnabled;
     using BaseClass::lastBarrierTaskCounts;
     using BaseClass::lastHostSynchronizeTaskCounts;
+    using BaseClass::latestCopyOffloadQueueIndex;
     using BaseClass::latestFlushIsDualCopyOffload;
     using BaseClass::latestFlushIsHostVisible;
     using BaseClass::latestOperationHasCbEventWithProfiling;
@@ -310,12 +322,17 @@ struct WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>
     using BaseClass::pipelineSelectStateTracking;
     using BaseClass::previousCsrsAwaitingCompletion;
     using BaseClass::programPauseOnEnqueueCommands;
+    using BaseClass::queryKernelTimestampsDataAllocations;
+    using BaseClass::queueThrottle;
+    using BaseClass::recordStagingDependency;
     using BaseClass::relaxedOrderingCounter;
     using BaseClass::releasePreviousCsrCompletionTarget;
     using BaseClass::requiredStreamState;
     using BaseClass::requiresQueueUncachedMocs;
+    using BaseClass::reservedPerThreadScratchSize;
     using BaseClass::reserveScratchSpaceForKernel;
     using BaseClass::resolveImagePitchesAndBufferSize;
+    using BaseClass::scratchReservationCsr;
     using BaseClass::stagingDependencyTaskCounts;
     using BaseClass::stateBaseAddressTracking;
     using BaseClass::stateComputeModeTracking;
@@ -389,6 +406,7 @@ struct WhiteBox<::L0::CommandList> : public ::L0::CommandList {
     using BaseClass::finalStreamState;
     using BaseClass::flatCapture;
     using BaseClass::frontEndStateTracking;
+    using BaseClass::getAllocationFromHostPtrMap;
     using BaseClass::getDcFlushRequired;
     using BaseClass::graphCapture;
     using BaseClass::heaplessModeEnabled;
@@ -799,18 +817,22 @@ class MockCommandListCoreFamily : public CommandListCoreFamily<gfxCoreFamily> {
                       uint64_t srcOffset,
                       uint64_t size, Event *signalEvent, CmdListMemoryCopyParams &memoryCopyParams));
 
-    ADDMETHOD_VOIDRETURN(allocateOrReuseKernelPrivateMemory,
-                         false,
-                         (L0::Kernel * kernel,
-                          uint32_t sizePerHwThread,
-                          NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse),
-                         (kernel, sizePerHwThread, privateAllocsToReuse));
+    ADDMETHOD(allocateOrReuseKernelPrivateMemory,
+              ze_result_t,
+              false,
+              ZE_RESULT_SUCCESS,
+              (L0::Kernel * kernel,
+               uint32_t sizePerHwThread,
+               NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse),
+              (kernel, sizePerHwThread, privateAllocsToReuse));
 
-    ADDMETHOD_VOIDRETURN(allocateOrReuseKernelPrivateMemoryIfNeeded,
-                         false,
-                         (L0::Kernel * kernel,
-                          uint32_t sizePerHwThread),
-                         (kernel, sizePerHwThread));
+    ADDMETHOD(allocateOrReuseKernelPrivateMemoryIfNeeded,
+              ze_result_t,
+              false,
+              ZE_RESULT_SUCCESS,
+              (L0::Kernel * kernel,
+               uint32_t sizePerHwThread),
+              (kernel, sizePerHwThread));
 
     ADDMETHOD(appendWaitOnEvents, ze_result_t, true, ZE_RESULT_SUCCESS,
               (uint32_t numEvents, ze_event_handle_t *phEvent, CmdListWaitEventParameters &waitEventsParameters),
@@ -907,6 +929,17 @@ class MockCommandListImmediateHw : public WhiteBox<::L0::CommandListCoreFamilyIm
         return executeCommandListImmediateWithFlushTaskReturnValue;
     }
 
+    ze_result_t checkAvailableSpace(uint32_t numEvents, bool hasRelaxedOrderingDependencies, size_t commandSize, bool requestCommandBufferInLocalMem) override {
+        ++checkAvailableSpaceCalledCount;
+        if (hasRelaxedOrderingDependencies) {
+            ++checkAvailableSpaceWithRelaxedOrderingCalledCount;
+        }
+        if (checkAvailableSpaceFailFromCall != 0u && checkAvailableSpaceCalledCount >= checkAvailableSpaceFailFromCall) {
+            return checkAvailableSpaceFailResult;
+        }
+        return BaseClass::checkAvailableSpace(numEvents, hasRelaxedOrderingDependencies, commandSize, requestCommandBufferInLocalMem);
+    }
+
     ze_result_t appendWriteToMemory(void *desc, void *ptr,
                                     uint64_t data) override {
         ++appendWriteToMemoryCalledCount;
@@ -940,18 +973,22 @@ class MockCommandListImmediateHw : public WhiteBox<::L0::CommandListCoreFamilyIm
         checkAssertCalled++;
     }
 
-    ADDMETHOD_VOIDRETURN(allocateOrReuseKernelPrivateMemory,
-                         false,
-                         (L0::Kernel * kernel,
-                          uint32_t sizePerHwThread,
-                          NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse),
-                         (kernel, sizePerHwThread, privateAllocsToReuse));
+    ADDMETHOD(allocateOrReuseKernelPrivateMemory,
+              ze_result_t,
+              false,
+              ZE_RESULT_SUCCESS,
+              (L0::Kernel * kernel,
+               uint32_t sizePerHwThread,
+               NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse),
+              (kernel, sizePerHwThread, privateAllocsToReuse));
 
-    ADDMETHOD_VOIDRETURN(allocateOrReuseKernelPrivateMemoryIfNeeded,
-                         false,
-                         (L0::Kernel * kernel,
-                          uint32_t sizePerHwThread),
-                         (kernel, sizePerHwThread));
+    ADDMETHOD(allocateOrReuseKernelPrivateMemoryIfNeeded,
+              ze_result_t,
+              false,
+              ZE_RESULT_SUCCESS,
+              (L0::Kernel * kernel,
+               uint32_t sizePerHwThread),
+              (kernel, sizePerHwThread));
 
     ze_result_t appendStagingImageTransfer(ze_image_handle_t hImage, const void *ptr, const ze_image_region_t *pRegion,
                                            size_t rowPitch, size_t slicePitch, bool isRead,
@@ -970,6 +1007,10 @@ class MockCommandListImmediateHw : public WhiteBox<::L0::CommandListCoreFamilyIm
 
     ze_result_t executeCommandListImmediateWithFlushTaskReturnValue = ZE_RESULT_SUCCESS;
     uint32_t executeCommandListImmediateWithFlushTaskCalledCount = 0;
+    uint32_t checkAvailableSpaceCalledCount = 0;
+    uint32_t checkAvailableSpaceWithRelaxedOrderingCalledCount = 0;
+    uint32_t checkAvailableSpaceFailFromCall = 0;
+    ze_result_t checkAvailableSpaceFailResult = ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
 
     bool callAppendWriteToMemoryBase = true;
     ze_result_t appendWriteToMemoryCalledCountReturnValue = ZE_RESULT_SUCCESS;

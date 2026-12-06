@@ -25,8 +25,11 @@ class MockSipKernel : public SipKernel {
     MockSipKernel();
     ~MockSipKernel() override;
 
-    static const char *dummyBinaryForSip;
-    static std::vector<char> getDummyGenBinary();
+    static constexpr char dummyBinaryForSip[] = "12345678";
+    static constexpr size_t dummyBinaryForSipSize = sizeof(dummyBinaryForSip) - 1;
+    static std::vector<char> getDummyGenBinary() {
+        return std::vector<char>(dummyBinaryForSip, dummyBinaryForSip + dummyBinaryForSipSize);
+    }
 
     GraphicsAllocation *getSipAllocation() const override;
     const std::vector<char> &getStateSaveAreaHeader() const override;
@@ -54,6 +57,7 @@ std::vector<char> createStateSaveAreaHeader(uint32_t version);
 std::vector<char> createStateSaveAreaHeader(uint32_t version, uint16_t grfNum);
 std::vector<char> createStateSaveAreaHeader(uint32_t version, uint16_t grfNum, uint16_t mmeNum);
 std::vector<char> createStateSaveAreaHeaderV3Minor1();
+std::vector<char> createStateSaveAreaHeaderV3WithoutHeapless();
 } // namespace MockSipData
 
 } // namespace NEO

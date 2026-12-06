@@ -195,7 +195,7 @@ void MutableComputeWalkerHw<GfxFamily>::updateSpecificFields(const NEO::Device &
     if (args.updateGroupCount || args.updateGroupSize) {
         NEO::EncodeDispatchKernel<GfxFamily>::encodeThreadGroupDispatch(idd, device, device.getHardwareInfo(),
                                                                         args.threadGroupDimensions, args.threadGroupCount, args.requiredThreadGroupDispatchSize,
-                                                                        args.grfCount, args.threadsPerThreadGroup, *cpuBufferWalker);
+                                                                        args.grfCount, args.threadsPerThreadGroup, args.slmTotalSizePerThreadGroup > 0, *cpuBufferWalker);
         auto kernelExecutionType = args.cooperativeKernel ? NEO::KernelExecutionType::concurrent : NEO::KernelExecutionType::defaultType;
 
         NEO::EncodeWalkerArgs encodeWalkerArgs{
@@ -208,7 +208,7 @@ void MutableComputeWalkerHw<GfxFamily>::updateSpecificFields(const NEO::Device &
         NEO::EncodeDispatchKernel<GfxFamily>::encodeComputeDispatchAllWalker(*cpuBufferWalker, &idd, device.getRootDeviceEnvironment(), encodeWalkerArgs);
     }
 
-    if (args.isSlmKernel && (args.updateGroupSize || args.updateSlm)) {
+    if (args.isSlmKernel && (args.updateGroupCount || args.updateGroupSize || args.updateSlm)) {
         NEO::EncodeSlmSizePerSubSliceArgs slmArgs{
             .threadsPerThreadGroup = args.threadsPerThreadGroup,
             .workloadThreadGroupCount = args.threadGroupCount,
@@ -228,12 +228,14 @@ void MutableComputeWalkerHw<GfxFamily>::updateSpecificFields(const NEO::Device &
 
     if (!this->stageCommitMode) {
         if (args.partitionCount == 1) {
+            constexpr uint32_t walkerDword2Index = 2;
             constexpr uint32_t dispatchWalkOrderIndex = 4;
             constexpr uint32_t partitionDataIndex = 13;
 
             auto walkerCmd = reinterpret_cast<WalkerType *>(this->walker);
             walkerCmd->getInterfaceDescriptor() = idd;
 
+            walkerCmd->getRawData(walkerDword2Index) = cpuBufferWalker->getRawData(walkerDword2Index);
             walkerCmd->getRawData(dispatchWalkOrderIndex) = cpuBufferWalker->getRawData(dispatchWalkOrderIndex);
             walkerCmd->getRawData(partitionDataIndex) = cpuBufferWalker->getRawData(partitionDataIndex);
         } else {

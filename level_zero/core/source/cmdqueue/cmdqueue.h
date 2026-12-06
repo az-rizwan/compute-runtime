@@ -15,11 +15,13 @@
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 #include "shared/source/utilities/software_tags.h"
 
+#include "level_zero/core/source/cmdlist/definitions/copy_offload_mode.h"
 #include "level_zero/core/source/cmdqueue/cmdqueue_helpers.h"
 #include "level_zero/core/source/cmdqueue/counters_cross_sync_definitions.h"
 #include "level_zero/core/source/helpers/api_handle_helper.h"
 #include <level_zero/ze_api.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -98,7 +100,6 @@ struct CommandQueue : _ze_command_queue_handle_t {
 
     void unregisterCsrClient();
     void registerCsrClient();
-    void setCsrClientRegistered(bool registered) { csrClientRegistered = registered; }
     void takeCsrQueueOwnership(std::optional<int> priorityLevel, uint8_t powerHint) {
         csrQueueOwnershipTaken = true;
         csrSelectionPriorityLevel = priorityLevel;
@@ -155,6 +156,7 @@ struct CommandQueue : _ze_command_queue_handle_t {
     bool getUseKmdWaitFunction() const {
         return useKmdWaitFunction;
     }
+    void setQueueThrottle(NEO::QueueThrottle throttle);
 
     virtual bool getPreemptionCmdProgramming() = 0;
     void printKernelsPrintfOutput(bool hangDetected);
@@ -170,6 +172,7 @@ struct CommandQueue : _ze_command_queue_handle_t {
     }
     void makeResidentForResidencyContainer(const NEO::ResidencyContainer &residencyContainer);
     ze_result_t dispatchCopyOffloadCmdList(CommandList *commandList, const CommandListExecutionContext &ctx);
+    ze_result_t dispatchRecordedBcsSplit(CommandList *commandList, const CommandListExecutionContext &ctx);
     ze_result_t ensureCopyOffloadQueue(uint32_t numCommandLists, ze_command_list_handle_t *phCommandLists);
 
     void getPatchPreambleFullData(uint64_t &outCounterValue,
@@ -191,7 +194,11 @@ struct CommandQueue : _ze_command_queue_handle_t {
     ze_result_t synchronizeByPollingForTaskCount(uint64_t timeoutNanoseconds);
 
     void postSyncOperations(bool hangDetected);
-    ze_result_t createCopyOffloadQueue();
+    ze_result_t createCopyOffloadQueue(uint32_t queueIndex);
+    ze_result_t createCopyOffloadQueues(const std::array<bool, DualStreamCopyOffload::numCopyOffloadQueues> &queuesRequired);
+    static void addRequiredCopyOffloadQueues(const CommandList &commandList, std::array<bool, DualStreamCopyOffload::numCopyOffloadQueues> &queuesRequired);
+    ze_result_t dispatchCopyOffloadStream(CommandList *commandList, CommandList *copyOffloadCmdList, CommandQueue *copyQueue, const CommandListExecutionContext &ctx);
+    CountersCrossSyncContainer *preparePatchPreambleCrossSyncForSubCmdList(CommandList *commandList, CommandList *subCmdList, const CommandListExecutionContext &ctx);
 
     CommandListStateChangeList stateChanges;
     CommandBufferManager buffers;
@@ -201,12 +208,12 @@ struct CommandQueue : _ze_command_queue_handle_t {
     NEO::HeapContainer heapContainer;
     ze_command_queue_desc_t desc;
     std::vector<std::weak_ptr<Kernel>> printfKernelContainer;
-    CountersCrossSyncContainer copyOffloadPatchPreambleCounterSync;
+    CountersCrossSyncContainer subCmdListPatchPreambleCounterSync;
 
     Device *device = nullptr;
     NEO::CommandStreamReceiver *csr = nullptr;
     NEO::LinearStream *startingCmdBuffer = nullptr;
-    CommandQueue *copyOffloadQueue = nullptr; // executes copy offload streams recorded in regular cmd lists
+    std::array<CommandQueue *, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadQueues{}; // execute copy offload streams recorded in regular cmd lists
     std::mutex copyOffloadQueueCreationMutex;
     NEO::GraphicsAllocation *cachedSipAllocation = nullptr;
 
@@ -216,10 +223,12 @@ struct CommandQueue : _ze_command_queue_handle_t {
     std::atomic<NEO::FlushStamp> flushStamp = 0;
     NEO::HeapAddressModel cmdListHeapAddressModel = NEO::HeapAddressModel::privateHeaps;
     NEO::SWTags::CounterContext swTagCounters{};
+    NEO::QueueThrottle queueThrottle = NEO::QueueThrottle::MEDIUM;
 
     uint32_t currentStateChangeIndex = 0;
 
     std::atomic<bool> cmdListWithAssertExecuted = false;
+    std::atomic<bool> csrClientRegistered = false;
     bool useKmdWaitFunction = false;
     bool forceBbStartJump = false;
     bool preemptionCmdSyncProgramming = true;
@@ -236,7 +245,6 @@ struct CommandQueue : _ze_command_queue_handle_t {
     bool isWalkerWithProfilingEnqueued = false;
     bool patchingPreamble = false;
     bool saveWaitForPreamble = false;
-    bool csrClientRegistered = false;
     bool csrQueueOwnershipTaken = false;
     bool useSemaphore64Cmd = false;
     bool isQwordSemaphore = false;

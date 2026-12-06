@@ -22,6 +22,7 @@
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/heap_assigner.h"
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/helpers/string.h"
 #include "shared/source/helpers/surface_format_info.h"
@@ -31,7 +32,6 @@
 #include "shared/source/memory_manager/local_memory_usage.h"
 #include "shared/source/memory_manager/memory_pool.h"
 #include "shared/source/memory_manager/multi_graphics_allocation.h"
-#include "shared/source/memory_manager/residency.h"
 #include "shared/source/os_interface/linux/allocator_helper.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
 #include "shared/source/os_interface/linux/drm_buffer_object.h"
@@ -180,14 +180,9 @@ void DrmMemoryManager::cacheMaxLocalMemorySize(uint32_t rootDeviceIndex) {
 BufferObject *DrmMemoryManager::createRootDeviceBufferObject(uint32_t rootDeviceIndex) {
     BufferObject *bo = nullptr;
     if (forcePinEnabled || validateHostPtrMemory) {
-        bo = allocUserptr(reinterpret_cast<uintptr_t>(memoryForPinBBs[rootDeviceIndex]), MemoryConstants::pageSize, AllocationType::externalHostPtr, rootDeviceIndex);
-        if (bo) {
-            if (isLimitedRange(rootDeviceIndex)) {
-                auto boSize = bo->peekSize();
-                bo->setAddress(DrmMemoryManager::acquireGpuRange(boSize, rootDeviceIndex, HeapIndex::heapStandard));
-                UNRECOVERABLE_IF(boSize < bo->peekSize());
-            }
-        } else {
+        const auto patIndex = this->queryTemporaryUserptrPatIndex(AllocationType::externalHostPtr, MemoryConstants::pageSize, rootDeviceIndex);
+        bo = this->allocUserptr(reinterpret_cast<uintptr_t>(memoryForPinBBs[rootDeviceIndex]), MemoryConstants::pageSize, patIndex, rootDeviceIndex);
+        if (!bo) {
             alignedFreeWrapper(memoryForPinBBs[rootDeviceIndex]);
             memoryForPinBBs[rootDeviceIndex] = nullptr;
             DEBUG_BREAK_IF(true);
@@ -215,9 +210,6 @@ void DrmMemoryManager::releaseDeviceSpecificMemResources(uint32_t rootDeviceInde
 
 void DrmMemoryManager::releaseBufferObject(uint32_t rootDeviceIndex) {
     if (auto bo = pinBBs[rootDeviceIndex]) {
-        if (isLimitedRange(rootDeviceIndex)) {
-            releaseGpuRange(reinterpret_cast<void *>(bo->peekAddress()), bo->peekSize(), rootDeviceIndex);
-        }
         DrmMemoryManager::unreference(bo, true);
         pinBBs[rootDeviceIndex] = nullptr;
     }
@@ -404,8 +396,30 @@ AtomicAccessMode DrmMemoryManager::getSharedSystemAtomicAccess(const void *ptr, 
 
 bool DrmMemoryManager::setAtomicAccess(GraphicsAllocation *gfxAllocation, size_t size, AtomicAccessMode mode, uint32_t rootDeviceIndex) {
     auto drmAllocation = static_cast<DrmAllocation *>(gfxAllocation);
+    auto &drm = this->getDrm(rootDeviceIndex);
+    auto ioctlHelper = drm.getIoctlHelper();
 
-    return drmAllocation->setAtomicAccess(&this->getDrm(rootDeviceIndex), size, mode);
+    if (gfxAllocation->getAllocationType() != AllocationType::unifiedSharedMemory || ioctlHelper->getVmAdviseAtomicAttribute().has_value()) {
+        return drmAllocation->setAtomicAccess(&drm, size, mode);
+    }
+
+    // xe madvise applies to the VMAs in the range, so the BOs must be bound first
+    auto osContext = getDefaultOsContext(rootDeviceIndex);
+    auto handlerLock = static_cast<DrmMemoryOperationsHandler *>(drm.getRootDeviceEnvironment().memoryOperationsInterface.get())->lockHandlerIfUsed();
+    StackVec<uint32_t, 2> vmIds;
+    const auto &subDeviceBitfield = drmAllocation->storageInfo.subDeviceBitfield;
+    for (auto subDeviceId = 0u; subDeviceId < subDeviceBitfield.size(); subDeviceId++) {
+        if (subDeviceBitfield.test(subDeviceId)) {
+            if (drmAllocation->bindBOs(osContext, subDeviceId, nullptr, true, false) != 0) {
+                return false;
+            }
+            vmIds.push_back(drm.getVmIdForContext(*osContext, subDeviceId));
+        }
+    }
+    // the KMD keeps the mode on the BO, and a VMA bound later starts as UNDEFINED, whose PTE setup matches
+    // GLOBAL; other modes would not survive a rebind, so the modes with host atomics use GLOBAL and the rest the default
+    auto kmdMode = (mode == AtomicAccessMode::system || mode == AtomicAccessMode::host) ? AtomicAccessMode::system : AtomicAccessMode::none;
+    return ioctlHelper->setVmSharedSystemMemAdvise(castToUint64(drmAllocation->getUnderlyingBuffer()), drmAllocation->getUnderlyingBufferSize(), ioctlHelper->getAtomicAdvise(false), ioctlHelper->getAtomicAccess(kmdMode), vmIds, static_cast<uint32_t>(vmIds.size()));
 }
 
 bool DrmMemoryManager::prefetchSharedSystemAlloc(const void *ptr, const size_t size, SubDeviceIdsVec &subDeviceIds, uint32_t rootDeviceIndex) {
@@ -434,7 +448,35 @@ bool DrmMemoryManager::setMemPrefetch(GraphicsAllocation *gfxAllocation, SubDevi
     return drmAllocation->setMemPrefetch(&this->getDrm(rootDeviceIndex), subDeviceIds);
 }
 
-NEO::BufferObject *DrmMemoryManager::allocUserptr(uintptr_t address, size_t size, const AllocationType allocationType, uint32_t rootDeviceIndex) {
+std::unique_ptr<Gmm> DrmMemoryManager::createUserptrGmm(AllocationType allocationType, size_t size, uint32_t rootDeviceIndex) {
+    auto &drm = this->getDrm(rootDeviceIndex);
+    const bool forceCoherent = drm.getIoctlHelper()->isUserptrCoherencyRequired();
+    const auto usageType = CacheSettingsHelper::getGmmUsageType(allocationType, false, drm.getRootDeviceEnvironment().getProductHelper(), *drm.getHardwareInfo());
+    const bool cpuCacheable = forceCoherent || !CacheSettingsHelper::isUncachedType(usageType);
+    constexpr bool isSystemMemory = true;
+    return drm.createBufferGmm(usageType, cpuCacheable, isSystemMemory, size);
+}
+
+namespace {
+uint64_t queryUserptrPatIndex(const Drm &drm, Gmm *gmm, AllocationType allocationType) {
+    constexpr bool isSystemMemory = true;
+    const bool forceCoherent = drm.getIoctlHelper()->isUserptrCoherencyRequired();
+    return drm.getPatIndex(gmm, allocationType, CachePolicy::writeBack, isSystemMemory, forceCoherent);
+}
+} // namespace
+
+uint64_t DrmMemoryManager::queryTemporaryUserptrPatIndex(AllocationType allocationType, size_t size, uint32_t rootDeviceIndex) {
+    const auto &drm = this->getDrm(rootDeviceIndex);
+    const auto gmm = drm.isVmBindPatIndexProgrammingSupported() ? this->createUserptrGmm(allocationType, size, rootDeviceIndex) : nullptr;
+    return queryUserptrPatIndex(drm, gmm.get(), allocationType);
+}
+
+NEO::BufferObject *DrmMemoryManager::allocUserptr(uintptr_t address, size_t size, Gmm &gmm, const AllocationType allocationType, uint32_t rootDeviceIndex) {
+    const auto patIndex = queryUserptrPatIndex(this->getDrm(rootDeviceIndex), &gmm, allocationType);
+    return this->allocUserptr(address, size, patIndex, rootDeviceIndex);
+}
+
+NEO::BufferObject *DrmMemoryManager::allocUserptr(uintptr_t address, size_t size, uint64_t patIndex, uint32_t rootDeviceIndex) {
     GemUserPtr userptr = {};
     userptr.userPtr = address;
     userptr.userSize = size;
@@ -447,9 +489,6 @@ NEO::BufferObject *DrmMemoryManager::allocUserptr(uintptr_t address, size_t size
     }
 
     PRINT_STRING(debugManager.flags.PrintBOCreateDestroyResult.get(), stdout, "Created new BO with GEM_USERPTR, handle: BO-%d\n", userptr.handle);
-
-    auto patIndex = drm.getPatIndex(nullptr, allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, true,
-                                    ioctlHelper->isUserptrCoherencyRequired());
 
     auto res = new (std::nothrow) BufferObject(rootDeviceIndex, &drm, patIndex, userptr.handle, size, maxOsContextCount);
     if (!res) {
@@ -471,6 +510,18 @@ void DrmMemoryManager::emitPinningRequest(BufferObject *bo, const AllocationData
 SubmissionStatus DrmMemoryManager::emitPinningRequestForBoContainer(BufferObject **bo, uint32_t boCount, uint32_t rootDeviceIndex) const {
     auto ret = pinBBs.at(rootDeviceIndex)->pin(bo, boCount, getDefaultOsContext(rootDeviceIndex), 0, getDefaultDrmContextId(rootDeviceIndex));
     return ret == 0 ? SubmissionStatus::success : SubmissionStatus::outOfMemory;
+}
+
+bool DrmMemoryManager::unbindBufferObjectFromDefaultOsContext(BufferObject *bo, uint32_t rootDeviceIndex) {
+    auto osContext = getDefaultOsContext(rootDeviceIndex);
+    const auto &deviceBitfield = osContext->getDeviceBitfield();
+    bool unbound = true;
+    for (auto vmHandleId = 0u; vmHandleId < deviceBitfield.size(); vmHandleId++) {
+        if (deviceBitfield.test(vmHandleId) && bo->unbind(osContext, vmHandleId) != 0) {
+            unbound = false;
+        }
+    }
+    return unbound;
 }
 
 StorageInfo DrmMemoryManager::createStorageInfoFromProperties(const AllocationProperties &properties) {
@@ -517,7 +568,8 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocation(OsHandleStorage &
     auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
     auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(hostPtr));
     auto allocation = std::make_unique<DrmAllocation>(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, nullptr, hostPtr, canonizedGpuAddress, allocationData.size, MemoryPool::system4KBPages);
-    allocation->fragmentsStorage = handleStorage;
+    allocation->setDefaultGmm(createUserptrGmm(allocationData.type, allocationData.size, allocationData.rootDeviceIndex));
+    allocation->fragmentsStorage = std::make_unique<OsHandleStorage>(handleStorage);
     if (!allocation->setCacheRegion(&this->getDrm(allocationData.rootDeviceIndex), static_cast<CacheRegion>(allocationData.cacheRegion))) {
         return nullptr;
     }
@@ -573,27 +625,26 @@ DrmAllocation *DrmMemoryManager::allocateGraphicsMemoryWithAlignmentImpl(const A
         mmapAlignment = MemoryConstants::pageSize2M;
     }
 
-    // if limitedRangeAlloction is enabled, memory allocation for bo in the limited Range heap is required
-    if ((isLimitedRange(allocationData.rootDeviceIndex) || svmCpuAllocation) && !allocationData.flags.isUSMHostAllocation) {
+    if (svmCpuAllocation && !allocationData.flags.isUSMHostAllocation) {
         gpuReservationAddress = acquireGpuRange(alignedVirtualAddressRangeSize, allocationData.rootDeviceIndex, HeapIndex::heapStandard);
         if (!gpuReservationAddress) {
             return nullptr;
         }
 
-        alignedGpuAddress = gpuReservationAddress;
-        if (svmCpuAllocation) {
-            alignedGpuAddress = alignUp(gpuReservationAddress, cAlignment);
-        }
+        alignedGpuAddress = alignUp(gpuReservationAddress, cAlignment);
     }
 
     auto drmAllocation = createAllocWithAlignment(allocationData, cSize, mmapAlignment, alignedStorageSize, alignedGpuAddress);
-    if (drmAllocation != nullptr && gpuReservationAddress) {
+    if (drmAllocation == nullptr) {
+        if (gpuReservationAddress) {
+            this->releaseGpuRange(reinterpret_cast<void *>(gpuReservationAddress), alignedVirtualAddressRangeSize, allocationData.rootDeviceIndex);
+        }
+        return nullptr;
+    }
+    if (gpuReservationAddress) {
         drmAllocation->setReservedAddressRange(reinterpret_cast<void *>(gpuReservationAddress), alignedVirtualAddressRangeSize);
     }
-    if (drmAllocation != nullptr) {
-        auto osContextLinux = static_cast<OsContextLinux *>(allocationData.osContext);
-        drmAllocation->setOsContext(osContextLinux);
-    }
+    drmAllocation->setOsContext(static_cast<OsContextLinux *>(allocationData.osContext));
 
     return drmAllocation;
 }
@@ -604,7 +655,8 @@ DrmAllocation *DrmMemoryManager::createAllocWithAlignmentFromUserptr(const Alloc
         return nullptr;
     }
 
-    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(res), size, allocationData.type, allocationData.rootDeviceIndex));
+    auto gmm = createUserptrGmm(allocationData.type, size, allocationData.rootDeviceIndex);
+    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(res), size, *gmm, allocationData.type, allocationData.rootDeviceIndex));
     if (!bo) {
         alignedFreeWrapper(res);
         return nullptr;
@@ -612,11 +664,11 @@ DrmAllocation *DrmMemoryManager::createAllocWithAlignmentFromUserptr(const Alloc
 
     zeroCpuMemoryIfRequested(allocationData, res, size);
     obtainGpuAddress(allocationData, bo.get(), gpuAddress);
-    emitPinningRequest(bo.get(), allocationData);
 
     auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
     auto canonizedGpuAddress = gmmHelper->canonize(bo->peekAddress());
     auto allocation = std::make_unique<DrmAllocation>(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), res, canonizedGpuAddress, size, MemoryPool::system4KBPages);
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->setDriverAllocatedCpuPtr(res);
     allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuAddress), alignedSVMSize);
     if (!allocation->setCacheRegion(&this->getDrm(allocationData.rootDeviceIndex), static_cast<CacheRegion>(allocationData.cacheRegion))) {
@@ -624,27 +676,47 @@ DrmAllocation *DrmMemoryManager::createAllocWithAlignmentFromUserptr(const Alloc
         return nullptr;
     }
 
+    emitPinningRequest(bo.get(), allocationData);
+
     bo.release();
 
     return allocation.release();
 }
 
 void DrmMemoryManager::obtainGpuAddress(const AllocationData &allocationData, BufferObject *bo, uint64_t gpuAddress) {
-    if ((isLimitedRange(allocationData.rootDeviceIndex) || allocationData.type == AllocationType::svmCpu) &&
-        !allocationData.flags.isUSMHostAllocation) {
+    if (allocationData.type == AllocationType::svmCpu && !allocationData.flags.isUSMHostAllocation) {
         bo->setAddress(gpuAddress);
     }
 }
 
+namespace {
+constexpr bool userPtrCpuCacheable = true;
+constexpr bool userPtrSystemMemory = true;
+
+uint64_t getUserPtrPatIndex(const Drm &drm, Gmm &gmm) {
+    const auto &rootDeviceEnvironment = drm.getRootDeviceEnvironment();
+    const auto patIndex = rootDeviceEnvironment.getGmmClientContext()->cachePolicyGetPATIndex(gmm.gmmResourceInfo->peekGmmResourceInfo(), gmm.getResourceUsageType(), false, userPtrCpuCacheable);
+    return rootDeviceEnvironment.getReleaseHelper().overrideSystemMemoryPatIndex(patIndex);
+}
+
+std::unique_ptr<Gmm> overrideUserPtrPatIndex(const Drm &drm, GmmResourceUsageType usageType, BufferObject &bo) {
+    if (usageType == GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER) {
+        return nullptr;
+    }
+    auto gmm = drm.createBufferGmm(usageType, userPtrCpuCacheable, userPtrSystemMemory, bo.peekSize());
+    bo.setPatIndex(getUserPtrPatIndex(drm, *gmm));
+    return gmm;
+}
+} // namespace
+
 GraphicsAllocation *DrmMemoryManager::allocateUSMHostGraphicsMemory(const AllocationData &allocationData) {
     const bool usmHostPtrFragmentsEnabled = debugManager.flags.EnableUsmHostPtrFragments.get() == 1;
-    const bool gpuAddressEqualsHostPtr = !isLimitedRange(allocationData.rootDeviceIndex) && allocationData.type != AllocationType::svmCpu;
+    const bool gpuAddressEqualsHostPtr = allocationData.type != AllocationType::svmCpu;
     const bool hostPtrRangePageAligned = isAligned<MemoryConstants::pageSize>(allocationData.hostPtr) && isAligned<MemoryConstants::pageSize>(allocationData.size);
     if (usmHostPtrFragmentsEnabled && gpuAddressEqualsHostPtr && !hostPtrRangePageAligned) {
         auto hostPtrManagerLock = hostPtrManager->obtainOwnership();
         const auto importStart = reinterpret_cast<uintptr_t>(allocationData.hostPtr);
-        if (overlapsFragmentBackedImport(allocationData.rootDeviceIndex, importStart, allocationData.size) ||
-            !hostPtrManager->canStoreFragments(allocationData.size, allocationData.hostPtr, allocationData.rootDeviceIndex)) {
+        if (overlapsFragmentBackedImport(allocationData.rootDeviceIndex, importStart, allocationData.size)) {
             return nullptr;
         }
         auto allocation = allocateUSMHostGraphicsMemoryFromFragments(allocationData);
@@ -665,18 +737,25 @@ GraphicsAllocation *DrmMemoryManager::allocateUSMHostGraphicsMemory(const Alloca
     void *bufferPtr = const_cast<void *>(allocationData.hostPtr);
     DEBUG_BREAK_IF(nullptr == bufferPtr);
 
+    auto gmm = createUserptrGmm(allocationData.type, cSize, allocationData.rootDeviceIndex);
     std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(alignedHostPtrAddress,
                                                                          cSize,
+                                                                         *gmm,
                                                                          allocationData.type,
                                                                          allocationData.rootDeviceIndex));
     if (!bo) {
         return nullptr;
     }
+    if (usmHostPtrFragmentsEnabled) {
+        const auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex];
+        const auto usageType = CacheSettingsHelper::getGmmUsageTypeForUserPtr(true, allocationData.hostPtr, allocationData.size, *rootDeviceEnvironment.getHardwareInfo(), rootDeviceEnvironment.getReleaseHelper());
+        if (auto userPtrGmm = overrideUserPtrPatIndex(getDrm(allocationData.rootDeviceIndex), usageType, *bo)) {
+            gmm = std::move(userPtrGmm);
+        }
+    }
 
-    // if limitedRangeAlloction is enabled, memory allocation for bo in the limited Range heap is required
     uint64_t gpuAddress = 0;
-    auto svmCpuAllocation = allocationData.type == AllocationType::svmCpu;
-    if (isLimitedRange(allocationData.rootDeviceIndex) || svmCpuAllocation) {
+    if (allocationData.type == AllocationType::svmCpu) {
         gpuAddress = acquireGpuRange(cSize, allocationData.rootDeviceIndex, HeapIndex::heapStandard);
         if (!gpuAddress) {
             return nullptr;
@@ -684,7 +763,29 @@ GraphicsAllocation *DrmMemoryManager::allocateUSMHostGraphicsMemory(const Alloca
         bo->setAddress(gpuAddress);
     }
 
-    emitPinningRequest(bo.get(), allocationData);
+    const auto rootDeviceIndex = allocationData.rootDeviceIndex;
+    bo->setAsReadOnly(allocationData.flags.readOnly);
+    bool hostPtrValid = true;
+    bool gpuRangeUnmapped = true;
+    if (validateHostPtrMemory) {
+        auto boPtr = bo.get();
+        if (getDrm(rootDeviceIndex).isVmBindAvailable()) {
+            hostPtrValid = emitPinningRequestForBoContainer(&boPtr, 1, rootDeviceIndex) == SubmissionStatus::success;
+            if (!hostPtrValid) {
+                gpuRangeUnmapped = unbindBufferObjectFromDefaultOsContext(boPtr, rootDeviceIndex);
+            }
+        } else {
+            hostPtrValid = pinBBs.at(rootDeviceIndex)->validateHostPtr(&boPtr, 1, getDefaultOsContext(rootDeviceIndex), 0, getDefaultDrmContextId(rootDeviceIndex)) == 0;
+        }
+    } else {
+        emitPinningRequest(bo.get(), allocationData);
+    }
+    if (!hostPtrValid) {
+        if (gpuAddress && gpuRangeUnmapped) {
+            releaseGpuRange(reinterpret_cast<void *>(gpuAddress), cSize, rootDeviceIndex);
+        }
+        return nullptr;
+    }
 
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex,
                                         1u /*num gmms*/,
@@ -694,6 +795,7 @@ GraphicsAllocation *DrmMemoryManager::allocateUSMHostGraphicsMemory(const Alloca
                                         bo->peekAddress(),
                                         cSize - offsetInPage,
                                         MemoryPool::system4KBPages);
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->setAllocationOffset(offsetInPage);
     if (debugManager.flags.EnableHostAllocationMemPolicy.get()) {
         allocation->setUsmHostAllocation(true);
@@ -715,7 +817,7 @@ bool DrmMemoryManager::overlapsFragmentBackedImport(uint32_t rootDeviceIndex, ui
 
 GraphicsAllocation *DrmMemoryManager::allocateUSMHostGraphicsMemoryFromFragments(const AllocationData &allocationData) {
     const auto rootDeviceIndex = allocationData.rootDeviceIndex;
-    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*this, allocationData.size, allocationData.hostPtr, rootDeviceIndex);
+    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*this, allocationData.size, allocationData.hostPtr, rootDeviceIndex, false);
     if (osStorage.fragmentCount == 0) {
         return nullptr;
     }
@@ -759,7 +861,8 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryWithGpuVa(const Allo
         return nullptr;
     }
 
-    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(res), alignedSize, allocationData.type, allocationData.rootDeviceIndex));
+    auto gmm = createUserptrGmm(allocationData.type, alignedSize, allocationData.rootDeviceIndex);
+    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(res), alignedSize, *gmm, allocationData.type, allocationData.rootDeviceIndex));
 
     if (!bo) {
         alignedFreeWrapper(res);
@@ -775,6 +878,7 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryWithGpuVa(const Allo
     }
 
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), res, bo->peekAddress(), alignedSize, MemoryPool::system4KBPages);
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->storageInfo = allocationData.storageInfo;
     allocation->setDriverAllocatedCpuPtr(res);
     allocation->setOsContext(osContextLinux);
@@ -797,7 +901,7 @@ BufferObjects DrmMemoryManager::createBufferObjectsForNonSvmHostPtr(size_t realA
     }
     while (remainingSize > 0) {
         size_t currentChunkSize = std::min(chunkSize, remainingSize);
-        std::unique_ptr<BufferObject, BufferObject::Deleter> bo(ioctlHelper->allocUserptr(*this, allocationData, currentPtr, currentChunkSize, rootDeviceIndex));
+        std::unique_ptr<BufferObject, BufferObject::Deleter> bo(ioctlHelper->allocUserptr(*this, allocationData, currentPtr, currentChunkSize, patIndex, rootDeviceIndex));
         if (!bo) {
             releaseGpuRange(reinterpret_cast<void *>(gpuVirtualAddress), alignedSize, rootDeviceIndex);
             for (auto &boToUnreference : bos) {
@@ -808,7 +912,6 @@ BufferObjects DrmMemoryManager::createBufferObjectsForNonSvmHostPtr(size_t realA
         }
 
         bo->setAddress(chunkGpuAddress);
-        bo->setPatIndex(patIndex);
 
         if (validateHostPtrMemory) {
             auto boPtr = bo.get();
@@ -846,21 +949,23 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryForNonSvmHostPtr(con
     auto realAllocationSize = alignedSize;
     auto offsetInPage = ptrDiff(allocationData.hostPtr, alignedPtr);
     auto rootDeviceIndex = allocationData.rootDeviceIndex;
-    uint64_t gpuVirtualAddress = 0;
-    if (this->isLimitedRange(allocationData.rootDeviceIndex)) {
-        gpuVirtualAddress = acquireGpuRange(alignedSize, rootDeviceIndex, HeapIndex::heapStandard);
-    } else {
-        alignedSize = alignUp(alignedSize, MemoryConstants::pageSize2M);
-        gpuVirtualAddress = acquireGpuRangeWithCustomAlignment(alignedSize, rootDeviceIndex, HeapIndex::heapStandard, MemoryConstants::pageSize2M);
-    }
-
+    alignedSize = alignUp(alignedSize, MemoryConstants::pageSize2M);
+    auto gpuVirtualAddress = acquireGpuRangeWithCustomAlignment(alignedSize, rootDeviceIndex, HeapIndex::heapStandard, MemoryConstants::pageSize2M);
     if (!gpuVirtualAddress) {
         return nullptr;
     }
 
     const auto usageType = CacheSettingsHelper::getGmmUsageTypeForUserPtr(allocationData.flags.flushL3, allocationData.hostPtr, allocationData.size, hwInfo, releaseHelper);
-    auto patIndex = rootDeviceEnvironment->getGmmClientContext()->cachePolicyGetPATIndex(nullptr, usageType, false, true);
-    patIndex = static_cast<uint32_t>(releaseHelper.overrideSystemMemoryPatIndex(patIndex));
+    auto gmm = getDrm(rootDeviceIndex).createBufferGmm(usageType, userPtrCpuCacheable, userPtrSystemMemory, realAllocationSize);
+    const auto patIndex = static_cast<uint32_t>(getUserPtrPatIndex(getDrm(rootDeviceIndex), *gmm));
+
+    // The IOMMU maps a 2MB page only where the IO address and the physical address share the 2MB offset,
+    // and the userptr IO address starts at its first page, so huge pages help only from a 2MB aligned start.
+    auto collapseSize = alignDown(realAllocationSize, MemoryConstants::pageSize2M);
+    if (allocationData.flags.isImportedHostPtr && debugManager.flags.EnableImportedHostPtrHugePageCollapse.get() != 0 &&
+        isAligned<MemoryConstants::pageSize2M>(alignedPtr) && collapseSize > 0) {
+        SysCalls::madviseCollapse(const_cast<void *>(alignedPtr), collapseSize);
+    }
 
     auto bos = createBufferObjectsForNonSvmHostPtr(realAllocationSize, alignedPtr, gpuVirtualAddress, allocationData, rootDeviceIndex, patIndex, alignedSize);
     if (bos.empty()) {
@@ -869,6 +974,7 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryForNonSvmHostPtr(con
 
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bos, const_cast<void *>(allocationData.hostPtr),
                                         gpuVirtualAddress, allocationData.size, MemoryPool::system4KBPages);
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->setAllocationOffset(offsetInPage);
 
     allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuVirtualAddress), alignedSize);
@@ -892,7 +998,7 @@ static void resetMappingBufferObjectsPlacement(DrmAllocation &mappedAllocation) 
     }
 }
 
-bool DrmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) {
+bool DrmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) {
     bool result = true;
 
     auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(physicalAllocation->getRootDeviceIndex());
@@ -931,9 +1037,10 @@ bool DrmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsA
     return result;
 }
 
-bool DrmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) {
-    void *addressToUnmap = static_cast<DrmAllocation *>(multiGraphicsAllocation.getGraphicsAllocation(physicalAllocation->getRootDeviceIndex()))->getMmapPtr();
-    size_t sizeToUnmap = static_cast<DrmAllocation *>(multiGraphicsAllocation.getGraphicsAllocation(physicalAllocation->getRootDeviceIndex()))->getMmapSize();
+bool DrmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) {
+    const auto physicalRootDeviceIndex = physicalAllocation->getRootDeviceIndex();
+    void *addressToUnmap = static_cast<DrmAllocation *>(multiGraphicsAllocation.getGraphicsAllocation(physicalRootDeviceIndex))->getMmapPtr();
+    size_t sizeToUnmap = static_cast<DrmAllocation *>(multiGraphicsAllocation.getGraphicsAllocation(physicalRootDeviceIndex))->getMmapSize();
 
     for (auto allocation : multiGraphicsAllocation.getGraphicsAllocations()) {
         if (allocation == nullptr) {
@@ -945,14 +1052,12 @@ bool DrmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAll
             freeAssociatedResourceImpl(*allocation);
         }
 
-        auto rootDeviceIndex = allocation->getRootDeviceIndex();
-        auto memoryOperationsInterface = static_cast<DrmMemoryOperationsHandler *>(executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->memoryOperationsInterface.get());
-        for (auto &engine : getRegisteredEngines(rootDeviceIndex)) {
-            memoryOperationsInterface->evictWithinOsContext(engine.osContext, *allocation);
-        }
+        this->evictFromRegisteredContexts(*allocation);
 
+        const auto allocationRootDeviceIndex = allocation->getRootDeviceIndex();
+        multiGraphicsAllocation.removeAllocation(allocationRootDeviceIndex);
         DrmAllocation *drmAlloc = static_cast<DrmAllocation *>(allocation);
-        if (allocation->getRootDeviceIndex() == physicalAllocation->getRootDeviceIndex()) {
+        if (allocationRootDeviceIndex == physicalRootDeviceIndex) {
             drmAlloc->setMmapPtr(nullptr);
             drmAlloc->setMmapSize(0u);
             freeGraphicsMemory(allocation);
@@ -963,7 +1068,7 @@ bool DrmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAll
             delete allocation;
         }
     }
-    return releaseVirtualMemoryReservationRange(addressToUnmap, sizeToUnmap, keepReservationPlaceholder);
+    return releaseVirtualMemoryReservationRange(addressToUnmap, sizeToUnmap, isSvmReservation);
 }
 
 bool DrmMemoryManager::releaseVirtualMemoryReservationRange(void *address, size_t size, bool keepReservationPlaceholder) {
@@ -1036,8 +1141,8 @@ bool DrmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAlloc
         }
     };
 
-    // Without vm_bind, new BOs would let a stale residency put the same GEM handle into one execbuffer twice.
-    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize, !vmBindAvailable)) {
+    // Without vm_bind, new BOs would also let a stale residency put the same GEM handle into one execbuffer twice.
+    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize)) {
         auto drmParkedAllocation = static_cast<DrmAllocation *>(parkedAllocation);
         placeMappingBufferObjects(drmParkedAllocation->getBOs());
         drmParkedAllocation->setCpuPtrAndGpuAddress(nullptr, getGmmHelper(rootDeviceIndex)->canonize(gpuRange));
@@ -1076,9 +1181,7 @@ bool DrmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAlloc
     drmAllocation->storageInfo = drmPhysicalAllocation->storageInfo;
     drmAllocation->setNumHandles(drmPhysicalAllocation->getNumHandles());
     drmAllocation->setSharedPhysicalMemoryMapping(true);
-    for (uint32_t handleId = 0; handleId < physicalAllocation->getNumGmms(); handleId++) {
-        drmAllocation->setGmm(physicalAllocation->getGmm(handleId), handleId);
-    }
+    drmAllocation->setMappedPhysicalAllocation(physicalAllocation);
     // gpuRange is owned by the caller's virtual-memory reservation, so it is deliberately not
     // tracked as a reserved address range here.
 
@@ -1091,12 +1194,12 @@ bool DrmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAlloc
         freeGraphicsMemory(drmAllocation);
         return false;
     }
-    registerPhysicalMemoryMapping(*physicalAllocation, *drmAllocation);
+    registerPhysicalMemoryMapping(*physicalAllocation);
 
     return true;
 }
 
-bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) {
+bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) {
     auto drmPhysicalAllocation = static_cast<DrmAllocation *>(physicalAllocation);
     auto &drm = this->getDrm(drmPhysicalAllocation->getRootDeviceIndex());
     BufferObject *physicalBo = drmPhysicalAllocation->getBO();
@@ -1109,11 +1212,6 @@ bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCon
     const bool relocateWindow = (offset != 0u) && drm.getIoctlHelper()->isMmapWindowRelocationSupported();
     const uint64_t cpuMapAddress = relocateWindow ? gpuRange : gpuRange - offset;
     const size_t cpuMapSize = relocateWindow ? bufferSize : offset + bufferSize;
-
-    uint64_t internalHandle = 0;
-    if ((rootDeviceIndices.size() > 1) && (physicalAllocation->peekInternalHandle(this, internalHandle, nullptr) < 0)) {
-        return false;
-    }
 
     void *retPtr = nullptr;
     if (relocateWindow) {
@@ -1142,7 +1240,9 @@ bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCon
     }();
 
     auto memoryPool = MemoryPool::system4KBPages;
-    auto patIndex = drm.getPatIndex(nullptr, AllocationType::bufferHostMemory, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    const bool isSystemMemory = MemoryPoolHelper::isSystemMemoryPool(memoryPool);
+    auto gmm = drm.createBufferGmmIfPatIndexProgrammingSupported(AllocationType::bufferHostMemory, CachePolicy::writeBack, isSystemMemory, mappedSize);
+    auto patIndex = drm.getPatIndex(gmm.get(), AllocationType::bufferHostMemory, CachePolicy::writeBack, isSystemMemory, false);
     auto bo = new BufferObject(physicalAllocation->getRootDeviceIndex(), &drm, patIndex, std::move(physicalBoHandleWrapper), mappedSize, maxOsContextCount);
 
     bo->setMmapOffset(mmapOffset);
@@ -1151,7 +1251,8 @@ bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCon
     bo->setVirtualMappingSize(bufferSize);
 
     auto drmAllocation = new DrmAllocation(drmPhysicalAllocation->getRootDeviceIndex(), 1u, AllocationType::bufferHostMemory, bo, addrToPtr(bo->peekAddress()), bo->peekSize(),
-                                           static_cast<osHandle>(internalHandle), memoryPool, getGmmHelper(drmPhysicalAllocation->getRootDeviceIndex())->canonize(bo->peekAddress()));
+                                           Sharing::nonSharedResource, memoryPool, getGmmHelper(drmPhysicalAllocation->getRootDeviceIndex())->canonize(bo->peekAddress()));
+    drmAllocation->setDefaultGmm(std::move(gmm));
 
     if (vmBindAvailable) {
         // vm_bind carries the physical offset/length to the kernel, placing the BO at gpuRange.
@@ -1174,42 +1275,53 @@ bool DrmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCon
     multiGraphicsAllocation.addAllocation(drmAllocation);
     this->registerSysMemAlloc(drmAllocation);
 
-    for (size_t i = 0; i < rootDeviceIndices.size(); i++) {
+    if (rootDeviceIndices.size() == 1) {
+        return true;
+    }
+
+    // Imports through a temporary fd, so no mapping owns the fd cached in the physical allocation for its export.
+    const int dmaBufFd = this->obtainDmaBufFd(*physicalAllocation);
+    bool imported = dmaBufFd >= 0;
+    for (size_t i = 0; imported && i < rootDeviceIndices.size(); i++) {
         if (rootDeviceIndices[i] == physicalAllocation->getRootDeviceIndex()) {
             continue;
         }
         PrimeHandle openFd{};
-        openFd.fileDescriptor = static_cast<osHandle>(internalHandle);
+        openFd.fileDescriptor = dmaBufFd;
 
         auto &drmToImport = this->getDrm(rootDeviceIndices[i]);
 
         auto ioctlHelper = drmToImport.getIoctlHelper();
+        std::lock_guard lock{mtx};
         if (0 != ioctlHelper->ioctl(DrmIoctl::primeFdToHandle, &openFd)) {
-            for (auto allocation : multiGraphicsAllocation.getGraphicsAllocations()) {
-                if (allocation != nullptr) {
-                    auto drmAlloc = static_cast<DrmAllocation *>(allocation);
-                    drmAlloc->setMmapPtr(nullptr);
-                    drmAlloc->setMmapSize(0u);
-                    multiGraphicsAllocation.removeAllocation(allocation->getRootDeviceIndex());
-                    freeGraphicsMemory(allocation);
-                }
-            }
-            releaseVirtualMemoryReservationRange(addrToPtr(cpuMapAddress), cpuMapSize, keepReservationPlaceholder);
-            return false;
+            imported = false;
+            break;
         }
 
-        auto bo = new BufferObject(rootDeviceIndices[i], &drmToImport, patIndex, openFd.handle, mappedSize, maxOsContextCount);
+        auto importedGmm = drmToImport.createBufferGmmIfPatIndexProgrammingSupported(AllocationType::bufferHostMemory, CachePolicy::writeBack, isSystemMemory, mappedSize);
+        auto importedPatIndex = drmToImport.getPatIndex(importedGmm.get(), AllocationType::bufferHostMemory, CachePolicy::writeBack, isSystemMemory, false);
+        auto importedHandleWrapper = tryToGetBoHandleWrapperWithSharedOwnership(openFd.handle, rootDeviceIndices[i]);
+        auto bo = new BufferObject(rootDeviceIndices[i], &drmToImport, importedPatIndex, std::move(importedHandleWrapper), mappedSize, maxOsContextCount);
         bo->setAddress(baseAddress);
         bo->setPhysicalMemoryOffset(offset);
         bo->setVirtualMappingSize(bufferSize);
 
         auto canonizedGpuAddress = getGmmHelper(rootDeviceIndices[i])->canonize(bo->peekAddress());
         auto allocation = new DrmAllocation(rootDeviceIndices[i], 1u, AllocationType::bufferHostMemory, bo, addrToPtr(bo->peekAddress()), bo->peekSize(),
-                                            static_cast<osHandle>(internalHandle), memoryPool, canonizedGpuAddress);
+                                            Sharing::nonSharedResource, memoryPool, canonizedGpuAddress);
+        allocation->setDefaultGmm(std::move(importedGmm));
         allocation->setImportedMmapPtr(addrToPtr(gpuRange));
+        registerSharedBoHandleAllocation(allocation);
         multiGraphicsAllocation.addAllocation(allocation);
     }
+    if (dmaBufFd >= 0) {
+        this->closeFunction(dmaBufFd);
+    }
 
+    if (!imported) {
+        unMapPhysicalHostMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, isSvmReservation);
+        return false;
+    }
     return true;
 }
 
@@ -1228,14 +1340,14 @@ GraphicsAllocation *DrmMemoryManager::allocatePhysicalDeviceMemory(const Allocat
 
     auto &drm = getDrm(allocationData.rootDeviceIndex);
     auto ioctlHelper = drm.getIoctlHelper();
-    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CachePolicy::writeBack, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
     auto isCoherent = productHelper.isCoherentAllocation(patIndex);
     uint32_t handle = ioctlHelper->createGem(bufferSize, static_cast<uint32_t>(allocationData.storageInfo.memoryBanks.to_ulong()), isCoherent);
 
     std::unique_ptr<BufferObject, BufferObject::Deleter> bo(new BufferObject(allocationData.rootDeviceIndex, &drm, patIndex, handle, bufferSize, maxOsContextCount));
 
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), nullptr, 0u, bufferSize, memoryPool);
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
 
     bo.release();
     // Shared ownership lets each virtual-address mapping hold its own BufferObject over this handle
@@ -1278,7 +1390,7 @@ GraphicsAllocation *DrmMemoryManager::createPhysicalGraphicsMemoryFromSharedHand
     auto gmm = std::make_unique<Gmm>(gmmHelper, nullptr,
                                      size, 0u, CacheSettingsHelper::getGmmUsageType(properties.allocationType, properties.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()), createStorageInfoFromProperties(properties), gmmRequirements);
 
-    auto patIndex = drm.getPatIndex(gmm.get(), properties.allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    auto patIndex = drm.getPatIndex(gmm.get(), properties.allocationType, CachePolicy::writeBack, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
 
     auto boHandleWrapper = tryToGetBoHandleWrapperWithSharedOwnership(static_cast<int>(openFd.handle), properties.rootDeviceIndex);
     std::unique_ptr<BufferObject, BufferObject::Deleter> bo(new BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), size, maxOsContextCount));
@@ -1295,7 +1407,7 @@ GraphicsAllocation *DrmMemoryManager::createPhysicalGraphicsMemoryFromSharedHand
     auto allocation = new DrmAllocation(properties.rootDeviceIndex, 1u, properties.allocationType, bo.get(),
                                         nullptr, size, osHandleData.handle, memoryPool, 0u);
 
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
     bo.release();
     registerSharedBoHandleAllocation(allocation);
 
@@ -1311,8 +1423,11 @@ GraphicsAllocation *DrmMemoryManager::allocateMemoryByKMD(const AllocationData &
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = allocationData.flags.preferCompressed;
     auto gmmHelper = executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper();
+    const bool cpuCoherentBuffer = allocationData.type == AllocationType::buffer && allocationData.storageInfo.isLockable && productHelper.isL3FlushAfterPostSyncSupported();
+    const auto usageType = cpuCoherentBuffer ? CacheSettingsHelper::getGmmUsageTypeForCpuMappedKmdAllocation(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo())
+                                             : CacheSettingsHelper::getGmmUsageType(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo());
     auto gmm = std::make_unique<Gmm>(gmmHelper, allocationData.hostPtr,
-                                     allocationData.size, allocationData.alignment, CacheSettingsHelper::getGmmUsageType(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()), systemMemoryStorageInfo, gmmRequirements);
+                                     allocationData.size, allocationData.alignment, usageType, systemMemoryStorageInfo, gmmRequirements);
     size_t bufferSize = allocationData.size;
     auto &drm = getDrm(allocationData.rootDeviceIndex);
     auto alignment = allocationData.alignment;
@@ -1328,7 +1443,7 @@ GraphicsAllocation *DrmMemoryManager::allocateMemoryByKMD(const AllocationData &
 
     int ret = -1;
     uint32_t handle;
-    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CachePolicy::writeBack, cpuCoherentBuffer, false);
     bool tryToUseGemCreateExt = productHelper.useGemCreateExtInAllocateMemoryByKMD();
     if (debugManager.flags.UseGemCreateExtInAllocateMemoryByKMD.get() != -1) {
         tryToUseGemCreateExt = debugManager.flags.UseGemCreateExtInAllocateMemoryByKMD.get() == 1;
@@ -1356,7 +1471,7 @@ GraphicsAllocation *DrmMemoryManager::allocateMemoryByKMD(const AllocationData &
     }
     bo.release();
 
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
 
     allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuRange), bufferSize);
 
@@ -1367,7 +1482,7 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryForImageImpl(const A
     if (allocationData.imgInfo->linearStorage) {
         auto alloc = allocateGraphicsMemoryWithAlignment(allocationData);
         if (alloc) {
-            alloc->setDefaultGmm(gmm.release());
+            alloc->setDefaultGmm(std::move(gmm));
         }
         return alloc;
     }
@@ -1378,7 +1493,7 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryForImageImpl(const A
 
     auto &drm = this->getDrm(allocationData.rootDeviceIndex);
     auto ioctlHelper = drm.getIoctlHelper();
-    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CachePolicy::writeBack, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
     auto &productHelper = drm.getRootDeviceEnvironment().getProductHelper();
     auto isCoherent = productHelper.isCoherentAllocation(patIndex);
     uint32_t handle = ioctlHelper->createGem(allocationData.imgInfo->size, static_cast<uint32_t>(allocationData.storageInfo.memoryBanks.to_ulong()), isCoherent);
@@ -1393,7 +1508,7 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryForImageImpl(const A
     DEBUG_BREAK_IF(ret2 != true);
 
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), nullptr, gpuRange, allocationData.imgInfo->size, memoryPool);
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
 
     allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuRange), allocationData.imgInfo->size);
     bo.release();
@@ -1428,7 +1543,7 @@ DrmAllocation *DrmMemoryManager::allocateKmdMappedIsaIn32BitHeap(const Allocatio
                                      nullptr,
                                      allocationSize,
                                      0u,
-                                     CacheSettingsHelper::getGmmUsageTypeForKmdMappedIsa(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
+                                     CacheSettingsHelper::getGmmUsageTypeForCpuMappedKmdAllocation(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
                                      storageInfo,
                                      gmmRequirements);
 
@@ -1436,7 +1551,7 @@ DrmAllocation *DrmMemoryManager::allocateKmdMappedIsaIn32BitHeap(const Allocatio
         gfxPartition->heapFree(heapIndex, gpuVA, reservedSize);
     };
 
-    const auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CacheRegion::defaultRegion, CachePolicy::writeBack, false, true /*isSystemMemory*/, false);
+    const auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CachePolicy::writeBack, true /*isSystemMemory*/, false);
     // a non coherent pat index would make xe map the BO as write combined and slow down the ISA upload
     DEBUG_BREAK_IF(patIndex != CommonConstants::unsupportedPatIndex && productHelper.isCoherentAllocation(patIndex).value_or(true) == false);
     DEBUG_BREAK_IF(gmm->isCompressionEnabled());
@@ -1497,7 +1612,7 @@ DrmAllocation *DrmMemoryManager::allocateKmdMappedIsaIn32BitHeap(const Allocatio
     allocation->setMmapPtr(cpuPointer);
     allocation->setMmapSize(allocationSize);
     allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuVA), reservedSize);
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
 
     bo.release();
     return allocation;
@@ -1519,7 +1634,8 @@ GraphicsAllocation *DrmMemoryManager::allocate32BitGraphicsMemoryImpl(const Allo
         auto alignedUserPointer = reinterpret_cast<uintptr_t>(alignDown(allocationData.hostPtr, MemoryConstants::pageSize));
         auto inputPointerOffset = inputPtr - alignedUserPointer;
 
-        std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(alignedUserPointer, allocationSize, allocationData.type, allocationData.rootDeviceIndex));
+        auto gmm = createUserptrGmm(allocationData.type, allocationSize, allocationData.rootDeviceIndex);
+        std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(alignedUserPointer, allocationSize, *gmm, allocationData.type, allocationData.rootDeviceIndex));
         if (!bo) {
             gfxPartition->heapFree(allocatorToUse, gpuVirtualAddress, realAllocationSize);
             return nullptr;
@@ -1531,6 +1647,7 @@ GraphicsAllocation *DrmMemoryManager::allocate32BitGraphicsMemoryImpl(const Allo
         auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), const_cast<void *>(allocationData.hostPtr),
                                             canonizedGpuAddress,
                                             allocationSize, MemoryPool::system4KBPagesWith32BitGpuAddressing);
+        allocation->setDefaultGmm(std::move(gmm));
         allocation->set32BitAllocation(true);
         allocation->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(allocatorToUse)));
         allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuVirtualAddress), realAllocationSize);
@@ -1566,7 +1683,8 @@ GraphicsAllocation *DrmMemoryManager::allocate32BitGraphicsMemoryImpl(const Allo
         return nullptr;
     }
 
-    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(ptrAlloc), alignedAllocationSize, allocationData.type, allocationData.rootDeviceIndex));
+    auto gmm = createUserptrGmm(allocationData.type, alignedAllocationSize, allocationData.rootDeviceIndex);
+    std::unique_ptr<BufferObject, BufferObject::Deleter> bo(allocUserptr(reinterpret_cast<uintptr_t>(ptrAlloc), alignedAllocationSize, *gmm, allocationData.type, allocationData.rootDeviceIndex));
 
     if (!bo) {
         alignedFreeWrapper(ptrAlloc);
@@ -1577,12 +1695,12 @@ GraphicsAllocation *DrmMemoryManager::allocate32BitGraphicsMemoryImpl(const Allo
     bo->setAddress(gpuVA);
     auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
 
-    // softpin to the GPU address, res if it uses limitedRange Allocation
     auto canonizedGpuAddress = gmmHelper->canonize(gpuVA);
     auto allocation = new DrmAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), ptrAlloc,
                                         canonizedGpuAddress, alignedAllocationSize,
                                         MemoryPool::system4KBPagesWith32BitGpuAddressing);
 
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->set32BitAllocation(true);
     allocation->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(allocatorToUse)));
     allocation->setDriverAllocatedCpuPtr(ptrAlloc);
@@ -1701,10 +1819,9 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocationFromMultipleShared
             totalSize += mappedSize;
             totalBoSize += size;
 
-            auto patIndex = drm.getPatIndex(nullptr, properties.allocationType, CacheRegion::defaultRegion, cachePolicy, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
             auto boHandleWrapper = reuseSharedAllocation ? BufferObjectHandleWrapper{boHandle, properties.rootDeviceIndex} : tryToGetBoHandleWrapperWithSharedOwnership(boHandle, properties.rootDeviceIndex);
 
-            bo = new (std::nothrow) BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), size, maxOsContextCount);
+            bo = new (std::nothrow) BufferObject(properties.rootDeviceIndex, &drm, CommonConstants::unsupportedPatIndex, std::move(boHandleWrapper), size, maxOsContextCount);
             i++;
         } else {
             mappedSize = bo->peekSize();
@@ -1749,24 +1866,29 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocationFromMultipleShared
     drmAllocation->storageInfo = allocationData.storageInfo;
     auto gmmHelper = executionEnvironment.rootDeviceEnvironments[properties.rootDeviceIndex]->getGmmHelper();
     auto &productHelper = gmmHelper->getRootDeviceEnvironment().getHelper<ProductHelper>();
+    const auto usageType = CacheSettingsHelper::getGmmUsageType(properties.allocationType, properties.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo());
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
+    gmmRequirements.overriderCpuCacheable = {true, !CacheSettingsHelper::isUncachedType(usageType)};
     for (i = 0u; i < handles.size(); i++) {
         auto bo = bos[i];
         StorageInfo limitedStorageInfo = allocationData.storageInfo;
         limitedStorageInfo.memoryBanks &= (1u << (i % handles.size()));
 
-        auto gmm = new Gmm(gmmHelper,
-                           nullptr,
-                           bo->peekSize(),
-                           0u,
-                           CacheSettingsHelper::getGmmUsageType(drmAllocation->getAllocationType(), properties.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
-                           allocationData.storageInfo,
-                           gmmRequirements);
-        drmAllocation->setGmm(gmm, i);
+        drmAllocation->setGmm(std::make_unique<Gmm>(gmmHelper,
+                                                    nullptr,
+                                                    bo->peekSize(),
+                                                    0u,
+                                                    usageType,
+                                                    allocationData.storageInfo,
+                                                    gmmRequirements),
+                              i);
 
         if (areBosSharedObjects == false) {
+            if (!bo->peekIsReusableAllocation()) {
+                bo->setPatIndex(drm.getPatIndex(drmAllocation->getGmm(i), properties.allocationType, cachePolicy, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false));
+            }
             const uint64_t physicalOffset = offsetForHandle(i);
             const size_t boSize = bo->peekSize();
             bo->setAddress(gpuRange);
@@ -1810,8 +1932,8 @@ GraphicsAllocation *DrmMemoryManager::createHostAllocationFromMultipleSharedHand
         return nullptr;
     }
     auto ioctlHelper = drm.getIoctlHelper();
-    const uint64_t mmapOffsetWb = ioctlHelper->getDrmParamValue(DrmParam::mmapOffsetWb);
     const auto memoryPool = MemoryPool::system4KBPages;
+    const bool isSystemMemory = MemoryPoolHelper::isSystemMemoryPool(memoryPool);
     // Folding is safe here: the importer reserves the whole object extent itself, but only for one object.
     const bool relocateWindows = ioctlHelper->isMmapWindowRelocationSupported();
     const bool foldOffset = !relocateWindows;
@@ -1863,6 +1985,8 @@ GraphicsAllocation *DrmMemoryManager::createHostAllocationFromMultipleSharedHand
     const uint64_t reportedGpuAddress = foldOffset ? (reinterpret_cast<uint64_t>(cpuBase) + chunks[0].offset) : reinterpret_cast<uint64_t>(cpuBase);
 
     BufferObjects bos;
+    std::vector<std::unique_ptr<Gmm>> gmms;
+    gmms.reserve(chunks.size());
     uint64_t runningAddress = reinterpret_cast<uint64_t>(cpuBase);
     bool failed = false;
     // Owns its GEM handle but was never pushed, so it is released with the pushed ones after unlocking.
@@ -1880,7 +2004,9 @@ GraphicsAllocation *DrmMemoryManager::createHostAllocationFromMultipleSharedHand
         }
         const int boHandle = static_cast<int>(openFd.handle);
 
-        auto patIndex = drm.getPatIndex(nullptr, properties.allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+        auto gmm = drm.createBufferGmmIfPatIndexProgrammingSupported(properties.allocationType, CachePolicy::writeBack, isSystemMemory, chunk.size);
+        auto patIndex = drm.getPatIndex(gmm.get(), properties.allocationType, CachePolicy::writeBack, isSystemMemory, false);
+        gmms.push_back(std::move(gmm));
         auto boHandleWrapper = reuseSharedAllocation ? BufferObjectHandleWrapper{boHandle, properties.rootDeviceIndex} : tryToGetBoHandleWrapperWithSharedOwnership(boHandle, properties.rootDeviceIndex);
         auto bo = new (std::nothrow) BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), chunk.size, maxOsContextCount);
         if (bo == nullptr) {
@@ -1892,16 +2018,9 @@ GraphicsAllocation *DrmMemoryManager::createHostAllocationFromMultipleSharedHand
         }
         bo->setAddress(runningAddress);
 
-        uint64_t mmapOffset = 0;
-        if (!ioctlHelper->retrieveMmapOffsetForBufferObject(*bo, mmapOffsetWb, mmapOffset)) {
-            pendingBo = bo;
-            failed = true;
-            break;
-        }
-
         const size_t mapSize = foldOffset ? chunk.size : chunk.mappedSize;
         const uint64_t windowOffset = foldOffset ? 0u : chunk.offset;
-        if (!mapImportedHostMemoryForCpu(handles[idx], drm, addrToPtr(runningAddress), mapSize, mmapOffset, windowOffset)) {
+        if (!mapImportedHostMemoryForCpu(handles[idx], drm, *bo, addrToPtr(runningAddress), mapSize, windowOffset)) {
             pendingBo = bo;
             failed = true;
             break;
@@ -1928,6 +2047,9 @@ GraphicsAllocation *DrmMemoryManager::createHostAllocationFromMultipleSharedHand
     }
 
     auto drmAllocation = new DrmAllocation(properties.rootDeviceIndex, bos.size(), AllocationType::bufferHostMemory, bos, addrToPtr(reportedGpuAddress), reportedGpuAddress, reportedSize, memoryPool);
+    for (auto handleId = 0u; handleId < gmms.size(); handleId++) {
+        drmAllocation->setGmm(std::move(gmms[handleId]), handleId);
+    }
     drmAllocation->setCpuPtrAndGpuAddress(addrToPtr(reportedGpuAddress), reportedGpuAddress);
     drmAllocation->setMmapPtr(cpuBase);
     drmAllocation->setMmapSize(reserveSize);
@@ -2044,7 +2166,7 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocationFromSharedHandle(c
 
         gmm->updateImgInfoAndDesc(*properties.imgInfo, 0, NEO::ImagePlane::noPlane);
         if (bo) {
-            bo->setPatIndex(drm.getPatIndex(gmm.get(), properties.allocationType, CacheRegion::defaultRegion, cachePolicy, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false));
+            bo->setPatIndex(drm.getPatIndex(gmm.get(), properties.allocationType, cachePolicy, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false));
         }
     } else {
         auto gmmHelper = executionEnvironment.rootDeviceEnvironments[properties.rootDeviceIndex]->getGmmHelper();
@@ -2072,7 +2194,7 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocationFromSharedHandle(c
         }
         size_t mappedSize = size - static_cast<size_t>(physicalOffset);
 
-        auto patIndex = drm.getPatIndex(gmm.get(), properties.allocationType, CacheRegion::defaultRegion, cachePolicy, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+        auto patIndex = drm.getPatIndex(gmm.get(), properties.allocationType, cachePolicy, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
         auto boHandleWrapper = reuseSharedAllocation ? BufferObjectHandleWrapper{boHandle, properties.rootDeviceIndex} : tryToGetBoHandleWrapperWithSharedOwnership(boHandle, properties.rootDeviceIndex);
 
         bo = new (std::nothrow) BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), size, maxOsContextCount);
@@ -2147,7 +2269,7 @@ GraphicsAllocation *DrmMemoryManager::createGraphicsAllocationFromSharedHandle(c
     auto drmAllocation = new DrmAllocation(properties.rootDeviceIndex, 1u /*num gmms*/, properties.allocationType, bo, reinterpret_cast<void *>(reportedAddress), reportedSize,
                                            osHandleData.handle, memoryPool, canonizedGpuAddress);
 
-    drmAllocation->setDefaultGmm(gmm.release());
+    drmAllocation->setDefaultGmm(std::move(gmm));
     this->makeAllocationResident(drmAllocation);
 
     if (!reuseSharedAllocation) {
@@ -2223,7 +2345,6 @@ void DrmMemoryManager::addAllocationToHostPtrManager(GraphicsAllocation *gfxAllo
     osHandle->bo = drmMemory->getBO();
 
     fragment.osInternalStorage = osHandle;
-    fragment.residency = new ResidencyData(maxOsContextCount);
     hostPtrManager->storeFragment(gfxAllocation->getRootDeviceIndex(), fragment);
 }
 
@@ -2232,10 +2353,8 @@ void DrmMemoryManager::removeAllocationFromHostPtrManager(GraphicsAllocation *gf
     auto fragment = hostPtrManager->getFragment({buffer, gfxAllocation->getRootDeviceIndex()});
     if (fragment && fragment->driverAllocation) {
         OsHandle *osStorageToRelease = fragment->osInternalStorage;
-        ResidencyData *residencyDataToRelease = fragment->residency;
         if (hostPtrManager->releaseHostPtr(gfxAllocation->getRootDeviceIndex(), buffer)) {
             delete osStorageToRelease;
-            delete residencyDataToRelease;
         }
     }
 }
@@ -2281,13 +2400,7 @@ void DrmMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation,
         ioctlHelper->munmapFunction(*this, drmAlloc->getMmapPtr(), drmAlloc->getMmapSize());
     }
 
-    if (!gfxAllocation->isSharedPhysicalMemoryMapping()) {
-        for (auto handleId = 0u; handleId < gfxAllocation->getNumGmms(); handleId++) {
-            delete gfxAllocation->getGmm(handleId);
-        }
-    }
-
-    if (gfxAllocation->fragmentsStorage.fragmentCount) {
+    if (gfxAllocation->getFragmentCount()) {
         std::unique_lock<std::recursive_mutex> hostPtrManagerLock;
         if (debugManager.flags.EnableUsmHostPtrFragments.get() == 1) {
             hostPtrManagerLock = hostPtrManager->obtainOwnership();
@@ -2466,6 +2579,20 @@ uint64_t DrmMemoryManager::getCurrentUsedLocalMemorySize(uint32_t rootDeviceInde
     return usedMemory;
 }
 
+static uint64_t getDeferBackedSize(const GraphicsAllocation *allocation) {
+    uint64_t deferBackedSize = 0u;
+    for (const auto *bo : static_cast<const DrmAllocation *>(allocation)->getBOs()) {
+        if (bo != nullptr && bo->isDeferBackingUsed()) {
+            deferBackedSize += bo->peekSize();
+        }
+    }
+    return deferBackedSize;
+}
+
+bool DrmMemoryManager::isMemoryBackingGuaranteed(const GraphicsAllocation &graphicsAllocation) const {
+    return getDeferBackedSize(&graphicsAllocation) == 0u;
+}
+
 uint64_t DrmMemoryManager::getCurrentUsedSystemSharedMemorySize(uint32_t rootDeviceIndex) {
     uint64_t totalBytes = 0;
     uint64_t freeBytes = 0;
@@ -2578,6 +2705,7 @@ static_assert(NonCopyableAndNonMovable<AllocatedFragmentsReleaseGuard>);
 } // namespace
 
 AllocationStatus DrmMemoryManager::populateOsHandles(OsHandleStorage &handleStorage, uint32_t rootDeviceIndex) {
+    const bool usmHostPtrFragmentsEnabled = debugManager.flags.EnableUsmHostPtrFragments.get() == 1;
     BufferObject *allocatedBos[maxFragmentsCount];
     uint32_t numberOfBosAllocated = 0;
     uint32_t indexesOfAllocatedBos[maxFragmentsCount] = {};
@@ -2589,13 +2717,18 @@ AllocationStatus DrmMemoryManager::populateOsHandles(OsHandleStorage &handleStor
             auto osHandle = new OsHandleLinux();
 
             handleStorage.fragmentStorageData[i].osHandleStorage = osHandle;
-            handleStorage.fragmentStorageData[i].residency = new ResidencyData(maxOsContextCount);
 
-            osHandle->bo = allocUserptr((uintptr_t)handleStorage.fragmentStorageData[i].cpuPtr,
-                                        handleStorage.fragmentStorageData[i].fragmentSize, AllocationType::externalHostPtr, rootDeviceIndex);
+            const auto fragmentSize = handleStorage.fragmentStorageData[i].fragmentSize;
+            const auto patIndex = this->queryTemporaryUserptrPatIndex(AllocationType::externalHostPtr, fragmentSize, rootDeviceIndex);
+            osHandle->bo = this->allocUserptr(reinterpret_cast<uintptr_t>(handleStorage.fragmentStorageData[i].cpuPtr), fragmentSize, patIndex, rootDeviceIndex);
             if (!osHandle->bo) {
                 handleStorage.fragmentStorageData[i].freeTheFragment = true;
                 return AllocationStatus::Error;
+            }
+            if (usmHostPtrFragmentsEnabled && handleStorage.fragmentStorageData[i].partiallyCoveredByAllocation) {
+                const auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[rootDeviceIndex];
+                const auto usageType = CacheSettingsHelper::getGmmUsageTypeForCachelineMisalignedUserPtr(*rootDeviceEnvironment.getHardwareInfo(), rootDeviceEnvironment.getReleaseHelper());
+                overrideUserPtrPatIndex(getDrm(rootDeviceIndex), usageType, *osHandle->bo);
             }
 
             allocatedBos[numberOfBosAllocated] = osHandle->bo;
@@ -2643,8 +2776,6 @@ void DrmMemoryManager::cleanOsHandles(OsHandleStorage &handleStorage, uint32_t r
             }
             delete handleStorage.fragmentStorageData[i].osHandleStorage;
             handleStorage.fragmentStorageData[i].osHandleStorage = nullptr;
-            delete handleStorage.fragmentStorageData[i].residency;
-            handleStorage.fragmentStorageData[i].residency = nullptr;
         }
     }
 }
@@ -2689,6 +2820,15 @@ void *DrmMemoryManager::lockResourceImpl(GraphicsAllocation &graphicsAllocation)
 
 void DrmMemoryManager::unlockResourceImpl(GraphicsAllocation &graphicsAllocation) {
     return unlockBufferObject(static_cast<DrmAllocation &>(graphicsAllocation).getBO());
+}
+
+bool DrmMemoryManager::isCpuMappingCoherent(const GraphicsAllocation &graphicsAllocation) const {
+    auto &productHelper = executionEnvironment.rootDeviceEnvironments[graphicsAllocation.getRootDeviceIndex()]->getHelper<ProductHelper>();
+    if (!productHelper.isL3FlushAfterPostSyncSupported()) {
+        return true;
+    }
+    auto bo = static_cast<const DrmAllocation &>(graphicsAllocation).getBO();
+    return bo != nullptr && productHelper.isCoherentAllocation(bo->peekPatIndex()).value_or(false);
 }
 
 int DrmMemoryManager::obtainFdFromHandle(int boHandle, uint32_t rootDeviceIndex) {
@@ -2739,6 +2879,16 @@ void DrmMemoryManager::makeAllocationResidentInDefaultContext(GraphicsAllocation
     auto memoryOperationsInterface = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->memoryOperationsInterface.get();
     [[maybe_unused]] auto ret = memoryOperationsInterface->makeResidentWithinOsContext(getDefaultOsContext(rootDeviceIndex), ArrayRef<NEO::GraphicsAllocation *>(&allocation, 1), false, false, true) == MemoryOperationsStatus::success;
     DEBUG_BREAK_IF(!ret);
+}
+
+bool DrmMemoryManager::evictFromRegisteredContexts(GraphicsAllocation &allocation) {
+    auto rootDeviceIndex = allocation.getRootDeviceIndex();
+    auto memoryOperationsInterface = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->memoryOperationsInterface.get();
+    bool evicted = true;
+    for (auto &engine : this->getRegisteredEngines(rootDeviceIndex)) {
+        evicted &= (memoryOperationsInterface->evictWithinOsContext(engine.osContext, allocation) == MemoryOperationsStatus::success);
+    }
+    return evicted;
 }
 
 void DrmMemoryManager::makeAllocationResidentIfNeeded(GraphicsAllocation *allocation) {
@@ -2971,16 +3121,6 @@ bool DrmMemoryManager::registerSysMemAllocIfConsumed(std::unique_ptr<DrmAllocati
     return true;
 }
 
-static uint64_t getDeferBackedSize(GraphicsAllocation *allocation) {
-    uint64_t deferBackedSize = 0u;
-    for (const auto *bo : static_cast<DrmAllocation *>(allocation)->getBOs()) {
-        if (bo != nullptr && bo->isDeferBackingUsed()) {
-            deferBackedSize += bo->peekSize();
-        }
-    }
-    return deferBackedSize;
-}
-
 AllocationStatus DrmMemoryManager::registerLocalMemAlloc(GraphicsAllocation *allocation, uint32_t rootDeviceIndex) {
     if (!makeAllocationResident(allocation)) {
         return AllocationStatus::Error;
@@ -3125,7 +3265,7 @@ bool DrmMemoryManager::memsetAllocationBanks(GraphicsAllocation *graphicsAllocat
 }
 
 void DrmMemoryManager::unlockBufferObject(BufferObject *bo) {
-    if (bo == nullptr) {
+    if (bo == nullptr || bo->peekLockedAddress() == nullptr) {
         return;
     }
 
@@ -3171,14 +3311,14 @@ void createColouredGmms(GmmHelper *gmmHelper, DrmAllocation &allocation, bool co
         StorageInfo limitedStorageInfo = storageInfo;
         limitedStorageInfo.memoryBanks &= (1u << (handleId % banksCnt));
         auto &productHelper = gmmHelper->getRootDeviceEnvironment().getHelper<ProductHelper>();
-        auto gmm = new Gmm(gmmHelper,
-                           nullptr,
-                           currentSize,
-                           0u,
-                           CacheSettingsHelper::getGmmUsageType(allocation.getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()),
-                           limitedStorageInfo,
-                           gmmRequirements);
-        allocation.setGmm(gmm, handleId);
+        allocation.setGmm(std::make_unique<Gmm>(gmmHelper,
+                                                nullptr,
+                                                currentSize,
+                                                0u,
+                                                CacheSettingsHelper::getGmmUsageType(allocation.getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()),
+                                                limitedStorageInfo,
+                                                gmmRequirements),
+                          handleId);
     }
 }
 
@@ -3194,9 +3334,9 @@ void fillGmmsInAllocation(GmmHelper *gmmHelper, DrmAllocation *allocation) {
         StorageInfo limitedStorageInfo = storageInfo;
         limitedStorageInfo.memoryBanks &= 1u << handleId;
         limitedStorageInfo.pageTablesVisibility &= 1u << handleId;
-        auto gmm = new Gmm(gmmHelper, nullptr, alignedSize, 0u,
-                           CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), limitedStorageInfo, gmmRequirements);
-        allocation->setGmm(gmm, handleId);
+        allocation->setGmm(std::make_unique<Gmm>(gmmHelper, nullptr, alignedSize, 0u,
+                                                 CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), limitedStorageInfo, gmmRequirements),
+                           handleId);
     }
 }
 
@@ -3276,6 +3416,10 @@ inline std::unique_ptr<Gmm> DrmMemoryManager::makeGmmIfSingleHandle(const Alloca
     if (1 != allocationData.storageInfo.getNumBanks()) {
         return nullptr;
     }
+    return this->makeGmm(allocationData, sizeAligned);
+}
+
+inline std::unique_ptr<Gmm> DrmMemoryManager::makeGmm(const AllocationData &allocationData, size_t sizeAligned) {
     auto gmmHelper = this->getGmmHelper(allocationData.rootDeviceIndex);
     auto &productHelper = gmmHelper->getRootDeviceEnvironment().getHelper<ProductHelper>();
     GmmRequirements gmmRequirements{};
@@ -3306,14 +3450,13 @@ inline std::unique_ptr<DrmAllocation> DrmMemoryManager::makeDrmAllocation(const 
     allocation->storageInfo = allocationData.storageInfo;
 
     if (createSingleHandle) {
-        allocation->setDefaultGmm(gmm.release());
+        allocation->setDefaultGmm(std::move(gmm));
     } else if (allocationData.storageInfo.multiStorage) {
         createColouredGmms(gmmHelper, *allocation, allocationData.flags.preferCompressed);
     } else {
         fillGmmsInAllocation(gmmHelper, allocation.get());
     }
 
-    allocation->setFlushL3Required(allocationData.flags.flushL3);
     allocation->setUncacheable(allocationData.flags.uncacheable);
     if (debugManager.flags.EnableHostAllocationMemPolicy.get()) {
         allocation->setUsmHostAllocation(allocationData.flags.isUSMHostAllocation);
@@ -3338,18 +3481,12 @@ GraphicsAllocation *DrmMemoryManager::allocatePhysicalLocalDeviceMemory(const Al
     auto *drmAllocation = static_cast<DrmAllocation *>(allocation.get());
 
     if (!createDrmAllocation(&getDrm(allocationData.rootDeviceIndex), allocation.get(), 0u, maxOsContextCount, MemoryConstants::pageSize64k)) {
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete allocation->getGmm(handleId);
-        }
         status = AllocationStatus::Error;
         return nullptr;
     }
     if (!allocation->setCacheRegion(&getDrm(allocationData.rootDeviceIndex), static_cast<CacheRegion>(allocationData.cacheRegion))) {
         for (auto bo : drmAllocation->getBOs()) {
             delete bo;
-        }
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete allocation->getGmm(handleId);
         }
         status = AllocationStatus::Error;
         return nullptr;
@@ -3369,7 +3506,7 @@ GraphicsAllocation *DrmMemoryManager::allocatePhysicalLocalDeviceMemory(const Al
 GraphicsAllocation *DrmMemoryManager::allocatePhysicalHostMemory(const AllocationData &allocationData, AllocationStatus &status) {
     const size_t alignedSize = alignUp<size_t>(allocationData.size, MemoryConstants::pageSize);
 
-    auto gmm = makeGmmIfSingleHandle(allocationData, alignedSize);
+    auto gmm = this->makeGmm(allocationData, alignedSize);
     const bool deferBacking = this->getDrm(allocationData.rootDeviceIndex).getIoctlHelper()->isDeferBackingEnabledForAllocation(alignedSize, allocationData.type);
     std::unique_ptr<BufferObject, BufferObject::Deleter> bo(this->createBufferObjectInMemoryRegion(allocationData.rootDeviceIndex, gmm.get(),
                                                                                                    allocationData.type, 0u, alignedSize,
@@ -3397,7 +3534,7 @@ GraphicsAllocation *DrmMemoryManager::allocatePhysicalHostMemory(const Allocatio
     }
 
     bo.release();
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->setUsmHostAllocation(true);
     allocation->setShareableHostMemory(true);
     allocation->storageInfo = allocationData.storageInfo;
@@ -3413,14 +3550,15 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryInDevicePool(const A
                                              uint64_t &gpuAddress,
                                              size_t &sizeAllocated) {
         self->releaseLocalMemoryReservation(*drmAllocation);
+        const bool evicted = self->evictFromRegisteredContexts(*drmAllocation);
         for (auto bo : drmAllocation->getBOs()) {
             delete bo;
         }
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete drmAllocation->getGmm(handleId);
+        // a range still mapped in the VM must not be reused
+        if (evicted) {
+            auto gmmHelper = self->getGmmHelper(allocationData.rootDeviceIndex);
+            gfxPartition->freeGpuAddressRange(gmmHelper->decanonize(gpuAddress), sizeAllocated);
         }
-        auto gmmHelper = self->getGmmHelper(allocationData.rootDeviceIndex);
-        gfxPartition->freeGpuAddressRange(gmmHelper->decanonize(gpuAddress), sizeAllocated);
     };
 
     status = AllocationStatus::RetryInNonDevicePool;
@@ -3485,10 +3623,12 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryInDevicePool(const A
     if ((localMemoryReservationRequired && !reserveLocalMemory(*drmAllocation)) ||
         !createDrmAllocation(&getDrm(allocationData.rootDeviceIndex), allocation.get(), gpuAddress, maxOsContextCount, finalAlignment)) {
         releaseLocalMemoryReservation(*drmAllocation);
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete allocation->getGmm(handleId);
-        }
         gfxPartition->freeGpuAddressRange(gmmHelper->decanonize(gpuAddress), sizeAllocated);
+        status = AllocationStatus::Error;
+        return nullptr;
+    }
+    if (!allocation->setCacheRegion(&getDrm(allocationData.rootDeviceIndex), static_cast<CacheRegion>(allocationData.cacheRegion))) {
+        cleanupBeforeReturn(allocationData, gfxPartition, drmAllocation, gpuAddress, sizeAllocated);
         status = AllocationStatus::Error;
         return nullptr;
     }
@@ -3526,12 +3666,6 @@ GraphicsAllocation *DrmMemoryManager::allocateGraphicsMemoryInDevicePool(const A
         allocation->setGpuBaseAddress(gmmHelper->canonize(getExternalHeapBaseAddress(allocationData.rootDeviceIndex, true)));
     }
 
-    if (!allocation->setCacheRegion(&getDrm(allocationData.rootDeviceIndex), static_cast<CacheRegion>(allocationData.cacheRegion))) {
-        cleanupBeforeReturn(allocationData, gfxPartition, drmAllocation, gpuAddress, sizeAllocated);
-        status = AllocationStatus::Error;
-        return nullptr;
-    }
-
     status = AllocationStatus::Success;
     return allocation.release();
 }
@@ -3547,7 +3681,7 @@ BufferObject *DrmMemoryManager::createBufferObjectInMemoryRegion(uint32_t rootDe
     uint32_t handle = 0;
     int ret = 0;
 
-    auto patIndex = drm->getPatIndex(gmm, allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, isSystemMemoryPool, false);
+    auto patIndex = drm->getPatIndex(gmm, allocationType, CachePolicy::writeBack, isSystemMemoryPool, false);
 
     if (memoryBanks.count() > 1) {
         ret = memoryInfo->createGemExtWithMultipleRegions(memoryBanks, size, handle, patIndex, isUsmHostAllocation, deferBacking);
@@ -3625,7 +3759,7 @@ bool DrmMemoryManager::createDrmChunkedAllocation(Drm *drm, DrmAllocation *alloc
     uint32_t numOfChunks = static_cast<uint32_t>(alignSize / getSizeOfChunk(alignSize));
 
     auto gmm = allocation->getGmm(0u);
-    auto patIndex = drm->getPatIndex(gmm, allocation->getAllocationType(), CacheRegion::defaultRegion, CachePolicy::writeBack, false, !allocation->isAllocatedInLocalMemoryPool(), false);
+    auto patIndex = drm->getPatIndex(gmm, allocation->getAllocationType(), CachePolicy::writeBack, !allocation->isAllocatedInLocalMemoryPool(), false);
     int ret = memoryInfo->createGemExtWithMultipleRegions(storageInfo.memoryBanks, boSize, handle, patIndex, -1, true, numOfChunks, allocation->isUsmHostAllocation());
     if (ret != 0) {
         return false;
@@ -3835,33 +3969,40 @@ DrmAllocation *DrmMemoryManager::createAllocWithAlignment(const AllocationData &
         cpuPointer = alignUp(cpuPointer, alignment);
 
         auto pointerDiff = ptrDiff(cpuPointer, cpuBasePointer);
-        auto gmm = makeGmmIfSingleHandle(allocationData, alignedSize);
+        auto releaseReservation = [&]() {
+            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
+            ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
+        };
+        auto gmm = this->makeGmm(allocationData, alignedSize);
         const bool deferBacking = ioctlHelper->isDeferBackingEnabledForAllocation(alignedSize, allocationData.type);
         std::unique_ptr<BufferObject, BufferObject::Deleter> bo(this->createBufferObjectInMemoryRegion(allocationData.rootDeviceIndex, gmm.get(), allocationData.type,
                                                                                                        reinterpret_cast<uintptr_t>(cpuPointer), alignedSize, 0u, maxOsContextCount, -1,
                                                                                                        MemoryPoolHelper::isSystemMemoryPool(memoryPool), allocationData.flags.isUSMHostAllocation, deferBacking));
 
         if (!bo) {
-            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
-            ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
+            releaseReservation();
             return nullptr;
         }
 
         uint64_t offset = 0;
         uint64_t mmapOffsetWb = ioctlHelper->getDrmParamValue(DrmParam::mmapOffsetWb);
         if (!ioctlHelper->retrieveMmapOffsetForBufferObject(*bo, mmapOffsetWb, offset)) {
-            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
-            ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
+            releaseReservation();
             return nullptr;
         }
 
         obtainGpuAddress(allocationData, bo.get(), gpuAddress);
-        emitPinningRequest(bo.get(), allocationData);
 
         auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
         auto canonizedGpuAddress = gmmHelper->canonize(bo->peekAddress());
         auto allocation = std::make_unique<DrmAllocation>(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bo.get(), nullptr, canonizedGpuAddress, alignedSize, memoryPool);
 
+        if (!allocation->setCacheRegion(&drm, static_cast<CacheRegion>(allocationData.cacheRegion))) {
+            releaseReservation();
+            return nullptr;
+        }
+
+        emitPinningRequest(bo.get(), allocationData);
         makeAllocationResidentIfNeeded(allocation.get());
 
         [[maybe_unused]] auto retPtr = ioctlHelper->mmapFunction(*this, cpuPointer, alignedSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, drm.getFileDescriptor(), static_cast<off_t>(offset));
@@ -3880,15 +4021,8 @@ DrmAllocation *DrmMemoryManager::createAllocWithAlignment(const AllocationData &
         } else {
             allocation->setReservedAddressRange(reinterpret_cast<void *>(gpuAddress), alignedSize);
         }
-        if (!allocation->setCacheRegion(&drm, static_cast<CacheRegion>(allocationData.cacheRegion))) {
-            if (pointerDiff == 0) {
-                ioctlHelper->registerMemoryToUnmap(*allocation.get(), cpuBasePointer, pointerDiff, this->munmapFunction);
-            }
-            return nullptr;
-        }
-
         bo.release();
-        allocation->setDefaultGmm(gmm.release());
+        allocation->setDefaultGmm(std::move(gmm));
         allocation->setShareableHostMemory(true);
         allocation->storageInfo = allocationData.storageInfo;
         return allocation.release();
@@ -4011,6 +4145,14 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
     // recorded state, the immediate bind, and the always-resident marking so they cannot diverge.
     const bool deferBacking = ioctlHelper->isDeferBackingEnabledForAllocation(size, allocationData.type);
 
+    auto releaseResourcesOnFailure = [&]() {
+        ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
+        ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
+        for (auto bo : bos) {
+            this->unreference(bo, true);
+        }
+    };
+
     bool useChunking = false;
     uint32_t numOfChunks = 0;
 
@@ -4023,7 +4165,9 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
     }
 
     const auto memoryPool = MemoryPool::localMemory;
+    const bool isSystemMemory = MemoryPoolHelper::isSystemMemoryPool(memoryPool);
     auto &productHelper = executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getHelper<ProductHelper>();
+    std::vector<std::unique_ptr<Gmm>> gmms;
     for (auto handleId = 0u; handleId < numHandles; handleId++) {
         uint32_t handle = 0;
 
@@ -4036,21 +4180,21 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
         auto memoryBanks = (debugManager.flags.KMDSupportForCrossTileMigrationPolicy.get() > 0 || useChunking) ? allocationData.storageInfo.memoryBanks : DeviceBitfield(1 << memoryInstance);
         auto memRegions = createMemoryRegionsForSharedAllocation(*pHwInfo, *memoryInfo, allocationData, memoryBanks);
 
-        auto patIndex = drm.getPatIndex(nullptr, allocationData.type, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+        auto gmm = drm.createBufferGmm(allocationData.type, CachePolicy::writeBack, isSystemMemory, currentSize);
+        auto patIndex = drm.getPatIndex(gmm.get(), allocationData.type, CachePolicy::writeBack, isSystemMemory, false);
+        gmms.push_back(std::move(gmm));
 
         int ret = memoryInfo->createGemExt(memRegions, currentSize, handle, patIndex, {}, -1, useChunking, numOfChunks, allocationData.flags.isUSMHostAllocation, GemCreateExtHint::none, deferBacking);
 
         if (ret) {
-            ioctlHelper->munmapFunction(*this, cpuPointer, totalSizeToAlloc);
-            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
+            releaseResourcesOnFailure();
             return nullptr;
         }
 
         std::unique_ptr<BufferObject, BufferObject::Deleter> bo(new BufferObject(allocationData.rootDeviceIndex, &drm, patIndex, handle, currentSize, maxOsContextCount));
 
         if (vmAdviseAttribute.has_value() && !ioctlHelper->setVmBoAdvise(bo->peekHandle(), vmAdviseAttribute.value(), nullptr)) {
-            ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
-            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
+            releaseResourcesOnFailure();
             return nullptr;
         }
 
@@ -4058,19 +4202,13 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
         uint64_t offset = 0;
         bo->setBOType(getBOTypeFromPatIndex(patIndex, productHelper.isVmBindPatIndexProgrammingSupported()));
         if (!ioctlHelper->retrieveMmapOffsetForBufferObject(*bo, mmapOffsetWb, offset)) {
-            ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
-            ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
+            releaseResourcesOnFailure();
             return nullptr;
         }
 
         bo->setAddress(castToUint64(currentAddress));
 
         bo->setDeferBackingUsed(deferBacking);
-        if (deferBacking) {
-            bo->requireImmediateBinding(true);
-            [[maybe_unused]] auto ret = bo->bind(getDefaultOsContext(allocationData.rootDeviceIndex), 0, false);
-            DEBUG_BREAK_IF(ret != 0);
-        }
 
         ioctlHelper->mmapFunction(*this, currentAddress, currentSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, drm.getFileDescriptor(), static_cast<off_t>(offset));
 
@@ -4085,7 +4223,10 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
 
     auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
     auto canonizedGpuAddress = gmmHelper->canonize(reinterpret_cast<uintptr_t>(cpuPointer));
-    auto allocation = std::make_unique<DrmAllocation>(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, bos, cpuPointer, canonizedGpuAddress, size, memoryPool);
+    auto allocation = std::make_unique<DrmAllocation>(allocationData.rootDeviceIndex, gmms.size(), allocationData.type, bos, cpuPointer, canonizedGpuAddress, size, memoryPool);
+    for (auto handleId = 0u; handleId < gmms.size(); handleId++) {
+        allocation->setGmm(std::move(gmms[handleId]), handleId);
+    }
     allocation->setMmapPtr(cpuBasePointer);
     allocation->setMmapSize(totalSizeToAlloc);
     allocation->setReservedAddressRange(reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc);
@@ -4093,17 +4234,19 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
     allocation->storageInfo.isChunked = useChunking;
     allocation->storageInfo.numOfChunks = numOfChunks;
 
-    if (deferBacking) {
-        auto osContext = getDefaultOsContext(allocationData.rootDeviceIndex);
-        allocation->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, osContext->getContextId());
+    if (!allocation->setCacheRegion(&drm, static_cast<CacheRegion>(allocationData.cacheRegion))) {
+        releaseResourcesOnFailure();
+        return nullptr;
     }
 
-    if (!allocation->setCacheRegion(&drm, static_cast<CacheRegion>(allocationData.cacheRegion))) {
-        ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
+    if (deferBacking) {
+        auto osContext = this->getDefaultOsContext(allocationData.rootDeviceIndex);
         for (auto bo : bos) {
-            delete bo;
+            bo->requireImmediateBinding(true);
+            [[maybe_unused]] auto ret = bo->bind(osContext, 0, false);
+            DEBUG_BREAK_IF(ret != 0);
         }
-        return nullptr;
+        allocation->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, osContext->getContextId());
     }
 
     PreferredLocation preferredLocation = PreferredLocation::defaultLocation;
@@ -4113,59 +4256,17 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
     [[maybe_unused]] auto success = allocation->setPreferredLocation(&drm, preferredLocation);
     DEBUG_BREAK_IF(!success);
 
-    auto getSubDeviceIds = [](const DeviceBitfield &subDeviceBitfield) {
-        SubDeviceIdsVec subDeviceIds;
-        for (auto subDeviceId = 0u; subDeviceId < subDeviceBitfield.size(); subDeviceId++) {
-            if (subDeviceBitfield.test(subDeviceId)) {
-                subDeviceIds.push_back(subDeviceId);
-            }
-        }
-        return subDeviceIds;
-    };
-    auto subDeviceIds = getSubDeviceIds(allocationData.storageInfo.subDeviceBitfield);
-
-    if (!vmAdviseAttribute.has_value()) {
-        // xe sets atomic access with madvise on a VA range, so the BOs must be bound first
-        auto osContext = getDefaultOsContext(allocationData.rootDeviceIndex);
-        auto bindBOs = [&]() {
-            return std::all_of(subDeviceIds.begin(), subDeviceIds.end(), [&](uint32_t subDeviceId) {
-                return allocation->bindBOs(osContext, subDeviceId, nullptr, true, false) == 0;
-            });
-        };
-        auto setAtomicAccess = [&]() {
-            StackVec<uint32_t, 2> vmIds;
-            for (auto subDeviceId : subDeviceIds) {
-                vmIds.push_back(drm.getVmIdForContext(*osContext, subDeviceId));
-            }
-            return ioctlHelper->setVmSharedSystemMemAdvise(castToUint64(cpuPointer), size, ioctlHelper->getAtomicAdvise(false), ioctlHelper->getAtomicAccess(AtomicAccessMode::system), vmIds, static_cast<uint32_t>(vmIds.size()));
-        };
-        bool atomicAccessSet = false;
-        bool unbindFailed = false;
-        {
-            auto handlerLock = static_cast<DrmMemoryOperationsHandler *>(drm.getRootDeviceEnvironment().memoryOperationsInterface.get())->lockHandlerIfUsed();
-            atomicAccessSet = bindBOs() && setAtomicAccess();
-            if (!atomicAccessSet) {
-                for (auto subDeviceId : subDeviceIds) {
-                    for (auto bo : bos) {
-                        unbindFailed |= (bo->unbind(osContext, subDeviceId) != 0);
-                    }
+    if (allocationData.usmInitialPlacement == GraphicsAllocation::UsmInitialPlacement::GPU) {
+        auto getSubDeviceIds = [](const DeviceBitfield &subDeviceBitfield) {
+            SubDeviceIdsVec subDeviceIds;
+            for (auto subDeviceId = 0u; subDeviceId < subDeviceBitfield.size(); subDeviceId++) {
+                if (subDeviceBitfield.test(subDeviceId)) {
+                    subDeviceIds.push_back(subDeviceId);
                 }
             }
-        }
-        if (!atomicAccessSet) {
-            // a BO left mapped in the VM keeps its VA range reserved, so the range is never reused
-            if (!unbindFailed) {
-                ioctlHelper->munmapFunction(*this, cpuBasePointer, totalSizeToAlloc);
-                ioctlHelper->releaseGpuRange(*this, reinterpret_cast<void *>(preferredAddress), totalSizeToAlloc, allocationData.rootDeviceIndex, allocationData.type);
-            }
-            for (auto bo : bos) {
-                unreference(bo, true);
-            }
-            return nullptr;
-        }
-    }
-
-    if (allocationData.usmInitialPlacement == GraphicsAllocation::UsmInitialPlacement::GPU) {
+            return subDeviceIds;
+        };
+        auto subDeviceIds = getSubDeviceIds(allocationData.storageInfo.subDeviceBitfield);
         success = setMemPrefetch(allocation.get(), subDeviceIds, allocationData.rootDeviceIndex);
         DEBUG_BREAK_IF(!success);
     }
@@ -4173,7 +4274,7 @@ GraphicsAllocation *DrmMemoryManager::createSharedUnifiedMemoryAllocation(const 
     return allocation.release();
 }
 
-bool DrmMemoryManager::mapImportedHostMemoryForCpu(osHandle handle, Drm &drm, void *cpuPointer, size_t size, uint64_t mmapOffset, uint64_t objectOffset) {
+bool DrmMemoryManager::mapImportedHostMemoryForCpu(osHandle handle, Drm &drm, BufferObject &bo, void *cpuPointer, size_t size, uint64_t objectOffset) {
     bool mapThroughDmaBuf = drm.getIoctlHelper()->isDmaBufMmapPreferredForImportedHostMemory();
     if (debugManager.flags.MapImportedHostMemoryThroughDmaBuf.get() != -1) {
         mapThroughDmaBuf = debugManager.flags.MapImportedHostMemoryThroughDmaBuf.get() == 1;
@@ -4189,6 +4290,12 @@ bool DrmMemoryManager::mapImportedHostMemoryForCpu(osHandle handle, Drm &drm, vo
             this->munmapFunction(dmaBufMapping, size);
         }
         PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "mmap of dma-buf fd %d failed, mapping through device mmap offset\n", static_cast<int>(handle));
+    }
+
+    auto ioctlHelper = drm.getIoctlHelper();
+    uint64_t mmapOffset = 0;
+    if (!ioctlHelper->retrieveMmapOffsetForBufferObject(bo, ioctlHelper->getDrmParamValue(DrmParam::mmapOffsetWb), mmapOffset)) {
+        return false;
     }
 
     void *retPtr = nullptr;
@@ -4220,7 +4327,12 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
     auto memoryPool = MemoryPool::systemCpuInaccessible;
 
     auto &drm = this->getDrm(properties.rootDeviceIndex);
-    auto patIndex = drm.getPatIndex(nullptr, properties.allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
+    auto createGmm = [&](size_t size) {
+        return drm.createBufferGmmIfPatIndexProgrammingSupported(properties.allocationType, CachePolicy::writeBack, true /*isSystemMemory*/, size);
+    };
+    auto queryPatIndex = [&](Gmm *gmm) {
+        return drm.getPatIndex(gmm, properties.allocationType, CachePolicy::writeBack, true /*isSystemMemory*/, false);
+    };
     auto ioctlHelper = drm.getIoctlHelper();
 
     auto ret = ioctlHelper->ioctl(DrmIoctl::primeFdToHandle, &openFd);
@@ -4243,8 +4355,10 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
         if (consumeFd) {
             SysCalls::close(handle);
         }
-        auto bo = new BufferObject(properties.rootDeviceIndex, &drm, patIndex, openFd.handle, properties.size, maxOsContextCount);
+        auto gmm = createGmm(properties.size);
+        auto bo = new BufferObject(properties.rootDeviceIndex, &drm, queryPatIndex(gmm.get()), openFd.handle, properties.size, maxOsContextCount);
         bo->setAddress(properties.gpuAddress);
+        bo->setAsReadOnly(properties.flags.readOnly);
 
         auto gmmHelper = getGmmHelper(properties.rootDeviceIndex);
         auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(reinterpret_cast<void *>(bo->peekAddress())));
@@ -4258,6 +4372,7 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
                 return nullptr;
             }
         }
+        allocation->setDefaultGmm(std::move(gmm));
         return allocation;
     }
 
@@ -4269,7 +4384,8 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
         if (consumeFd) {
             SysCalls::close(handle);
         }
-        auto bo = new BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), properties.size, maxOsContextCount);
+        auto gmm = createGmm(properties.size);
+        auto bo = new BufferObject(properties.rootDeviceIndex, &drm, queryPatIndex(gmm.get()), std::move(boHandleWrapper), properties.size, maxOsContextCount);
         bo->setAddress(properties.gpuAddress);
 
         auto gmmHelper = getGmmHelper(properties.rootDeviceIndex);
@@ -4283,6 +4399,7 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
                                                              consumeFd ? Sharing::nonSharedResource : handle,
                                                              memoryPool,
                                                              canonizedGpuAddress);
+        drmAllocation->setDefaultGmm(std::move(gmm));
         if (!reuseSharedAllocation) {
             registerSharedBoHandleAllocation(drmAllocation.get());
         }
@@ -4308,8 +4425,8 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
         UNRECOVERABLE_IF(size == std::numeric_limits<size_t>::max());
 
         memoryPool = MemoryPool::system4KBPages;
-        patIndex = drm.getPatIndex(nullptr, properties.allocationType, CacheRegion::defaultRegion, CachePolicy::writeBack, false, MemoryPoolHelper::isSystemMemoryPool(memoryPool), false);
-        bo = new BufferObject(properties.rootDeviceIndex, &drm, patIndex, std::move(boHandleWrapper), size, maxOsContextCount);
+        auto gmm = createGmm(size);
+        bo = new BufferObject(properties.rootDeviceIndex, &drm, queryPatIndex(gmm.get()), std::move(boHandleWrapper), size, maxOsContextCount);
 
         if (properties.allocationType == AllocationType::gpuTimestampDeviceBuffer) {
             cpuPointer = this->mmapFunction(0, size + MemoryConstants::pageSize64k, PROT_NONE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -4332,16 +4449,7 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
 
         bo->setAddress(reinterpret_cast<uintptr_t>(cpuPointer));
 
-        uint64_t mmapOffsetWb = ioctlHelper->getDrmParamValue(DrmParam::mmapOffsetWb);
-        uint64_t offset = 0;
-        if (!ioctlHelper->retrieveMmapOffsetForBufferObject(*bo, mmapOffsetWb, offset)) {
-            closeConsumedFd();
-            this->munmapFunction(cpuPointer, size);
-            delete bo;
-            return nullptr;
-        }
-
-        const bool mapped = mapImportedHostMemoryForCpu(handle, drm, cpuPointer, size, offset, 0u);
+        const bool mapped = mapImportedHostMemoryForCpu(handle, drm, *bo, cpuPointer, size, 0u);
         closeConsumedFd();
         if (!mapped) {
             this->munmapFunction(cpuPointer, size);
@@ -4363,9 +4471,15 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
                      ptrOffset(bo->peekAddress(), bo->peekSize()),
                      bo->peekSize());
 
-        pushSharedBufferObject(bo);
-
         auto drmAllocation = std::make_unique<DrmAllocation>(properties.rootDeviceIndex, 1u /*num gmms*/, properties.allocationType, bo, nullptr, bo->peekAddress(), bo->peekSize(), memoryPool);
+        if (!drmAllocation->setCacheRegion(&drm, static_cast<CacheRegion>(properties.cacheRegion))) {
+            this->munmapFunction(cpuPointer, size);
+            delete bo;
+            return nullptr;
+        }
+        drmAllocation->setDefaultGmm(std::move(gmm));
+
+        pushSharedBufferObject(bo);
 
         makeAllocationResidentIfNeeded(drmAllocation.get());
 
@@ -4373,11 +4487,6 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
         drmAllocation->setMmapPtr(cpuPointer);
         drmAllocation->setMmapSize(size);
         drmAllocation->setReservedAddressRange(reinterpret_cast<void *>(cpuPointer), size);
-        if (!drmAllocation->setCacheRegion(&drm, static_cast<CacheRegion>(properties.cacheRegion))) {
-            this->munmapFunction(cpuPointer, size);
-            delete bo;
-            return nullptr;
-        }
 
         if (!reuseSharedAllocation) {
             registerSharedBoHandleAllocation(drmAllocation.get());
@@ -4397,6 +4506,7 @@ DrmAllocation *DrmMemoryManager::createUSMHostAllocationFromSharedHandle(osHandl
     auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(reinterpret_cast<void *>(bo->peekAddress())));
     auto allocation = std::make_unique<DrmAllocation>(properties.rootDeviceIndex, 1u /*num gmms*/, properties.allocationType, bo, reinterpret_cast<void *>(bo->peekAddress()), bo->peekSize(),
                                                       consumeFd ? Sharing::nonSharedResource : handle, memoryPool, canonizedGpuAddress);
+    allocation->setDefaultGmm(createGmm(bo->peekSize()));
     if (!registerSysMemAllocIfConsumed(allocation, consumeFd)) {
         return nullptr;
     }

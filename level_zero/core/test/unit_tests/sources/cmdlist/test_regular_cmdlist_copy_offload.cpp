@@ -53,7 +53,7 @@ struct RegularCmdListCopyOffloadTests : public CopyOffloadInOrderFixture {
 
     template <GFXCORE_FAMILY gfxCoreFamily>
     static RegularCmdList<gfxCoreFamily> *getCopyOffloadCmdList(RegularCmdList<gfxCoreFamily> &cmdList) {
-        return static_cast<RegularCmdList<gfxCoreFamily> *>(cmdList.copyOffloadSubCmdList);
+        return static_cast<RegularCmdList<gfxCoreFamily> *>(cmdList.copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
     }
 
     template <GFXCORE_FAMILY gfxCoreFamily>
@@ -201,9 +201,9 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenDualStreamCopyOffloadWhenCreating
     EXPECT_EQ(CopyOffloadModes::dualStream, inOrderCmdList->copyOffloadMode);
     EXPECT_TRUE(inOrderCmdList->isRegularDualStreamCopyOffloadOperation(true));
     EXPECT_FALSE(inOrderCmdList->isRegularDualStreamCopyOffloadOperation(false));
-    EXPECT_EQ(nullptr, inOrderCmdList->cmdQImmediateCopyOffload);
-    EXPECT_EQ(nullptr, inOrderCmdList->copyOffloadSubCmdList);
-    EXPECT_EQ(nullptr, inOrderCmdList->getCopyOffloadSubCmdList());
+    EXPECT_EQ(nullptr, inOrderCmdList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex]);
+    EXPECT_EQ(nullptr, inOrderCmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
+    EXPECT_EQ(nullptr, inOrderCmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
 
     auto outOfOrderCmdList = makeZeUniquePtr<RegularCmdList<FamilyType::gfxCoreFamily>>();
     outOfOrderCmdList->initialize(device, NEO::EngineGroupType::renderCompute, 0);
@@ -297,7 +297,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenRegularCmdListWhenAppendingMemory
 
     auto copyCmdList = getCopyOffloadCmdList(*cmdList);
     ASSERT_NE(nullptr, copyCmdList);
-    EXPECT_EQ(copyCmdList, cmdList->getCopyOffloadSubCmdList());
+    EXPECT_EQ(copyCmdList, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
     EXPECT_TRUE(copyCmdList->isCopyOnly(false));
     EXPECT_TRUE(copyCmdList->internalUsage);
     EXPECT_FALSE(copyCmdList->isInOrderExecutionEnabled());
@@ -459,8 +459,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoCopyOffloadedWhenClosingThenCop
     ASSERT_EQ(ZE_RESULT_SUCCESS, appendKernel(*cmdList));
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
 
-    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdList);
-    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList());
+    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
 }
 
 HWTEST2_F(RegularCmdListCopyOffloadTests, givenRegularCmdListWhenAppendingMemoryFillThenFillIsRecordedIntoCopyOffloadStream, IsAtLeastXeCore) {
@@ -551,16 +551,16 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenRecordedCopyOffloadStreamWhenRese
 
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->reset());
 
-    EXPECT_EQ(copyCmdList, cmdList->copyOffloadSubCmdList);
-    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList());
-    EXPECT_FALSE(cmdList->copyOffloadStreamUsed);
+    EXPECT_EQ(copyCmdList, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+    EXPECT_FALSE(cmdList->copyOffloadStreamUsed[DualStreamCopyOffload::copyOffloadReadIndex]);
     EXPECT_FALSE(cmdList->latestFlushIsDualCopyOffload);
     EXPECT_FALSE(copyCmdList->isClosed());
     auto &copyResidency = copyCmdList->getCmdContainer().getResidencyContainer();
     EXPECT_EQ(copyResidency.end(), std::find(copyResidency.begin(), copyResidency.end(), cmdList->inOrderExecInfo->getDeviceCounterAllocation()));
 
     ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
-    EXPECT_EQ(copyCmdList, cmdList->getCopyOffloadSubCmdList());
+    EXPECT_EQ(copyCmdList, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
 }
 
 HWTEST2_F(RegularCmdListCopyOffloadTests, givenEventWithKmdWaitSignaledFromCopyOffloadStreamWhenRecordingThenEventIsAssignedToCopyOffloadCmdList, IsAtLeastXeCore) {
@@ -586,10 +586,10 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenEventWithKmdWaitSignaledFromCopyO
     auto cmdListHandle = cmdList->toHandle();
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     ASSERT_EQ(1u, events[0]->csrs.size());
-    EXPECT_EQ(cmdQueue->copyOffloadQueue->getCsr(), events[0]->csrs[0]);
+    EXPECT_EQ(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr(), events[0]->csrs[0]);
     ASSERT_EQ(1u, events[1]->csrs.size());
     EXPECT_EQ(cmdQueue->getCsr(), events[1]->csrs[0]);
 }
@@ -600,13 +600,13 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadStreamWhenExecutingCmd
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
 
     auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
-    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     auto cmdListHandle = cmdList->toHandle();
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
-    auto copyQueue = cmdQueue->copyOffloadQueue;
+    auto copyQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
     EXPECT_TRUE(copyQueue->peekIsCopyOnlyCommandQueue());
 
@@ -619,7 +619,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadStreamWhenExecutingCmd
     EXPECT_LT(0u, copyTaskCount);
 
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    EXPECT_EQ(copyQueue, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(copyQueue, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     EXPECT_EQ(copyTaskCount + 1, copyCsr->peekTaskCount());
 
     // cmd list without copy offload stream does not need copy queue
@@ -630,7 +630,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadStreamWhenExecutingCmd
     auto computeOnlyQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
     auto computeOnlyCmdListHandle = computeOnlyCmdList->toHandle();
     ASSERT_EQ(ZE_RESULT_SUCCESS, computeOnlyQueue->executeCommandLists(1, &computeOnlyCmdListHandle, nullptr, internalOptions));
-    EXPECT_EQ(nullptr, computeOnlyQueue->copyOffloadQueue);
+    EXPECT_EQ(nullptr, computeOnlyQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     EXPECT_EQ(copyTaskCount + 1, copyCsr->peekTaskCount());
 }
 
@@ -644,7 +644,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenSubmittedCopyOffloadStreamWhenDes
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
-    auto copyQueue = cmdQueue->copyOffloadQueue;
+    auto copyQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
     const auto copyQueueTaskCount = copyQueue->getTaskCount();
     EXPECT_LT(0u, copyQueueTaskCount);
@@ -669,7 +669,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadQueueWithoutSubmission
     auto cmdListHandle = cmdList->toHandle();
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->ensureCopyOffloadQueue(1, &cmdListHandle));
 
-    auto copyQueue = cmdQueue->copyOffloadQueue;
+    auto copyQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
     EXPECT_EQ(0u, copyQueue->getTaskCount());
 
@@ -727,7 +727,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenSharedAllocationUsedByCopyOffload
 
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, immCmdList->appendCommandLists(1, &regularCmdListHandle, nullptr, 0, nullptr, internalOptions));
-    ASSERT_NE(nullptr, immCmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, immCmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     EXPECT_EQ(1, std::count(pageFaultManager->migratedPtrs.begin(), pageFaultManager->migratedPtrs.end(), sharedGpuVa));
 }
@@ -742,7 +742,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenTbxModeWhenSynchronizingQueueThen
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
-    auto copyQueue = cmdQueue->copyOffloadQueue;
+    auto copyQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
 
     auto computeCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(cmdQueue->getCsr());
@@ -795,7 +795,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoDualStreamCopyOffloadQueueWhenS
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
-    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdQueue->L0::CommandQueue::synchronize(std::numeric_limits<uint64_t>::max()));
 }
 
@@ -813,7 +813,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenDualStreamCopyOffloadWhenQuerying
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, fence->toHandle(), internalOptions));
 
-    auto copyQueue = cmdQueue->copyOffloadQueue;
+    auto copyQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
 
     auto computeCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(cmdQueue->getCsr());
@@ -845,7 +845,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenTbxModeWhenSynchronizingImmediate
     CommandListExecutionInternalOptions internalOptions = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, immCmdList->appendCommandLists(1, &regularCmdListHandle, nullptr, 0, nullptr, internalOptions));
 
-    auto copyQueue = immCmdQueue->copyOffloadQueue;
+    auto copyQueue = immCmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
     ASSERT_NE(nullptr, copyQueue);
     auto computeCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(immCmdQueue->getCsr());
     auto copyCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(copyQueue->getCsr());
@@ -854,7 +854,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenTbxModeWhenSynchronizingImmediate
     immCmdList->isTbxMode = true;
 
     // immediate cmd list own copy offload queue may use the same copy csr
-    const bool copyCsrSharedWithImmediateCopyOffload = immCmdList->cmdQImmediateCopyOffload && (immCmdList->cmdQImmediateCopyOffload->getCsr() == copyCsr);
+    const bool copyCsrSharedWithImmediateCopyOffload = immCmdList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] && (immCmdList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr() == copyCsr);
     const size_t expectedCopyCsrDownloads = copyCsrSharedWithImmediateCopyOffload ? 2u : 1u;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, immCmdList->hostSynchronize(std::numeric_limits<uint64_t>::max()));
@@ -882,7 +882,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleWhenExecutingCmdList
 
     for (uint64_t execution = 1; execution <= 2; execution++) {
         const auto computeQueueOffset = cmdQueue->commandStream.getUsed();
-        const auto copyQueueOffset = cmdQueue->copyOffloadQueue ? static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue)->commandStream.getUsed() : 0u;
+        const auto copyQueueOffset = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex] ? static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex])->commandStream.getUsed() : 0u;
 
         CommandListExecutionInternalOptions internalOptions = {};
         ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
@@ -906,8 +906,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleWhenExecutingCmdList
         EXPECT_NE(computeCmds.end(), std::find(std::next(counterResetItor), computeCmds.end(), *postSyncItor));
         EXPECT_EQ(0u, getStoresToAddress<FamilyType>(computeCmds, patchPreambleCounterAddress).size());
 
-        ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-        auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue);
+        ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+        auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
         auto copyQueueCmds = parseStream<FamilyType>(copyQueue->commandStream, copyQueueOffset);
         auto patchPreambleCounterWaits = getSemaphoreWaitValues<FamilyType>(copyQueueCmds, patchPreambleCounterAddress);
         ASSERT_EQ(1u, patchPreambleCounterWaits.size());
@@ -970,8 +970,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleRequiredCounterFromU
     EXPECT_NE(computeCmds.end(), findPostSyncWrite<FamilyType>(computeCmds, requiredDeviceGpuAddress, requiredCounter));
 
     // cross sync is resolved by compute stream, copy offload stream waits only for patch preamble counter
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     auto copyQueueCmds = parseStream<FamilyType>(copyQueue->commandStream, 0);
     auto patchPreambleCounterWaits = getSemaphoreWaitValues<FamilyType>(copyQueueCmds, requiredDeviceGpuAddress);
     ASSERT_EQ(1u, patchPreambleCounterWaits.size());
@@ -1017,9 +1017,9 @@ HWTEST2_F(RegularCmdListCopyOffloadTests,
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
     // cross sync is resolved by compute stream, copy offload stream waits also for external patch preamble counters
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
-    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue);
+    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     auto copyQueueCmds = parseStream<FamilyType>(copyQueue->commandStream, 0);
 
     auto patchPreambleInternalCounterWaits = getSemaphoreWaitValues<FamilyType>(copyQueueCmds, requiredDeviceGpuAddress);
@@ -1075,8 +1075,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleAndMultipleCmdListsW
     EXPECT_EQ(1u, cmdQueue->patchPreambleCounter.counter);
     const auto patchPreambleCounterAddress = getPatchPreambleCounterDeviceAddress(*cmdQueue);
 
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     auto copyQueueCmds = parseStream<FamilyType>(copyQueue->commandStream, 0);
     auto patchPreambleCounterWaits = getSemaphoreWaitValues<FamilyType>(copyQueueCmds, patchPreambleCounterAddress);
     ASSERT_EQ(2u, patchPreambleCounterWaits.size());
@@ -1130,8 +1130,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests,
     ze_command_list_handle_t cmdListHandles[] = {cmdList0->toHandle(), cmdList1->toHandle()};
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(2, cmdListHandles, nullptr, internalOptions));
 
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueue);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    auto copyQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     auto copyQueueCmds = parseStream<FamilyType>(copyQueue->commandStream, 0);
 
     using MI_SEMAPHORE_WAIT = typename FamilyType::MI_SEMAPHORE_WAIT;
@@ -1164,7 +1164,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleAndCmdListWithoutCop
     auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
     ASSERT_EQ(ZE_RESULT_SUCCESS, appendKernel(*cmdList));
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
-    ASSERT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList());
+    ASSERT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
 
     auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
     cmdQueue->setPatchingPreamble(true);
@@ -1175,7 +1175,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenPatchPreambleAndCmdListWithoutCop
 
     EXPECT_EQ(0u, cmdQueue->patchPreambleCounter.counter);
     EXPECT_EQ(nullptr, cmdQueue->patchPreambleCounter.hostCounterNode);
-    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 }
 
 HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoPatchPreambleWhenExecutingCmdListThenPatchPreambleCounterIsNotAcquired, IsAtLeastXeCore) {
@@ -1283,10 +1283,10 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenNotDualStreamCopyOffloadOperation
     const auto counterValue = cmdList->inOrderExecInfo->getCounterValue();
 
     auto expectRecordingNotStarted = [&](bool copyOffloadOperation) {
-        EXPECT_FALSE(cmdList->beginCopyOffloadStreamRecording(copyOffloadOperation));
+        EXPECT_FALSE(cmdList->beginCopyOffloadStreamRecording(copyOffloadOperation, false));
         EXPECT_FALSE(cmdList->copyOffloadStreamRecordingActive);
-        EXPECT_FALSE(cmdList->copyOffloadStreamUsed);
-        EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdList);
+        EXPECT_FALSE(cmdList->copyOffloadStreamUsed[DualStreamCopyOffload::copyOffloadReadIndex]);
+        EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
         EXPECT_EQ(mainStream, cmdList->getCmdContainer().getCommandStream());
         EXPECT_EQ(mainStreamUsed, mainStream->getUsed());
         EXPECT_EQ(counterValue, cmdList->inOrderExecInfo->getCounterValue());
@@ -1303,7 +1303,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadStreamRecordingActiveW
     auto &mainContainer = cmdList->getCmdContainer();
     auto mainStream = mainContainer.getCommandStream();
 
-    ASSERT_TRUE(cmdList->beginCopyOffloadStreamRecording(true));
+    ASSERT_TRUE(cmdList->beginCopyOffloadStreamRecording(true, false));
     EXPECT_TRUE(cmdList->copyOffloadStreamRecordingActive);
     auto copyCmdList = getCopyOffloadCmdList(*cmdList);
     ASSERT_NE(nullptr, copyCmdList);
@@ -1316,7 +1316,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadStreamRecordingActiveW
     const auto mainStreamUsed = mainStream->getUsed();
     const auto counterValue = cmdList->inOrderExecInfo->getCounterValue();
 
-    EXPECT_FALSE(cmdList->beginCopyOffloadStreamRecording(true));
+    EXPECT_FALSE(cmdList->beginCopyOffloadStreamRecording(true, false));
     EXPECT_TRUE(cmdList->copyOffloadStreamRecordingActive);
     EXPECT_EQ(copyCmdList, getCopyOffloadCmdList(*cmdList));
     EXPECT_EQ(copyStream, mainContainer.getCommandStream());
@@ -1385,12 +1385,12 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyQueueCreationFailureWhenExecu
         VariableBackup<CommandQueueAllocatorFn> commandQueueFactoryBackup(&commandQueueFactory[FamilyType::gfxCoreFamily], FailingQueue::allocate);
 
         EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
         EXPECT_NE(nullptr, FailingQueue::allocatedCsr);
     }
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 }
 
 HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoCopyQueueAndCopyCsrNotAvailableWhenDispatchingCopyOffloadCmdListThenErrorIsReturned, IsAtLeastXeCore) {
@@ -1399,7 +1399,7 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoCopyQueueAndCopyCsrNotAvailable
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
 
     auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
-    ASSERT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    ASSERT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     CommandListExecutionContext ctx{};
 
@@ -1412,13 +1412,13 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenNoCopyQueueAndCopyCsrNotAvailable
         VariableBackup<CommandQueueAllocatorFn> commandQueueFactoryBackup(&commandQueueFactory[FamilyType::gfxCoreFamily], FailingQueue::allocate);
 
         EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
-        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
         EXPECT_EQ(nullptr, FailingQueue::allocatedCsr);
     }
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
-    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -1449,15 +1449,16 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenCopyOffloadCmdListDispatchFailure
     auto failingCopyQueue = new FailingExecuteCommandQueueHw<FamilyType::gfxCoreFamily>(device, copyCsr, &copyQueueDesc);
     ASSERT_EQ(ZE_RESULT_SUCCESS, failingCopyQueue->initialize(true, true, false));
 
-    cmdQueue->copyOffloadQueue = failingCopyQueue;
+    cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex] = failingCopyQueue;
 
     auto cmdListHandle = cmdList->toHandle();
     CommandListExecutionInternalOptions internalOptions = {};
     EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
 
     EXPECT_EQ(1u, failingCopyQueue->executeCommandListsCalled);
-    EXPECT_EQ(failingCopyQueue, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(failingCopyQueue, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
     EXPECT_EQ(0u, cmdQueue->getTaskCount());
+    EXPECT_TRUE(cmdQueue->getCsr()->getResidencyAllocations().empty());
 }
 
 struct RegularCmdListCopyOffloadContextGroupTests : public RegularCmdListCopyOffloadTests {
@@ -1492,8 +1493,8 @@ HWTEST2_F(RegularCmdListCopyOffloadContextGroupTests, givenCopyEngineSecondaryCo
     CommandListExecutionInternalOptions internalOptions = {};
 
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-    auto copyCsr = cmdQueue->copyOffloadQueue->getCsr();
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    auto copyCsr = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr();
     EXPECT_EQ(1u, copyCsr->getOwningQueueCount());
 
     // copy queue is reused, queue ownership is not taken again
@@ -1523,7 +1524,7 @@ HWTEST2_F(RegularCmdListCopyOffloadContextGroupTests, givenCopyEngineSecondaryCo
     VariableBackup<CommandQueueAllocatorFn> commandQueueFactoryBackup(&commandQueueFactory[FamilyType::gfxCoreFamily], FailingQueue::allocate);
 
     EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     // queue ownership taken for copy csr is released after copy queue creation failure
     ASSERT_NE(nullptr, FailingQueue::allocatedCsr);
@@ -1538,14 +1539,15 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenScratchAllocationFailureWhenExecu
     cmdList->scratchAddressPatchingEnabled = true;
     ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
 
-    void *surfaceStateHeap = alignedMalloc(MemoryConstants::pageSize64k, MemoryConstants::pageSize);
+    auto surfaceStateHeapStorage = allocateAlignedMemory(MemoryConstants::pageSize64k, MemoryConstants::pageSize);
+    auto surfaceStateHeap = surfaceStateHeapStorage.get();
     NEO::GraphicsAllocation sshAllocation(0, 1u /*num gmms*/, NEO::AllocationType::buffer, surfaceStateHeap, 0u, 0u, MemoryConstants::pageSize64k, MemoryPool::system4KBPages, 1u);
     cmdList->getCmdContainer().getSshAllocations().push_back(&sshAllocation);
     ASSERT_NE(nullptr, getCopyOffloadCmdList(*cmdList));
     auto cmdListHandle = cmdList->toHandle();
 
     auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
-    ASSERT_EQ(nullptr, cmdQueue->copyOffloadQueue);
+    ASSERT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
 
     auto memoryManager = static_cast<NEO::MockMemoryManager *>(device->getNEODevice()->getMemoryManager());
     memoryManager->isMockHostMemoryManager = true;
@@ -1555,8 +1557,8 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenScratchAllocationFailureWhenExecu
 
     CommandListExecutionInternalOptions internalOptions = {};
     EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
-    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueue);
-    auto copyOffloadCsr = cmdQueue->copyOffloadQueue->getCsr();
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    auto copyOffloadCsr = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr();
     const auto copyOffloadTaskCountAfterFailure = copyOffloadCsr->peekTaskCount();
     EXPECT_TRUE(cmdQueue->heapContainer.empty());
     EXPECT_TRUE(cmdQueue->getCsr()->getResidencyAllocations().empty());
@@ -1570,7 +1572,801 @@ HWTEST2_F(RegularCmdListCopyOffloadTests, givenScratchAllocationFailureWhenExecu
     EXPECT_LT(copyOffloadTaskCountAfterFailure, copyOffloadCsr->peekTaskCount());
 
     cmdList->getCmdContainer().getSshAllocations().clear();
-    alignedFree(surfaceStateHeap);
+}
+
+struct RegularCmdListCopyOffloadWriteStreamTests : public RegularCmdListCopyOffloadTests {
+    void SetUp() override {
+        NEO::debugManager.flags.CopyOffloadWriteEngine.set(1);
+        bcsInfoMask = 0b1111;
+
+        RegularCmdListCopyOffloadTests::SetUp();
+    }
+
+    template <GFXCORE_FAMILY gfxCoreFamily>
+    static RegularCmdList<gfxCoreFamily> *getCopyOffloadWriteCmdList(RegularCmdList<gfxCoreFamily> &cmdList) {
+        return static_cast<RegularCmdList<gfxCoreFamily> *>(cmdList.copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    }
+
+    template <GFXCORE_FAMILY gfxCoreFamily>
+    ze_result_t appendWriteCopy(RegularCmdList<gfxCoreFamily> &cmdList, ze_event_handle_t hSignalEvent) {
+        CmdListMemoryCopyParams copyParams = {};
+        auto result = cmdList.appendMemoryCopy(allocHostUsm(), allocDeviceUsm(), copySize, hSignalEvent, 0, nullptr, copyParams);
+        EXPECT_TRUE(copyParams.copyOffloadAllowed);
+        return result;
+    }
+
+    const NEO::EnginesT &getCopyEngines() {
+        return device->getNEODevice()->getRegularEngineGroups()[device->getCopyEngineOrdinal()].engines;
+    }
+};
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyOffloadWriteEngineEnabledWhenCreatingRegularCmdListThenWriteStreamIsAllowedButNotCreated, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    EXPECT_EQ(CopyOffloadModes::dualStream, cmdList->copyOffloadMode);
+    EXPECT_TRUE(cmdList->copyOffloadWriteStreamAllowed);
+    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyOffloadWriteEngineDebugKeyNotSetWhenCreatingRegularCmdListThenWriteStreamIsNotAllowed, IsCRI) {
+    NEO::debugManager.flags.CopyOffloadWriteEngine.set(-1);
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    EXPECT_EQ(CopyOffloadModes::dualStream, cmdList->copyOffloadMode);
+    EXPECT_FALSE(cmdList->copyOffloadWriteStreamAllowed);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyOffloadWriteEngineDisabledByDebugKeyWhenCreatingRegularCmdListThenWriteStreamIsNotAllowed, IsCRI) {
+    NEO::debugManager.flags.CopyOffloadWriteEngine.set(0);
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    EXPECT_EQ(CopyOffloadModes::dualStream, cmdList->copyOffloadMode);
+    EXPECT_FALSE(cmdList->copyOffloadWriteStreamAllowed);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenOutOfOrderRegularCmdListWhenCreatingRegularCmdListThenWriteStreamIsNotAllowed, IsCRI) {
+    auto cmdList = makeZeUniquePtr<RegularCmdList<FamilyType::gfxCoreFamily>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->initialize(device, NEO::EngineGroupType::renderCompute, 0));
+
+    EXPECT_FALSE(cmdList->copyOffloadWriteStreamAllowed);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyToHostUsmWhenAppendingThenCopyIsRecordedIntoWriteStream, IsCRI) {
+    using XY_COPY_BLT = typename std::remove_const<decltype(FamilyType::cmdInitXyCopyBlt)>::type;
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    auto mainStream = cmdList->getCmdContainer().getCommandStream();
+    const auto mainStreamOffset = mainStream->getUsed();
+    const auto counterAddress = getCounterGpuAddress(*cmdList->inOrderExecInfo);
+    const auto incrementValue = cmdList->getInOrderIncrementValue();
+
+    auto dst = allocHostUsm();
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(dst, allocDeviceUsm(), copySize, nullptr, 0, nullptr, copyParams));
+    EXPECT_TRUE(copyParams.copyOffloadAllowed);
+
+    auto writeCmdList = getCopyOffloadWriteCmdList(*cmdList);
+    ASSERT_NE(nullptr, writeCmdList);
+    EXPECT_EQ(writeCmdList, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+    EXPECT_TRUE(cmdList->isCopyOffloadStreamUsed());
+    EXPECT_TRUE(writeCmdList->isCopyOnly(false));
+    EXPECT_TRUE(writeCmdList->internalUsage);
+    EXPECT_EQ(DualStreamCopyOffload::copyOffloadReadIndex, cmdList->activeCopyOffloadQueueIndex);
+    EXPECT_FALSE(cmdList->copyOffloadStreamRecordingActive);
+    EXPECT_TRUE(cmdList->latestFlushIsDualCopyOffload);
+    EXPECT_EQ(mainStream, cmdList->getCmdContainer().getCommandStream());
+
+    auto mainCmds = parseStream<FamilyType>(*mainStream, mainStreamOffset);
+    EXPECT_EQ(mainCmds.end(), find<XY_COPY_BLT *>(mainCmds.begin(), mainCmds.end()));
+
+    auto writeCmds = parseStream<FamilyType>(*writeCmdList->getCmdContainer().getCommandStream(), 0);
+    EXPECT_EQ(1u, findAll<XY_COPY_BLT *>(writeCmds.begin(), writeCmds.end()).size());
+    auto waitValues = getSemaphoreWaitValues<FamilyType>(writeCmds, counterAddress);
+    ASSERT_EQ(1u, waitValues.size());
+    EXPECT_EQ(incrementValue, waitValues[0]);
+
+    auto &writeResidency = writeCmdList->getCmdContainer().getResidencyContainer();
+    EXPECT_NE(writeResidency.end(), std::find(writeResidency.begin(), writeResidency.end(), getUsmAllocation(dst)));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyToNonUsmHostPtrWhenAppendingThenCopyIsRecordedIntoWriteStream, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    std::vector<uint8_t> hostBuffer(copySize);
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(hostBuffer.data(), allocDeviceUsm(), copySize, nullptr, 0, nullptr, copyParams));
+    ASSERT_TRUE(copyParams.copyOffloadAllowed);
+
+    EXPECT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->reset());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyToDeviceUsmWhenAppendingThenCopyIsRecordedIntoReadStream, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(allocDeviceUsm(), allocDeviceUsm(), copySize, nullptr, 0, nullptr, copyParams));
+    ASSERT_TRUE(copyParams.copyOffloadAllowed);
+
+    EXPECT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyRegionToHostUsmWhenAppendingThenCopyIsRecordedIntoWriteStream, IsCRI) {
+    using XY_COPY_BLT = typename std::remove_const<decltype(FamilyType::cmdInitXyCopyBlt)>::type;
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    const uint32_t width = 16;
+    const uint32_t height = static_cast<uint32_t>(copySize) / width;
+    ze_copy_region_t region = {0, 0, 0, width, height, 1};
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopyRegion(allocHostUsm(), &region, width, 0, allocDeviceUsm(), &region, width, 0, nullptr, 0, nullptr, copyParams));
+    ASSERT_TRUE(copyParams.copyOffloadAllowed);
+
+    auto writeCmdList = getCopyOffloadWriteCmdList(*cmdList);
+    ASSERT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+
+    auto writeCmds = parseStream<FamilyType>(*writeCmdList->getCmdContainer().getCommandStream(), 0);
+    EXPECT_NE(writeCmds.end(), find<XY_COPY_BLT *>(writeCmds.begin(), writeCmds.end()));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenWriteStreamNotAllowedWhenAppendingCopyToHostUsmThenCopyIsRecordedIntoReadStream, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    cmdList->copyOffloadWriteStreamAllowed = false;
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+
+    EXPECT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadWriteIndex]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenExplicitAllocationsToHostWhenAppendingCopyThenCopyIsRecordedIntoWriteStream, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    auto dst = allocHostUsm();
+    auto src = allocDeviceUsm();
+    MemAllocInfo dstAllocInfo = {};
+    dstAllocInfo.explicitAlloc = getUsmAllocation(dst);
+    MemAllocInfo srcAllocInfo = {};
+    srcAllocInfo.explicitAlloc = getUsmAllocation(src);
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(dst, src, copySize, nullptr, 0, nullptr, copyParams, &dstAllocInfo, &srcAllocInfo));
+    ASSERT_TRUE(copyParams.copyOffloadAllowed);
+
+    EXPECT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenExplicitAllocationsToDeviceWhenAppendingCopyThenCopyIsRecordedIntoReadStream, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    auto dst = allocDeviceUsm();
+    auto src = allocHostUsm();
+    MemAllocInfo dstAllocInfo = {};
+    dstAllocInfo.explicitAlloc = getUsmAllocation(dst);
+    MemAllocInfo srcAllocInfo = {};
+    srcAllocInfo.explicitAlloc = getUsmAllocation(src);
+    CmdListMemoryCopyParams copyParams = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(dst, src, copySize, nullptr, 0, nullptr, copyParams, &dstAllocInfo, &srcAllocInfo));
+    ASSERT_TRUE(copyParams.copyOffloadAllowed);
+
+    EXPECT_NE(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadReadIndex));
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenReadAndWriteCopiesWhenAppendingThenEachCopyWaitsForCounterSignaledByPreviousCopy, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    const auto counterAddress = getCounterGpuAddress(*cmdList->inOrderExecInfo);
+    const auto incrementValue = cmdList->getInOrderIncrementValue();
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    EXPECT_EQ(4 * incrementValue, cmdList->inOrderExecInfo->getCounterValue());
+
+    auto readCmds = parseStream<FamilyType>(*getCopyOffloadCmdList(*cmdList)->getCmdContainer().getCommandStream(), 0);
+    auto readWaitValues = getSemaphoreWaitValues<FamilyType>(readCmds, counterAddress);
+    ASSERT_EQ(2u, readWaitValues.size());
+    EXPECT_EQ(incrementValue, readWaitValues[0]);
+    EXPECT_EQ(3 * incrementValue, readWaitValues[1]);
+
+    auto writeCmds = parseStream<FamilyType>(*getCopyOffloadWriteCmdList(*cmdList)->getCmdContainer().getCommandStream(), 0);
+    auto writeWaitValues = getSemaphoreWaitValues<FamilyType>(writeCmds, counterAddress);
+    ASSERT_EQ(1u, writeWaitValues.size());
+    EXPECT_EQ(2 * incrementValue, writeWaitValues[0]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenDuplicatedCounterStorageWhenRecordingReadAndWriteCopiesThenEachStreamSignalsItsOwnHostCounterSlot, IsCRI) {
+    using MI_STORE_DATA_IMM = typename FamilyType::MI_STORE_DATA_IMM;
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    auto &inOrderExecInfo = cmdList->inOrderExecInfo;
+    ASSERT_TRUE(inOrderExecInfo->isHostStorageDuplicated());
+
+    constexpr auto mainSlot = DualStreamCopyOffload::mainStreamHostCounterSlot;
+    constexpr auto readSlot = DualStreamCopyOffload::getHostCounterSlot(DualStreamCopyOffload::copyOffloadReadIndex);
+    constexpr auto writeSlot = DualStreamCopyOffload::getHostCounterSlot(DualStreamCopyOffload::copyOffloadWriteIndex);
+
+    const auto hostSlotSize = cmdList->getInOrderExecHostSlotRequiredSize();
+    EXPECT_NE(0u, hostSlotSize);
+    EXPECT_EQ(hostSlotSize, cmdList->getInOrderExecHostRequiredSize());
+    EXPECT_EQ(0u, cmdList->getInOrderExecHostGpuAddress(readSlot));
+    EXPECT_EQ(0u, cmdList->getInOrderExecHostGpuAddress(writeSlot));
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    EXPECT_EQ(readSlot, inOrderExecInfo->getLastSignalHostSlot());
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    EXPECT_EQ(writeSlot, inOrderExecInfo->getLastSignalHostSlot());
+
+    EXPECT_EQ(3 * hostSlotSize, cmdList->getInOrderExecHostRequiredSize());
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        EXPECT_NE(0u, cmdList->getInOrderExecHostGpuAddress(hostCounterSlot));
+        EXPECT_EQ(inOrderExecInfo->getHostNodeGpuAddress(hostCounterSlot), cmdList->getInOrderExecHostGpuAddress(hostCounterSlot));
+    }
+
+    auto countSdis = [](GenCmdList &cmds, uint64_t address) {
+        uint32_t count = 0;
+        for (auto &it : findAll<MI_STORE_DATA_IMM *>(cmds.begin(), cmds.end())) {
+            if (genCmdCast<MI_STORE_DATA_IMM *>(*it)->getAddress() == address) {
+                count++;
+            }
+        }
+        return count;
+    };
+
+    auto readCmds = parseStream<FamilyType>(*getCopyOffloadCmdList(*cmdList)->getCmdContainer().getCommandStream(), 0);
+    EXPECT_EQ(1u, countSdis(readCmds, inOrderExecInfo->getBaseHostGpuAddress(readSlot)));
+    EXPECT_EQ(0u, countSdis(readCmds, inOrderExecInfo->getBaseHostGpuAddress(mainSlot)));
+    EXPECT_EQ(0u, countSdis(readCmds, inOrderExecInfo->getBaseHostGpuAddress(writeSlot)));
+
+    auto writeCmds = parseStream<FamilyType>(*getCopyOffloadWriteCmdList(*cmdList)->getCmdContainer().getCommandStream(), 0);
+    EXPECT_EQ(1u, countSdis(writeCmds, inOrderExecInfo->getBaseHostGpuAddress(writeSlot)));
+    EXPECT_EQ(0u, countSdis(writeCmds, inOrderExecInfo->getBaseHostGpuAddress(mainSlot)));
+    EXPECT_EQ(0u, countSdis(writeCmds, inOrderExecInfo->getBaseHostGpuAddress(readSlot)));
+
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        *inOrderExecInfo->getBaseHostAddress(hostCounterSlot) = 0x1234;
+    }
+    cmdList->clearInOrderExecCounterAllocation();
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        EXPECT_EQ(inOrderExecInfo->getInitialCounterValue(), *inOrderExecInfo->getBaseHostAddress(hostCounterSlot));
+    }
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenWriteCopyAsLastOperationWhenClosingThenComputeStreamWaitsForCompletionAndBothStreamsAreClosed, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    auto mainStream = cmdList->getCmdContainer().getCommandStream();
+    const auto counterAddress = getCounterGpuAddress(*cmdList->inOrderExecInfo);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    const auto finalCounterValue = cmdList->inOrderExecInfo->getCounterValue();
+
+    const auto offset = mainStream->getUsed();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto mainCmds = parseStream<FamilyType>(*mainStream, offset);
+    auto waitValues = getSemaphoreWaitValues<FamilyType>(mainCmds, counterAddress);
+    ASSERT_EQ(1u, waitValues.size());
+    EXPECT_EQ(finalCounterValue, waitValues[0]);
+    EXPECT_TRUE(getCopyOffloadWriteCmdList(*cmdList)->isClosed());
+    EXPECT_EQ(nullptr, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadReadIndex]);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->reset());
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+    EXPECT_TRUE(getCopyOffloadCmdList(*cmdList)->isClosed());
+    EXPECT_TRUE(getCopyOffloadWriteCmdList(*cmdList)->isClosed());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenRecordedWriteStreamWhenResettingCmdListThenWriteStreamIsReset, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto writeCmdList = getCopyOffloadWriteCmdList(*cmdList);
+    ASSERT_NE(nullptr, writeCmdList);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->reset());
+
+    EXPECT_EQ(writeCmdList, cmdList->copyOffloadSubCmdLists[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(nullptr, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_FALSE(cmdList->copyOffloadStreamUsed[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_FALSE(cmdList->isCopyOffloadStreamUsed());
+    EXPECT_FALSE(writeCmdList->isClosed());
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    EXPECT_EQ(writeCmdList, cmdList->getCopyOffloadSubCmdList(DualStreamCopyOffload::copyOffloadWriteIndex));
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenEventWithKmdWaitSignaledFromWriteStreamWhenExecutingThenEventIsAssignedToWriteQueueCsr, IsCRI) {
+    auto eventPool = createEvents<FamilyType>(2, false);
+    events[0]->enableKmdWaitMode();
+    events[1]->enableKmdWaitMode();
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, events[0]->toHandle()));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, events[1]->toHandle()));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto writeCmdList = getCopyOffloadWriteCmdList(*cmdList);
+    ASSERT_EQ(1u, writeCmdList->interruptEvents.size());
+    EXPECT_EQ(events[0].get(), writeCmdList->interruptEvents[0]);
+    auto readCmdList = getCopyOffloadCmdList(*cmdList);
+    ASSERT_EQ(1u, readCmdList->interruptEvents.size());
+    EXPECT_EQ(events[1].get(), readCmdList->interruptEvents[0]);
+    EXPECT_TRUE(cmdList->interruptEvents.empty());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+
+    ASSERT_EQ(1u, events[0]->csrs.size());
+    EXPECT_EQ(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]->getCsr(), events[0]->csrs[0]);
+    ASSERT_EQ(1u, events[1]->csrs.size());
+    EXPECT_EQ(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr(), events[1]->csrs[0]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenWriteStreamWhenExecutingCmdListThenWriteStreamIsSubmittedToWriteQueueOnSecondCopyEngine, IsCRI) {
+    const auto &copyEngines = getCopyEngines();
+    ASSERT_LE(2u, copyEngines.size());
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    auto readQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex];
+    auto writeQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex];
+    ASSERT_NE(nullptr, readQueue);
+    ASSERT_NE(nullptr, writeQueue);
+    EXPECT_TRUE(writeQueue->peekIsCopyOnlyCommandQueue());
+    EXPECT_EQ(copyEngines[0].getEngineType(), readQueue->getCsr()->getOsContext().getEngineType());
+    EXPECT_EQ(copyEngines[1].getEngineType(), writeQueue->getCsr()->getOsContext().getEngineType());
+
+    const auto readTaskCount = readQueue->getCsr()->peekTaskCount();
+    const auto writeTaskCount = writeQueue->getCsr()->peekTaskCount();
+    EXPECT_LT(0u, readTaskCount);
+    EXPECT_LT(0u, writeTaskCount);
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+    EXPECT_EQ(writeQueue, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(readTaskCount + 1, readQueue->getCsr()->peekTaskCount());
+    EXPECT_EQ(writeTaskCount + 1, writeQueue->getCsr()->peekTaskCount());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenOnlyWriteStreamWhenExecutingCmdListThenReadQueueIsCreatedWithoutSubmission, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(0u, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getTaskCount());
+    EXPECT_LT(0u, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]->getTaskCount());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenOnlyReadStreamWhenExecutingCmdListThenWriteQueueIsNotCreated, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+
+    auto writeCmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*writeCmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, writeCmdList->close());
+    auto writeCmdListHandle = writeCmdList->toHandle();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &writeCmdListHandle, nullptr, internalOptions));
+    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenCopyCsrNotAvailableWhenCreatingWriteQueueThenErrorIsReturned, IsCRI) {
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->createCopyOffloadQueue(DualStreamCopyOffload::copyOffloadReadIndex));
+
+    NEO::debugManager.flags.ForceBcsEngineIndex.set(std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdQueue->createCopyOffloadQueue(DualStreamCopyOffload::copyOffloadWriteIndex));
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenNoCopyQueuesWhenDispatchingCmdListWithWriteStreamThenBothQueuesAreCreated, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    CommandListExecutionContext ctx{};
+
+    {
+        DebugManagerStateRestore restorer;
+        NEO::debugManager.flags.ForceBcsEngineIndex.set(std::numeric_limits<int32_t>::max());
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
+        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+        EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    }
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
+    EXPECT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]);
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_LT(0u, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]->getTaskCount());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenNoWriteQueueWhenDispatchingCmdListWithWriteStreamAndWriteQueueCreationFailsThenErrorIsReturned, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->createCopyOffloadQueue(DualStreamCopyOffload::copyOffloadReadIndex));
+    CommandListExecutionContext ctx{};
+
+    NEO::debugManager.flags.ForceBcsEngineIndex.set(std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
+    EXPECT_EQ(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    EXPECT_EQ(0u, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getTaskCount());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenReadStreamSubmissionFailureWhenDispatchingCmdListThenWriteStreamIsNotSubmitted, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->ensureCopyOffloadQueue(1, &cmdListHandle));
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+
+    auto readCmdList = getCopyOffloadCmdList(*cmdList);
+    readCmdList->closedCmdList = false;
+
+    CommandListExecutionContext ctx{};
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdQueue->dispatchCopyOffloadCmdList(cmdList.get(), ctx));
+    EXPECT_EQ(0u, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]->getTaskCount());
+
+    readCmdList->closedCmdList = true;
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenSubmittedWriteStreamWhenDestroyingComputeQueueThenWaitForWriteQueueTaskCount, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    auto writeQueue = cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex];
+    ASSERT_NE(nullptr, writeQueue);
+    const auto writeQueueTaskCount = writeQueue->getTaskCount();
+    auto writeCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(writeQueue->getCsr());
+    const auto waitCalledBefore = writeCsr->waitForCompletionWithTimeoutTaskCountCalled.load();
+
+    cmdQueue.reset();
+
+    EXPECT_EQ(waitCalledBefore + 1, writeCsr->waitForCompletionWithTimeoutTaskCountCalled.load());
+    EXPECT_EQ(writeQueueTaskCount, writeCsr->latestWaitForCompletionWithTimeoutTaskCount.load());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenWriteQueueWhenDownloadingAllocationsThenAllocationsAreDownloadedOnWriteQueueCsr, IsCRI) {
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+
+    auto readCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadReadIndex]->getCsr());
+    auto writeCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]->getCsr());
+    const auto readDownloadsBefore = readCsr->downloadAllocationsCalledCount.load();
+    const auto writeDownloadsBefore = writeCsr->downloadAllocationsCalledCount.load();
+    writeCsr->latestDownloadAllocationsBlocking = false;
+
+    cmdQueue->downloadAllocations();
+
+    EXPECT_EQ(readDownloadsBefore + 1, readCsr->downloadAllocationsCalledCount.load());
+    EXPECT_EQ(writeDownloadsBefore + 1, writeCsr->downloadAllocationsCalledCount.load());
+    EXPECT_TRUE(writeCsr->latestDownloadAllocationsBlocking.load());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenPatchPreambleAndOnlyWriteStreamWhenExecutingCmdListThenQueueAcquiresPatchPreambleCounterAndWriteStreamWaitsForIt, IsCRI) {
+    NEO::debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(0);
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    cmdQueue->setPatchingPreamble(true);
+
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    EXPECT_EQ(1u, cmdQueue->patchPreambleCounter.counter);
+    EXPECT_TRUE(getCopyOffloadWriteCmdList(*cmdList)->isPatchPreambleEnabled());
+
+    ASSERT_NE(nullptr, cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    auto writeQueue = static_cast<WhiteBox<L0::CommandQueue> *>(cmdQueue->copyOffloadQueues[DualStreamCopyOffload::copyOffloadWriteIndex]);
+    auto writeQueueCmds = parseStream<FamilyType>(writeQueue->commandStream, 0);
+    auto patchPreambleCounterWaits = getSemaphoreWaitValues<FamilyType>(writeQueueCmds, getPatchPreambleCounterDeviceAddress(*cmdQueue));
+    ASSERT_EQ(1u, patchPreambleCounterWaits.size());
+    EXPECT_EQ(1u, patchPreambleCounterWaits[0]);
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenPatchPreambleAndHostCounterSlotsWhenExecutingCmdListThenAllHostCounterSlotsAreCleared, IsCRI) {
+    using MI_STORE_DATA_IMM = typename FamilyType::MI_STORE_DATA_IMM;
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    auto &inOrderExecInfo = cmdList->inOrderExecInfo;
+    ASSERT_TRUE(inOrderExecInfo->isHostStorageDuplicated());
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    cmdQueue->setPatchingPreamble(true);
+
+    const auto usedBefore = cmdQueue->commandStream.getUsed();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    auto queueCmds = parseStream<FamilyType>(cmdQueue->commandStream, usedBefore);
+    auto miStoreCmds = findAll<MI_STORE_DATA_IMM *>(queueCmds.begin(), queueCmds.end());
+
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        const auto hostNodeGpuAddress = inOrderExecInfo->getHostNodeGpuAddress(hostCounterSlot);
+        ASSERT_NE(0u, hostNodeGpuAddress);
+        auto clearCmdIt = std::find_if(miStoreCmds.begin(), miStoreCmds.end(), [&](auto &it) {
+            return genCmdCast<MI_STORE_DATA_IMM *>(*it)->getAddress() == hostNodeGpuAddress;
+        });
+        ASSERT_NE(miStoreCmds.end(), clearCmdIt);
+        EXPECT_EQ(0u, genCmdCast<MI_STORE_DATA_IMM *>(**clearCmdIt)->getDataDword0());
+    }
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamTests, givenPatchPreambleAndHostCounterSlotsWhenExecutingCmdListThenClearedHostCounterSizeMatchesRequiredSize, IsCRI) {
+    using MI_STORE_DATA_IMM = typename FamilyType::MI_STORE_DATA_IMM;
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+    ASSERT_TRUE(cmdList->inOrderExecInfo->isHostStorageDuplicated());
+
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, appendWriteCopy(*cmdList, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+    const auto hostSlotSize = cmdList->getInOrderExecHostSlotRequiredSize();
+    ASSERT_NE(0u, hostSlotSize);
+    const auto hostRequiredSize = cmdList->getInOrderExecHostRequiredSize();
+    EXPECT_EQ(NEO::InOrderExecInfo::maxHostCounterSlots * hostSlotSize, hostRequiredSize);
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    cmdQueue->setPatchingPreamble(true);
+
+    const auto usedBefore = cmdQueue->commandStream.getUsed();
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    auto queueCmds = parseStream<FamilyType>(cmdQueue->commandStream, usedBefore);
+    size_t clearedHostCounterSize = 0;
+    for (auto &it : findAll<MI_STORE_DATA_IMM *>(queueCmds.begin(), queueCmds.end())) {
+        auto storeCmd = genCmdCast<MI_STORE_DATA_IMM *>(*it);
+        for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+            const auto hostNodeGpuAddress = cmdList->getInOrderExecHostGpuAddress(hostCounterSlot);
+            if (storeCmd->getAddress() >= hostNodeGpuAddress && storeCmd->getAddress() < hostNodeGpuAddress + hostSlotSize) {
+                clearedHostCounterSize += storeCmd->getStoreQword() ? sizeof(uint64_t) : sizeof(uint32_t);
+            }
+        }
+    }
+    EXPECT_EQ(hostRequiredSize, clearedHostCounterSize);
+}
+
+struct RegularCmdListCopyOffloadWriteStreamSingleCopyEngineTests : public RegularCmdListCopyOffloadTests {
+    void SetUp() override {
+        NEO::debugManager.flags.CopyOffloadWriteEngine.set(1);
+        const auto productHelper = NEO::ProductHelper::create(defaultHwInfo->platform.eProductFamily);
+        bcsInfoMask = 0;
+        bcsInfoMask.set(NEO::EngineHelpers::getBcsIndex(productHelper->getDefaultCopyEngine()));
+
+        RegularCmdListCopyOffloadTests::SetUp();
+    }
+};
+
+HWTEST2_F(RegularCmdListCopyOffloadWriteStreamSingleCopyEngineTests, givenSingleCopyEngineInCopyEngineGroupWhenCreatingRegularCmdListThenWriteStreamIsNotAllowed, IsCRI) {
+    ASSERT_EQ(1u, device->getNEODevice()->getRegularEngineGroups()[device->getCopyEngineOrdinal()].engines.size());
+
+    auto cmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
+
+    EXPECT_EQ(CopyOffloadModes::dualStream, cmdList->copyOffloadMode);
+    EXPECT_FALSE(cmdList->copyOffloadWriteStreamAllowed);
+}
+
+struct RegularCmdListCopyOffloadBcsSplitTests : public RegularCmdListCopyOffloadTests {
+    void SetUp() override {
+        NEO::debugManager.flags.SplitBcsCopy.set(1);
+        NEO::debugManager.flags.SplitBcsAggregatedEventsMode.set(1);
+        NEO::debugManager.flags.SplitBcsRequiredTileCount.set(1);
+        NEO::debugManager.flags.SplitBcsRequiredEnginesCount.set(2);
+        NEO::debugManager.flags.SplitBcsMask.set(0b110);
+        NEO::debugManager.flags.SplitBcsTransferDirectionMask.set(~(1 << static_cast<int32_t>(NEO::TransferDirection::localToLocal)));
+        NEO::debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(0);
+
+        RegularCmdListCopyOffloadTests::SetUp();
+    }
+
+    template <GFXCORE_FAMILY gfxCoreFamily>
+    DestroyableZeUniquePtr<RegularCmdList<gfxCoreFamily>> createClosedCmdListWithSplitCopy() {
+        auto cmdList = createRegularCmdList<gfxCoreFamily>(false);
+        auto csr = device->getNEODevice()->getDefaultEngine().commandStreamReceiver;
+        const bool splitSetUp = static_cast<Device *>(device)->bcsSplit->setupDevice(csr, cmdList->isCopyOnly(true), false);
+        cmdList->bcsSplitMode = splitSetUp ? BcsSplitParams::BcsSplitMode::recorded : BcsSplitParams::BcsSplitMode::disabled;
+        EXPECT_EQ(BcsSplitParams::BcsSplitMode::recorded, cmdList->bcsSplitMode);
+
+        auto dstPtr = allocDeviceMem(splitCopySize);
+        auto srcPtr = allocHostMem(splitCopySize);
+        usmAllocations.push_back(dstPtr);
+        usmAllocations.push_back(srcPtr);
+
+        CmdListMemoryCopyParams copyParams = {};
+        EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(dstPtr, srcPtr, splitCopySize, nullptr, 0, nullptr, copyParams));
+        EXPECT_FALSE(cmdList->subCmdListsForRecordedBcsSplit.empty());
+        EXPECT_EQ(1u, cmdList->eventsForRecordedBcsSplit.size());
+        EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->close());
+
+        return cmdList;
+    }
+
+    NEO::LinearStream &getSplitCmdListStream(size_t engineIndex) {
+        return *static_cast<Device *>(device)->bcsSplit->cmdLists[engineIndex]->getCmdContainer().getCommandStream();
+    }
+
+    const size_t splitCopySize = 32 * MemoryConstants::megaByte;
+};
+
+HWTEST2_F(RegularCmdListCopyOffloadBcsSplitTests, givenPatchPreambleWhenExecutingCmdListWithRecordedBcsSplitThenSplitEventIsResetInPatchPreambleAndSubCmdListsWaitForPatchPreambleCounter, IsAtLeastXeHpcCore) {
+    auto cmdList = createClosedCmdListWithSplitCopy<FamilyType::gfxCoreFamily>();
+    const auto &subCmdLists = cmdList->subCmdListsForRecordedBcsSplit;
+
+    auto &splitEventHelper = cmdList->eventsForRecordedBcsSplit[0]->subcopyEvents[0]->getInOrderExecEventHelper();
+    const auto splitEventStorageAddress = splitEventHelper.getBaseDeviceAddress();
+    auto splitEventHostStorage = splitEventHelper.getBaseHostCpuAddress();
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    cmdQueue->setPatchingPreamble(true);
+
+    auto cmdListHandle = cmdList->toHandle();
+    constexpr uint64_t notResetStorageValue = 7;
+
+    for (uint64_t execution = 1; execution <= 2; execution++) {
+        const auto computeQueueOffset = cmdQueue->commandStream.getUsed();
+        std::vector<size_t> splitStreamOffsets;
+        for (size_t engineIndex = 0; engineIndex < subCmdLists.size(); engineIndex++) {
+            splitStreamOffsets.push_back(getSplitCmdListStream(engineIndex).getUsed());
+        }
+
+        *splitEventHostStorage = notResetStorageValue;
+
+        CommandListExecutionInternalOptions internalOptions = {};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+        EXPECT_EQ(notResetStorageValue, *splitEventHostStorage);
+        EXPECT_EQ(execution, cmdQueue->patchPreambleCounter.counter);
+        const auto patchPreambleCounterAddress = getPatchPreambleCounterDeviceAddress(*cmdQueue);
+
+        auto computeCmds = parseStream<FamilyType>(cmdQueue->commandStream, computeQueueOffset);
+        auto splitEventResets = getStoresToAddress<FamilyType>(computeCmds, splitEventStorageAddress);
+        ASSERT_EQ(1u, splitEventResets.size());
+        EXPECT_EQ(0u, splitEventResets[0]->getDataDword0());
+        auto splitEventResetItor = std::find(computeCmds.begin(), computeCmds.end(), splitEventResets[0]);
+        ASSERT_NE(computeCmds.end(), splitEventResetItor);
+
+        auto postSyncItor = findPostSyncWrite<FamilyType>(computeCmds, patchPreambleCounterAddress, execution);
+        ASSERT_NE(computeCmds.end(), postSyncItor);
+        EXPECT_NE(computeCmds.end(), std::find(std::next(splitEventResetItor), computeCmds.end(), *postSyncItor));
+
+        for (size_t engineIndex = 0; engineIndex < subCmdLists.size(); engineIndex++) {
+            EXPECT_TRUE(subCmdLists[engineIndex]->isPatchPreambleEnabled());
+
+            auto splitCmds = parseStream<FamilyType>(getSplitCmdListStream(engineIndex), splitStreamOffsets[engineIndex]);
+            auto patchPreambleCounterWaits = getSemaphoreWaitValues<FamilyType>(splitCmds, patchPreambleCounterAddress);
+            ASSERT_EQ(1u, patchPreambleCounterWaits.size());
+            EXPECT_EQ(execution, patchPreambleCounterWaits[0]);
+        }
+    }
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadBcsSplitTests, givenPatchPreambleDisabledWhenExecutingCmdListWithRecordedBcsSplitThenSplitEventIsResetByHost, IsAtLeastXeHpcCore) {
+    auto cmdList = createClosedCmdListWithSplitCopy<FamilyType::gfxCoreFamily>();
+
+    auto &splitEventHelper = cmdList->eventsForRecordedBcsSplit[0]->subcopyEvents[0]->getInOrderExecEventHelper();
+    const auto splitEventStorageAddress = splitEventHelper.getBaseDeviceAddress();
+    auto splitEventHostStorage = splitEventHelper.getBaseHostCpuAddress();
+    *splitEventHostStorage = 7;
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+    const auto computeQueueOffset = cmdQueue->commandStream.getUsed();
+
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    EXPECT_EQ(0u, *splitEventHostStorage);
+
+    auto computeCmds = parseStream<FamilyType>(cmdQueue->commandStream, computeQueueOffset);
+    EXPECT_TRUE(getStoresToAddress<FamilyType>(computeCmds, splitEventStorageAddress).empty());
+
+    for (auto subCmdList : cmdList->subCmdListsForRecordedBcsSplit) {
+        EXPECT_FALSE(subCmdList->isPatchPreambleEnabled());
+    }
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadBcsSplitTests, givenRecordedBcsSplitWhenClosingCmdListThenNoopSpacePatchSizeIncludesSplitEventReset, IsAtLeastXeHpcCore) {
+    auto cmdList = createClosedCmdListWithSplitCopy<FamilyType::gfxCoreFamily>();
+
+    const auto noopSpacePatchSize = NEO::EncodeDataMemory<FamilyType>::getCommandSizeForEncode(cmdList->getTotalNoopSpace());
+    const auto splitEventResetPatchSize = cmdList->eventsForRecordedBcsSplit.size() * NEO::EncodeDataMemory<FamilyType>::getCommandSizeForEncode(sizeof(uint64_t));
+
+    EXPECT_EQ(noopSpacePatchSize + splitEventResetPatchSize, cmdList->getTotalNoopSpacePatchSize());
+}
+
+HWTEST2_F(RegularCmdListCopyOffloadBcsSplitTests, givenSplitCmdListFailingExecutionWhenExecutingCmdListWithRecordedBcsSplitThenErrorIsReturnedAndRemainingSubCmdListsAreNotDispatched, IsAtLeastXeHpcCore) {
+    auto cmdList = createClosedCmdListWithSplitCopy<FamilyType::gfxCoreFamily>();
+    ASSERT_EQ(2u, cmdList->subCmdListsForRecordedBcsSplit.size());
+
+    auto firstSplitCmdList = static_cast<WhiteBox<L0::CommandList> *>(static_cast<Device *>(device)->bcsSplit->cmdLists[0]);
+    ze_command_queue_desc_t desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+    auto failingQueue = makeZeUniquePtr<FailingExecuteCommandQueueHw<FamilyType::gfxCoreFamily>>(device, firstSplitCmdList->cmdQImmediate->getCsr(), &desc);
+    failingQueue->initialize(true, false, true);
+    L0::CommandQueue *failingQueuePtr = failingQueue.get();
+    VariableBackup<L0::CommandQueue *> splitQueueBackup(&firstSplitCmdList->cmdQImmediate, failingQueuePtr);
+
+    const auto secondSplitStreamUsed = getSplitCmdListStream(1).getUsed();
+
+    auto cmdQueue = createComputeQueue<FamilyType::gfxCoreFamily>();
+
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, cmdQueue->executeCommandLists(1, &cmdListHandle, nullptr, internalOptions));
+
+    EXPECT_EQ(1u, failingQueue->executeCommandListsCalled);
+    EXPECT_EQ(secondSplitStreamUsed, getSplitCmdListStream(1).getUsed());
+    EXPECT_TRUE(cmdQueue->getCsr()->getResidencyAllocations().empty());
 }
 
 } // namespace ult

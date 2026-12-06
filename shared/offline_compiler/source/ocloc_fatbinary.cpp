@@ -18,6 +18,7 @@
 #include "shared/source/device_binary_format/ar/ar_encoder.h"
 #include "shared/source/device_binary_format/elf/elf_encoder.h"
 #include "shared/source/device_binary_format/elf/ocl_elf.h"
+#include "shared/source/device_binary_format/zebin/zebin_elf.h"
 #include "shared/source/helpers/file_io.h"
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/product_config_helper.h"
@@ -530,7 +531,7 @@ int getDeviceArgValueIdx(const std::vector<std::string> &args) {
     return -1;
 }
 
-int buildFatBinaryForTarget(int retVal, const std::vector<std::string> &argsCopy, std::string pointerSize, Ar::ArEncoder &fatbinary,
+int buildFatBinaryForTarget(int retVal, const std::vector<std::string> &argsCopy, const std::string &pointerSize, Ar::ArEncoder &fatbinary,
                             OfflineCompiler *pCompiler, OclocArgHelper *argHelper, const std::string &product) {
     auto &prodHelper = *argHelper->productConfigHelper;
 
@@ -577,7 +578,7 @@ int buildFatBinaryForTarget(int retVal, const std::vector<std::string> &argsCopy
     return retVal;
 }
 
-int buildFatBinaryForFormerTarget(int retVal, const std::vector<std::string> &argsCopy, std::string pointerSize, Ar::ArEncoder &fatbinary,
+int buildFatBinaryForFormerTarget(int retVal, const std::vector<std::string> &argsCopy, const std::string &pointerSize, Ar::ArEncoder &fatbinary,
                                   OclocArgHelper *argHelper, const std::string &product) {
     auto &formerProdHelper = *argHelper->formerProductConfigHelper;
     uint32_t numOutputs = 0u;
@@ -769,7 +770,7 @@ int buildFatBinary(const std::vector<std::string> &args, OclocArgHelper *argHelp
     return 0;
 }
 
-int appendGenericIr(Ar::ArEncoder &fatbinary, const std::string &inputFile, OclocArgHelper *argHelper, std::string options) {
+int appendGenericIr(Ar::ArEncoder &fatbinary, const std::string &inputFile, OclocArgHelper *argHelper, const std::string &options) {
     std::size_t fileSize = 0;
     std::unique_ptr<char[]> fileContents = argHelper->loadDataFromFile(inputFile, fileSize);
     if (fileSize == 0) {
@@ -788,7 +789,7 @@ int appendGenericIr(Ar::ArEncoder &fatbinary, const std::string &inputFile, Oclo
     const auto encodedElf = createEncodedElfWithSpirv(ir, opt);
     ArrayRef<const uint8_t> genericIrFile{encodedElf.data(), encodedElf.size()};
 
-    fatbinary.appendFileEntry("generic_ir", genericIrFile);
+    fatbinary.appendFileEntry(Ar::SpecialFileNames::genericIr, genericIrFile);
     return OCLOC_SUCCESS;
 }
 
@@ -798,6 +799,16 @@ std::vector<uint8_t> createEncodedElfWithSpirv(const ArrayRef<const uint8_t> &sp
     elfEncoder.getElfFileHeader().type = ET_OPENCL_OBJECTS;
     elfEncoder.appendSection(SHT_OPENCL_SPIRV, SectionNamesOpenCl::spirvObject, spirv);
     elfEncoder.appendSection(SHT_OPENCL_OPTIONS, SectionNamesOpenCl::buildOptions, options);
+
+    return elfEncoder.encode();
+}
+
+std::vector<uint8_t> createEncodedElfWithPisa(const ArrayRef<const uint8_t> &pisa) {
+    using namespace NEO::Elf;
+    ElfEncoder<EI_CLASS_64> elfEncoder;
+    elfEncoder.getElfFileHeader().type = ET_REL;
+    elfEncoder.getElfFileHeader().machine = ElfMachine::EM_INTELGT;
+    elfEncoder.appendSection(Zebin::Elf::SHT_ZEBIN_PISA, Zebin::Elf::SectionNames::pisa, pisa);
 
     return elfEncoder.encode();
 }

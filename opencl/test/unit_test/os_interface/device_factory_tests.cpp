@@ -6,6 +6,7 @@
  */
 
 #include "shared/source/device/device.h"
+#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/execution_environment/execution_environment.h"
 #include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/gfx_core_helper.h"
@@ -19,7 +20,6 @@
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_io_functions.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
-#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/mocks/ult_device_factory.h"
 #include "shared/test/common/test_macros/test.h"
 
@@ -310,9 +310,7 @@ struct DeviceFactoryLeoTest : public ::testing::Test {
     MockExecutionEnvironment &prepareEnvWithLeoSupport(const std::vector<bool> &leoSupportPerRootDevice) {
         executionEnvironment = std::make_unique<MockExecutionEnvironment>(defaultHwInfo.get(), true, static_cast<uint32_t>(leoSupportPerRootDevice.size()));
         for (size_t i = 0; i < leoSupportPerRootDevice.size(); i++) {
-            auto mockProductHelper = new MockProductHelper;
-            mockProductHelper->isLEOSupportedResult = leoSupportPerRootDevice[i];
-            executionEnvironment->rootDeviceEnvironments[i]->productHelper.reset(mockProductHelper);
+            executionEnvironment->rootDeviceEnvironments[i]->getMutableHardwareInfo()->caps.leoSupported = leoSupportPerRootDevice[i];
         }
         return *executionEnvironment;
     }
@@ -331,7 +329,7 @@ TEST_F(DeviceFactoryLeoTest, givenAffinityMaskSelectingNativeDeviceThenItSurvive
     dropLeoRootDeviceEnvironments(executionEnvironment);
 
     EXPECT_EQ(1u, executionEnvironment.rootDeviceEnvironments.size());
-    EXPECT_FALSE(executionEnvironment.isLeoRootDeviceDetected());
+    EXPECT_TRUE(executionEnvironment.getLeoPlatformKeys().empty());
 }
 
 TEST_F(DeviceFactoryLeoTest, givenAffinityMaskSelectingLeoDeviceThenOnlyItsKeyIsRecordedAndNoNativeDeviceSurvives) {
@@ -358,46 +356,52 @@ TEST_F(DeviceFactoryLeoTest, givenNoAffinityMaskThenLeoDevicesAreDroppedAndTheir
 TEST_F(DeviceFactoryLeoTest, givenOpenClApiAndAutoEnableLeoWhenProductSupportsLeoThenNoNativeDeviceIsCreatedAndDetectionIsReported) {
     auto &executionEnvironment = prepareEnvWithLeoSupport({true});
     DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_TRUE(executionEnvironment.isLeoRootDeviceDetected());
+    EXPECT_FALSE(executionEnvironment.getLeoPlatformKeys().empty());
     EXPECT_TRUE(leoTestCreatedRootDeviceIndices.empty());
 }
 
 TEST_F(DeviceFactoryLeoTest, givenOpenClApiAndAutoEnableLeoWhenProductDoesNotSupportLeoThenNativeDeviceIsCreated) {
     auto &executionEnvironment = prepareEnvWithLeoSupport({false});
     DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_FALSE(executionEnvironment.isLeoRootDeviceDetected());
+    EXPECT_TRUE(executionEnvironment.getLeoPlatformKeys().empty());
     EXPECT_EQ(std::vector<uint32_t>{0u}, leoTestCreatedRootDeviceIndices);
 }
 
 TEST_F(DeviceFactoryLeoTest, givenMixedRootDevicesWhenOnlySomeSupportLeoThenOnlyTheRestAreCreatedNatively) {
     auto &executionEnvironment = prepareEnvWithLeoSupport({false, true, false});
     DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_TRUE(executionEnvironment.isLeoRootDeviceDetected());
+    EXPECT_FALSE(executionEnvironment.getLeoPlatformKeys().empty());
     const std::vector<uint32_t> expected{0u, 2u};
     EXPECT_EQ(expected, leoTestCreatedRootDeviceIndices);
 }
 
-TEST_F(DeviceFactoryLeoTest, givenLeoForcedOffWhenProductSupportsLeoThenNativeDeviceIsStillCreated) {
-    debugManager.flags.EnableLEO.set(0);
-    auto &executionEnvironment = prepareEnvWithLeoSupport({true});
-    DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_FALSE(executionEnvironment.isLeoRootDeviceDetected());
-    EXPECT_EQ(std::vector<uint32_t>{0u}, leoTestCreatedRootDeviceIndices);
-}
-
-TEST_F(DeviceFactoryLeoTest, givenLeoForcedOnWhenProductSupportsLeoThenDetectionIsNotReported) {
-    debugManager.flags.EnableLEO.set(1);
-    auto &executionEnvironment = prepareEnvWithLeoSupport({true});
-    DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_FALSE(executionEnvironment.isLeoRootDeviceDetected());
+TEST_F(DeviceFactoryLeoTest, givenAnyEnableLeoValueWhenProductSupportsLeoThenNoNativeDeviceIsCreatedAndDetectionIsReported) {
+    for (const auto enableLeo : {-1, 0, 1}) {
+        debugManager.flags.EnableLEO.set(enableLeo);
+        auto &executionEnvironment = prepareEnvWithLeoSupport({true});
+        DeviceFactory::createDevices(executionEnvironment);
+        EXPECT_FALSE(executionEnvironment.getLeoPlatformKeys().empty());
+        EXPECT_TRUE(leoTestCreatedRootDeviceIndices.empty());
+    }
 }
 
 TEST_F(DeviceFactoryLeoTest, givenLeoDetectionDisabledWhenProductSupportsLeoThenNativeDeviceIsCreated) {
     ultHwConfig.leoDetectionEnabled = false;
     auto &executionEnvironment = prepareEnvWithLeoSupport({true});
     DeviceFactory::createDevices(executionEnvironment);
-    EXPECT_FALSE(executionEnvironment.isLeoRootDeviceDetected());
+    EXPECT_TRUE(executionEnvironment.getLeoPlatformKeys().empty());
     EXPECT_EQ(std::vector<uint32_t>{0u}, leoTestCreatedRootDeviceIndices);
+}
+
+TEST_F(DeviceFactoryLeoTest, givenProductFamilyOverrideWhenPreparingDeviceEnvironmentsThenLeoDetectionMatchesProductCaps) {
+    debugManager.flags.OverrideHwIpVersion.set(defaultHwInfo->ipVersion.value);
+    ExecutionEnvironment executionEnvironment{};
+
+    bool success = DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(executionEnvironment);
+
+    const bool leoSupported = defaultHwInfo->caps.leoSupported;
+    EXPECT_NE(leoSupported, success);
+    EXPECT_EQ(leoSupported, !executionEnvironment.getLeoPlatformKeys().empty());
 }
 
 TEST(DeviceFactory, givenHwModeSelectedWhenIsHwModeSelectedIsCalledThenTrueIsReturned) {

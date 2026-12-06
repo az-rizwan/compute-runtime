@@ -180,7 +180,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
     auto kernelPreemptionMode = obtainKernelPreemptionMode(kernel);
     this->midThreadPreemptionKernelAppended |= (kernelPreemptionMode == NEO::PreemptionMode::MidThread);
 
-    this->patchKernelProperties(launchParams, *kernel, threadGroupDimensions);
+    auto result = this->patchKernelProperties(launchParams, *kernel, threadGroupDimensions);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
 
     uint64_t eventAddress = 0;
     bool isTimestampEvent = false;
@@ -221,11 +224,12 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
 
     if (!launchParams.isBuiltInKernel) {
         if (!launchParams.makeKernelCommandView) {
+            const auto &kernelState = kernelImp->getPrivateState();
             if (systemAllocationScanRequired) {
-                isKernelUsingSystemAllocation = CommandList::isKernelUsingSystemMemory(*kernelImp, this->sharedSystemAllocationsAllowed);
+                isKernelUsingSystemAllocation = kernelState.execInfoUsesSystemMemory || CommandList::isKernelUsingSystemMemory(*kernelImp, this->sharedSystemAllocationsAllowed);
             }
             if (externalAllocationScanRequired) {
-                isKernelUsingExternalAllocation = this->containsExternalAllocation(kernel->getArgumentsResidencyContainer());
+                isKernelUsingExternalAllocation = kernelState.execInfoUsesImportedAllocation || this->containsExternalAllocation(kernel->getArgumentsResidencyContainer());
             }
         }
     } else {
@@ -294,15 +298,12 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
         return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
-    std::list<void *> additionalCommands;
-
     if (compactEvent) {
         appendEventForProfilingAllWalkers(compactEvent, nullptr, launchParams.outListCommands, true, true, launchParams.omitAddingEventResidency, false);
     }
 
     bool inOrderExecSignalRequired = false;
     bool inOrderNonWalkerSignalling = false;
-    bool isCounterBasedEvent = false;
 
     uint64_t inOrderCounterValue = 0;
     uint64_t inOrderAtomicSignallingValue = 1;
@@ -332,8 +333,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
                     this->inOrderExecInfo->setProgrammedCounterValue(inOrderCounterValue);
                 }
                 if (event && event->isCounterBased()) {
-                    isCounterBasedEvent = true;
-
                     if (interruptEvent && !NEO::ImplicitScalingHelper::isImplicitScalingEnabled(neoDevice->getDeviceBitfield(), true)) {
                         inOrderExecInfo->setupInterruptFence();
                     }
@@ -377,7 +376,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
         .cpuPayloadBuffer = launchParams.hostPayloadBuffer,
         .outImplicitArgsPtr = nullptr,
         .outImplicitArgsGpuVa = 0,
-        .additionalCommands = &additionalCommands,
         .extendedArgs = &dispatchKernelArgsExt,
         .postSyncArgs = {
             .eventPacketSize = event ? event->getSinglePacketSize() : 0u,
@@ -393,7 +391,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
             .tsNode = nullptr,
             .dcFlushEnable = this->dcFlushSupport,
             .interruptEvent = interruptEvent,
-            .isCounterBasedEvent = isCounterBasedEvent,
             .isFlushL3ForExternalAllocationRequired = isFlushL3ForExternalAllocationRequired,
             .isFlushL3ForHostUsmRequired = isFlushL3ForHostUsmRequired,
             .isHostScopeSignalEvent = isHostSignalScopeEvent,
@@ -562,7 +559,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
     }
 
     if (pauseOnEnqueue.beforeWorkload || pauseOnEnqueue.afterWorkload) [[unlikely]] {
-        programPauseOnEnqueueCommands(additionalCommands, pauseOnEnqueue);
+        programPauseOnEnqueueCommands(dispatchKernelArgs.outPauseBeforeWorkloadPtr, dispatchKernelArgs.outPauseAfterWorkloadPtr);
     }
 
     return ZE_RESULT_SUCCESS;

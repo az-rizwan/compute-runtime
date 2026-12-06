@@ -31,6 +31,17 @@
 
 namespace NEO {
 
+static bool overrideAndCheckGpuAddressSpace(HardwareInfo &hwInfo) {
+    if (debugManager.flags.OverrideGpuAddressSpace.get() != -1) {
+        hwInfo.capabilityTable.gpuAddressSpace = maxNBitValue(static_cast<uint64_t>(debugManager.flags.OverrideGpuAddressSpace.get()));
+    }
+    if (hwInfo.capabilityTable.gpuAddressSpace < maxNBitValue(47)) {
+        PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "GPU address space below 47 bits is not supported\n");
+        return false;
+    }
+    return true;
+}
+
 bool DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(ExecutionEnvironment &executionEnvironment) {
     auto numRootDevices = 1u;
     if (debugManager.flags.CreateMultipleRootDevices.get()) {
@@ -66,10 +77,6 @@ bool DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(ExecutionE
         rootDeviceEnvironment.setHwInfo(hwInfoConst);
 
         rootDeviceEnvironment.initProductHelper();
-        if (isLeoRootDevice(rootDeviceEnvironment)) {
-            executionEnvironment.addLeoPlatformKey(*rootDeviceEnvironment.getHardwareInfo());
-            return false;
-        }
         rootDeviceEnvironment.initGfxCoreHelper();
         rootDeviceEnvironment.initializeGfxCoreHelperFromProductHelper(true);
         rootDeviceEnvironment.initApiGfxCoreHelper();
@@ -118,9 +125,13 @@ bool DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(ExecutionE
 
         setHwInfoValuesFromConfig(hwInfoConfig, *hardwareInfo);
         hardwareInfoSetup[hwInfoConst->platform.eProductFamily](hardwareInfo, true);
+        if (isLeoRootDevice(rootDeviceEnvironment)) {
+            executionEnvironment.addLeoPlatformKey(*hardwareInfo);
+            return false;
+        }
 
-        if (debugManager.flags.OverrideGpuAddressSpace.get() != -1) {
-            hardwareInfo->capabilityTable.gpuAddressSpace = maxNBitValue(static_cast<uint64_t>(debugManager.flags.OverrideGpuAddressSpace.get()));
+        if (!overrideAndCheckGpuAddressSpace(*hardwareInfo)) {
+            return false;
         }
 
         auto &productHelper = rootDeviceEnvironment.getProductHelper();
@@ -176,6 +187,9 @@ bool DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(ExecutionE
 
     executionEnvironment.setDeviceHierarchyMode(executionEnvironment.rootDeviceEnvironments[0]->getHelper<GfxCoreHelper>());
     executionEnvironment.parseAffinityMask();
+    if (executionEnvironment.rootDeviceEnvironments.empty()) {
+        return false;
+    }
     if (!executionEnvironment.adjustCcsCount()) {
         return false;
     }
@@ -208,11 +222,11 @@ bool DeviceFactory::isTbxModeSelected() {
     }
 }
 
-bool DeviceFactory::validateDeviceFlags(const ProductHelper &productHelper) {
+bool DeviceFactory::validateDeviceFlags(const ProductHelper &productHelper, bool productDetectedFromGmdId) {
     bool ret = true;
     if (!DeviceFactory::isHwModeSelected()) {
 
-        if (debugManager.flags.ProductFamilyOverride.get() == "unk") {
+        if (debugManager.flags.ProductFamilyOverride.get() == "unk" && !productDetectedFromGmdId) {
             PRINT_STRING(true, stderr, "Missing override for product family, required to set flag ProductFamilyOverride in non hw mode\n");
             ret = false;
         }
@@ -231,9 +245,8 @@ static bool initHwDeviceIdResources(ExecutionEnvironment &executionEnvironment,
         return false;
     }
 
-    if (debugManager.flags.OverrideGpuAddressSpace.get() != -1) {
-        executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->getMutableHardwareInfo()->capabilityTable.gpuAddressSpace =
-            maxNBitValue(static_cast<uint64_t>(debugManager.flags.OverrideGpuAddressSpace.get()));
+    if (!overrideAndCheckGpuAddressSpace(*executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->getMutableHardwareInfo())) {
+        return false;
     }
 
     if (debugManager.flags.OverrideRevision.get() != -1) {
@@ -300,9 +313,8 @@ bool DeviceFactory::prepareDeviceEnvironments(ExecutionEnvironment &executionEnv
     executionEnvironment.setDeviceHierarchyMode(executionEnvironment.rootDeviceEnvironments[0]->getHelper<GfxCoreHelper>());
     executionEnvironment.sortNeoDevices();
     executionEnvironment.parseAffinityMask();
-    const bool hadDevicesBeforeLeoDrop = !executionEnvironment.rootDeviceEnvironments.empty();
     dropLeoRootDeviceEnvironments(executionEnvironment);
-    if (hadDevicesBeforeLeoDrop && executionEnvironment.rootDeviceEnvironments.empty()) {
+    if (executionEnvironment.rootDeviceEnvironments.empty()) {
         return false;
     }
     executionEnvironment.adjustRootDeviceEnvironments();
@@ -359,12 +371,7 @@ bool isLeoRootDevice(const RootDeviceEnvironment &rootDeviceEnvironment) {
         return false;
     }
 
-    const auto enableLeoFlag = debugManager.flags.EnableLEO.get();
-    if (enableLeoFlag == 0 || enableLeoFlag == 1) {
-        return false;
-    }
-
-    return rootDeviceEnvironment.getProductHelper().isLEOSupported();
+    return rootDeviceEnvironment.getHardwareInfo()->caps.leoSupported;
 }
 
 std::vector<std::unique_ptr<Device>> DeviceFactory::createDevices(ExecutionEnvironment &executionEnvironment) {

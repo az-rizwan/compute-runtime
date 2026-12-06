@@ -8,6 +8,7 @@
 #pragma once
 #include "shared/source/debugger/linux/debugger_xe.h"
 #include "shared/source/gmm_helper/adapter_bdf.h"
+#include "shared/source/gmm_helper/gmm_resource_usage_type.h"
 #include "shared/source/helpers/driver_model_type.h"
 #include "shared/source/memory_manager/definitions/engine_limits.h"
 #include "shared/source/os_interface/linux/drm_debug.h"
@@ -280,13 +281,19 @@ class Drm : public DriverModel {
     MOCKABLE_VIRTUAL void notifyLastCommandQueueDestroyed(uint32_t handle);
     bool isLatePreemptionStartSupported(const HardwareInfo &hwInfo) override;
 
-    uint64_t getPatIndex(Gmm *gmm, AllocationType allocationType, CacheRegion cacheRegion, CachePolicy cachePolicy, bool closEnabled, bool isSystemMemory, bool forceCoherent) const;
+    uint64_t getPatIndex(Gmm *gmm, AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, bool forceCoherent) const;
+    uint64_t getClosPatIndex(AllocationType allocationType, CacheRegion cacheRegion, CachePolicy cachePolicy, bool isSystemMemory) const;
     uint64_t getDecompressPatIndex(Gmm &gmm) const;
+    std::unique_ptr<Gmm> createBufferGmm(AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, size_t size) const;
+    std::unique_ptr<Gmm> createBufferGmm(GmmResourceUsageType usageType, bool cpuCacheable, bool isSystemMemory, size_t size) const;
+    std::unique_ptr<Gmm> createBufferGmmIfPatIndexProgrammingSupported(AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, size_t size) const;
     bool isVmBindPatIndexProgrammingSupported() const { return vmBindPatIndexProgrammingSupported; }
     uint32_t getDeviceMemoryMaxClockRateInMhz(uint32_t tileId) override;
     uint64_t getDeviceMemoryPhysicalSizeInBytes(uint32_t tileId) override;
+    uint32_t getDeviceMemoryMaxBandwidthInMbps(uint32_t tileId) override;
     void cleanup() override;
     bool readSysFsAsString(const std::string &relativeFilePath, std::string &readString);
+    bool readSysFsAsUint32(const std::string &relativeFilePath, uint32_t &readValue);
     MOCKABLE_VIRTUAL std::string getSysFsPciPath();
     MOCKABLE_VIRTUAL std::string getSysFsPciPathBaseName();
     int getNumaNode();
@@ -296,6 +303,7 @@ class Drm : public DriverModel {
     std::vector<DataType> query(uint32_t queryId, uint32_t queryItemFlags);
     static std::string getDrmVersion(int fileDescriptor);
     MOCKABLE_VIRTUAL uint32_t getAggregatedProcessCount() const;
+    bool isLowPriorityContextGroupSupported() const;
     uint32_t getVmIdForContext(OsContext &osContext, uint32_t vmHandleId) const;
     MOCKABLE_VIRTUAL void setSharedSystemAllocAddressRange(uint64_t value) { this->sharedSystemAllocAddressRange = value; }
     MOCKABLE_VIRTUAL uint64_t getSharedSystemAllocAddressRange() const { return this->sharedSystemAllocAddressRange; }
@@ -309,6 +317,9 @@ class Drm : public DriverModel {
         StackVec<uint32_t, 4> binaryHandles;
     };
     static ExternalSemaphoreSyncObjects getExternalSemaphoreSyncObjects(std::span<const ExternalSemaphoreOperation> operations);
+    std::optional<uint64_t> getOverriddenPatIndex(AllocationType allocationType, bool isSystemMemory) const;
+    std::optional<uint64_t> getOverriddenPatIndexForCacheability(bool isUncachedType) const;
+    GmmResourceUsageType getPatIndexUsageType(AllocationType allocationType, CachePolicy cachePolicy) const;
 
     int waitOnUserFencesImpl(UserFenceWaitOperation operation, const OsContextLinux &osContext, uint64_t address, uint64_t value, ValueWidth readWidth, ValueWidth waitWidth, uint32_t numActiveTiles, int64_t timeout, uint32_t postSyncOffset, bool userInterrupt,
                              uint32_t externalInterruptId, GraphicsAllocation *allocForInterruptWait);

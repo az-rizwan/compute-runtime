@@ -127,7 +127,9 @@ class ProductHelper {
     virtual bool isL1PolicyMissmatchCheckNeeded() const = 0;
     virtual bool isDisableScratchPagesSupported() const = 0;
     virtual bool isDisableScratchPagesRequiredForDebugger() const = 0;
+    virtual bool isLowPriorityContextGroupSupported() const = 0;
     virtual bool areSecondaryContextsSupported() const = 0;
+    virtual bool isDedicatedHighPriorityCopyEngineSupported() const = 0;
     virtual bool isPrimaryContextsAggregationSupported() const = 0;
     virtual bool isTile64With3DSurfaceOnBCSSupported(const HardwareInfo &hwInfo) const = 0;
     virtual bool isDcFlushAllowed() const = 0;
@@ -141,7 +143,7 @@ class ProductHelper {
     virtual uint32_t getThreadEuRatioForScratch(const HardwareInfo &hwInfo) const = 0;
     virtual void adjustScratchSize(size_t &requiredScratchSize) const = 0;
     virtual bool isComputeDispatchAllWalkerEnableInCfeStateRequired(const HardwareInfo &hwInfo) const = 0;
-    virtual bool adjustDispatchAllRequired(const HardwareInfo &hwInfo) const = 0;
+    virtual bool adjustDispatchAllRequired(const RootDeviceEnvironment &rootDeviceEnvironment) const = 0;
     virtual bool isVmBindPatIndexProgrammingSupported() const = 0;
     virtual bool isVmBindDecompressionProbeAllowed(const HardwareInfo &hwInfo) const = 0;
     virtual bool isIpSamplingSupported(const HardwareInfo &hwInfo) const = 0;
@@ -225,6 +227,7 @@ class ProductHelper {
     virtual bool isStagingBuffersEnabled() const = 0;
     virtual bool isStagingFor2MBAlignedHostPtrAllowed() const = 0;
     virtual size_t getCpuCopyThreshold(TransferType transferType) const = 0;
+    virtual size_t getCpuCopyThresholdForNonStagedHostPtr(TransferType transferType) const = 0;
     virtual uint32_t adjustMaxThreadsPerThreadGroup(const HardwareInfo &hwInfo, uint32_t maxThreadsPerThreadGroup, uint32_t simt, uint32_t grfCount) const = 0;
     virtual uint64_t getPatIndex(CacheRegion cacheRegion, CachePolicy cachePolicy) const = 0;
     virtual uint64_t getSharedSystemPatIndex() const = 0;
@@ -238,16 +241,15 @@ class ProductHelper {
     virtual bool useAdditionalBlitProperties() const = 0;
     virtual bool isPostSyncRequiredForAllWalkers() const = 0;
     virtual bool isDualStreamCopyOffloadForRegularCmdListSupported() const = 0;
-    virtual bool isGraphPatchPreambleBarrierSupported() const = 0;
     virtual bool useAdditionalBlitProperties(const BlitProperties &blitProperties) const = 0;
     virtual bool isFlushBetweenBlitsRequired() const = 0;
-    virtual bool isWriteSplitRequired(bool isDstSystemOrRemoteMemory) const = 0;
+    virtual bool isWriteSplitRequired(bool isDstRemoteMemory) const = 0;
+    virtual bool isCopyOffloadWriteEngineSupported() const = 0;
     virtual bool isNonCoherentTimestampsModeEnabled() const = 0;
     virtual bool isPackedCopyFormatSupported() const = 0;
     virtual size_t getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess() const = 0;
+    virtual size_t getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize() const = 0;
     virtual bool checkBcsForDirectSubmissionStop() const = 0;
-    virtual bool isDirectSubmissionContextGroupIdleDetectionEnabled() const = 0;
-    virtual bool shouldRegisterEnqueuedWalkerWithProfiling() const = 0;
     virtual bool isInterruptSupported(const RootDeviceEnvironment &rootDeviceEnvironment) const = 0;
     virtual bool isDeviceCapsReaderSupported() const = 0;
     virtual bool sipUsesSubslicePools() const = 0;
@@ -259,7 +261,6 @@ class ProductHelper {
     virtual std::optional<uint8_t> getBcsCompressionFormat() const = 0;
     virtual bool isProgramAdditionalEngineMMIORequired(const HardwareInfo &hwInfo) const = 0;
     virtual bool isFrontEndControllerEnabled() const = 0;
-    virtual bool isLEOSupported() const = 0;
 
     virtual ~ProductHelper() = default;
 

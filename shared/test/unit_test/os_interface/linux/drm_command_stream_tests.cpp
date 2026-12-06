@@ -125,6 +125,41 @@ HWTEST_TEMPLATED_F(DrmCommandStreamTest, GivenExecBufferErrorWhenFlushInternalTh
     EXPECT_EQ(SubmissionStatus::outOfHostMemory, ret);
 }
 
+HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenVmBindAvailableAndCommandBufferAlwaysResidentInCsrContextWhenFlushingThenCommandBufferIsNotAddedToResidencyContainer) {
+    auto testedCsr = static_cast<TestedDrmCommandStreamReceiver<FamilyType> *>(csr);
+    *const_cast<bool *>(&testedCsr->vmBindAvailable) = true;
+    auto commandBuffer = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::commandBuffer});
+    ASSERT_NE(nullptr, commandBuffer);
+    LinearStream cs(commandBuffer);
+    CommandStreamReceiverHw<FamilyType>::addBatchBufferEnd(cs, nullptr);
+    EncodeNoop<FamilyType>::alignToCacheLine(cs);
+    BatchBuffer batchBuffer = BatchBufferHelper::createDefaultBatchBuffer(cs.getGraphicsAllocation(), &cs, cs.getUsed());
+    commandBuffer->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, csr->getOsContext().getContextId());
+    ResidencyContainer residency;
+
+    csr->flush(batchBuffer, residency);
+
+    EXPECT_EQ(residency.end(), std::find(residency.begin(), residency.end(), commandBuffer));
+    mm->freeGraphicsMemory(commandBuffer);
+}
+
+HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenVmBindAvailableAndCommandBufferNotAlwaysResidentInCsrContextWhenFlushingThenCommandBufferIsAddedToResidencyContainer) {
+    auto testedCsr = static_cast<TestedDrmCommandStreamReceiver<FamilyType> *>(csr);
+    *const_cast<bool *>(&testedCsr->vmBindAvailable) = true;
+    auto commandBuffer = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::commandBuffer});
+    ASSERT_NE(nullptr, commandBuffer);
+    LinearStream cs(commandBuffer);
+    CommandStreamReceiverHw<FamilyType>::addBatchBufferEnd(cs, nullptr);
+    EncodeNoop<FamilyType>::alignToCacheLine(cs);
+    BatchBuffer batchBuffer = BatchBufferHelper::createDefaultBatchBuffer(cs.getGraphicsAllocation(), &cs, cs.getUsed());
+    ResidencyContainer residency;
+
+    csr->flush(batchBuffer, residency);
+
+    EXPECT_NE(residency.end(), std::find(residency.begin(), residency.end(), commandBuffer));
+    mm->freeGraphicsMemory(commandBuffer);
+}
+
 HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenCommandStreamWhenItIsFlushedWithGemCloseWorkerInDefaultModeThenWorkerDecreasesTheRefCount) {
     auto commandBuffer = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize});
     ASSERT_NE(nullptr, commandBuffer);
@@ -375,23 +410,23 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, GivenFragmentStorageWhenMakingR
     auto reqs = MockHostPtrManager::getAllocationRequirements(csr->getRootDeviceIndex(), ptr, size);
     auto allocation = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size}, ptr);
 
-    ASSERT_EQ(3u, allocation->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(3u, allocation->getFragmentCount());
 
     csr->makeResident(*allocation);
     csr->makeResident(*allocation);
 
     csr->processResidency(csr->getResidencyAllocations(), 0u);
     for (int i = 0; i < maxFragmentsCount; i++) {
-        ASSERT_EQ(allocation->fragmentsStorage.fragmentStorageData[i].cpuPtr,
+        ASSERT_EQ(allocation->fragmentsStorage->fragmentStorageData[i].cpuPtr,
                   reqs.allocationFragments[i].allocationPtr);
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_TRUE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
 
     csr->makeNonResident(*allocation);
     for (int i = 0; i < maxFragmentsCount; i++) {
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_FALSE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
@@ -405,25 +440,18 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenFragmentedAllocationsWithR
     auto size = MemoryConstants::pageSize * 10;
     auto graphicsAllocation = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size}, ptr);
 
-    auto offsetedPtr = (void *)((uintptr_t)ptr + size);
+    auto offsetedPtr = ptrOffset(ptr, size);
     auto size2 = MemoryConstants::pageSize - 1;
 
     auto graphicsAllocation2 = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size2}, offsetedPtr);
 
     // graphicsAllocation2 reuses one fragment from graphicsAllocation
-    EXPECT_EQ(graphicsAllocation->fragmentsStorage.fragmentStorageData[2].residency, graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].residency);
+    EXPECT_EQ(graphicsAllocation->fragmentsStorage->fragmentStorageData[2].osHandleStorage, graphicsAllocation2->fragmentsStorage->fragmentStorageData[0].osHandleStorage);
 
     csr->makeResident(*graphicsAllocation);
     csr->makeResident(*graphicsAllocation2);
 
     csr->processResidency(csr->getResidencyAllocations(), 0u);
-
-    auto &osContext = csr->getOsContext();
-
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[1].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[2].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
 
     auto &residency = getResidencyVector<FamilyType>();
 
@@ -431,12 +459,6 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenFragmentedAllocationsWithR
 
     csr->makeSurfacePackNonResident(csr->getResidencyAllocations(), true);
 
-    // check that each packet is not resident
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[1].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[2].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-
     EXPECT_EQ(0u, residency.size());
 
     csr->makeResident(*graphicsAllocation);
@@ -444,21 +466,11 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenFragmentedAllocationsWithR
 
     csr->processResidency(csr->getResidencyAllocations(), 0u);
 
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[1].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation->fragmentsStorage.fragmentStorageData[2].residency->resident[osContext.getContextId()]);
-    EXPECT_TRUE(graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-
     EXPECT_EQ(3u, residency.size());
 
     csr->makeSurfacePackNonResident(csr->getResidencyAllocations(), true);
 
     EXPECT_EQ(0u, residency.size());
-
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[1].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation->fragmentsStorage.fragmentStorageData[2].residency->resident[osContext.getContextId()]);
-    EXPECT_FALSE(graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].residency->resident[osContext.getContextId()]);
 
     mm->freeGraphicsMemory(graphicsAllocation);
     mm->freeGraphicsMemory(graphicsAllocation2);
@@ -472,24 +484,47 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, GivenAllocationCreatedFromThree
 
     auto allocation = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size}, ptr);
 
-    ASSERT_EQ(3u, allocation->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(3u, allocation->getFragmentCount());
 
     csr->makeResident(*allocation);
     csr->processResidency(csr->getResidencyAllocations(), 0u);
 
     for (int i = 0; i < maxFragmentsCount; i++) {
-        ASSERT_EQ(allocation->fragmentsStorage.fragmentStorageData[i].cpuPtr,
+        ASSERT_EQ(allocation->fragmentsStorage->fragmentStorageData[i].cpuPtr,
                   reqs.allocationFragments[i].allocationPtr);
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_TRUE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
     csr->makeNonResident(*allocation);
     for (int i = 0; i < maxFragmentsCount; i++) {
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_FALSE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
+    mm->freeGraphicsMemory(allocation);
+}
+
+HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenAllocationWithFragmentsWhenBOsAreCollectedForTwoSubmissionsThenEachSubmissionGetsAllFragmentsOnce) {
+    auto ptr = reinterpret_cast<void *>(0x1001);
+    auto size = MemoryConstants::pageSize * 10;
+    auto allocation = static_cast<DrmAllocation *>(mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size}, ptr));
+    ASSERT_EQ(3u, allocation->getFragmentCount());
+
+    std::vector<BufferObject *> firstSubmissionBOs;
+    std::vector<BufferObject *> secondSubmissionBOs;
+    EXPECT_EQ(0, allocation->makeBOsResident(&csr->getOsContext(), 0u, &firstSubmissionBOs, false, false));
+    EXPECT_EQ(0, allocation->makeBOsResident(&csr->getOsContext(), 0u, &firstSubmissionBOs, false, false));
+    EXPECT_EQ(0, allocation->makeBOsResident(&csr->getOsContext(), 0u, &secondSubmissionBOs, false, false));
+
+    EXPECT_EQ(3u, firstSubmissionBOs.size());
+    EXPECT_EQ(3u, secondSubmissionBOs.size());
+    for (auto i = 0u; i < allocation->getFragmentCount(); i++) {
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
+        EXPECT_NE(firstSubmissionBOs.end(), std::find(firstSubmissionBOs.begin(), firstSubmissionBOs.end(), bo));
+        EXPECT_NE(secondSubmissionBOs.end(), std::find(secondSubmissionBOs.begin(), secondSubmissionBOs.end(), bo));
+    }
+
     mm->freeGraphicsMemory(allocation);
 }
 
@@ -502,22 +537,22 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, GivenAllocationsContainingDiffe
 
     auto allocation = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size}, ptr);
 
-    ASSERT_EQ(2u, allocation->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(2u, allocation->getFragmentCount());
     ASSERT_EQ(2u, reqs.requiredFragmentsCount);
 
     csr->makeResident(*allocation);
     csr->processResidency(csr->getResidencyAllocations(), 0u);
 
     for (unsigned int i = 0; i < reqs.requiredFragmentsCount; i++) {
-        ASSERT_EQ(allocation->fragmentsStorage.fragmentStorageData[i].cpuPtr,
+        ASSERT_EQ(allocation->fragmentsStorage->fragmentStorageData[i].cpuPtr,
                   reqs.allocationFragments[i].allocationPtr);
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_TRUE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
     csr->makeNonResident(*allocation);
     for (unsigned int i = 0; i < reqs.requiredFragmentsCount; i++) {
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_FALSE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
@@ -527,22 +562,22 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, GivenAllocationsContainingDiffe
     auto allocation2 = mm->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), false, size2}, ptr);
     reqs = MockHostPtrManager::getAllocationRequirements(csr->getRootDeviceIndex(), ptr, size2);
 
-    ASSERT_EQ(1u, allocation2->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(1u, allocation2->getFragmentCount());
     ASSERT_EQ(1u, reqs.requiredFragmentsCount);
 
     csr->makeResident(*allocation2);
     csr->processResidency(csr->getResidencyAllocations(), 0u);
 
     for (unsigned int i = 0; i < reqs.requiredFragmentsCount; i++) {
-        ASSERT_EQ(allocation2->fragmentsStorage.fragmentStorageData[i].cpuPtr,
+        ASSERT_EQ(allocation2->fragmentsStorage->fragmentStorageData[i].cpuPtr,
                   reqs.allocationFragments[i].allocationPtr);
-        auto bo = static_cast<OsHandleLinux *>(allocation2->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation2->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_TRUE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
     csr->makeNonResident(*allocation2);
     for (unsigned int i = 0; i < reqs.requiredFragmentsCount; i++) {
-        auto bo = static_cast<OsHandleLinux *>(allocation2->fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+        auto bo = static_cast<OsHandleLinux *>(allocation2->fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
         EXPECT_FALSE(isResident<FamilyType>(bo));
         EXPECT_EQ(1u, bo->getRefCount());
     }
@@ -870,7 +905,7 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenBindBOsFailsThenMakeBOsRes
 
     auto res = allocation->makeBOsResident(&csr->getOsContext(), 0, nullptr, true, false);
     EXPECT_NE(res, 0);
-    EXPECT_EQ(allocation->fragmentsStorage.fragmentCount, 0u);
+    EXPECT_EQ(allocation->getFragmentCount(), 0u);
     EXPECT_GT(allocation->bindBOsCalled, 0u);
 
     mm->freeGraphicsMemory(allocation);
@@ -884,27 +919,44 @@ HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenFragmentStorageAndBindBOFa
     auto allocation = new MockDrmAllocationBindBO(0, AllocationType::unknown, bos, nullptr, 0u, size, MemoryPool::localMemory);
     allocation->bindBOResult = -1;
 
-    OsHandleStorage prevStorage;
     OsHandleStorage storage;
     OsHandleLinux osHandleStorage;
-    ResidencyData *residency = new ResidencyData(1);
 
     storage.fragmentCount = 1;
     storage.fragmentStorageData[0].osHandleStorage = &osHandleStorage;
-    storage.fragmentStorageData[0].residency = residency;
-    storage.fragmentStorageData[0].residency->resident[csr->getOsContext().getContextId()] = false;
 
-    memcpy(&prevStorage, &allocation->fragmentsStorage, sizeof(OsHandleStorage));
-    memcpy(&allocation->fragmentsStorage, &storage, sizeof(OsHandleStorage));
+    allocation->fragmentsStorage = std::make_unique<OsHandleStorage>(storage);
 
     auto res = allocation->makeBOsResident(&csr->getOsContext(), 0, nullptr, true, false);
     EXPECT_NE(res, 0);
-    EXPECT_EQ(allocation->fragmentsStorage.fragmentCount, 1u);
+    EXPECT_EQ(allocation->getFragmentCount(), 1u);
     EXPECT_GT(allocation->bindBOCalled, 0u);
 
-    memcpy(&allocation->fragmentsStorage, &prevStorage, sizeof(OsHandleStorage));
+    allocation->fragmentsStorage.reset();
     mm->freeGraphicsMemory(allocation);
-    delete residency;
+}
+
+HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenFragmentStorageWhenBOsAreBoundAndThenUnboundThenBindBOIsCalledForFragmentEachTime) {
+    auto size = 1024u;
+    auto bo = this->createBO(size);
+    BufferObjects bos{bo};
+
+    auto allocation = new MockDrmAllocationBindBO(0, AllocationType::unknown, bos, nullptr, 0u, size, MemoryPool::localMemory);
+
+    OsHandleStorage storage;
+    OsHandleLinux osHandleStorage;
+
+    storage.fragmentCount = 1;
+    storage.fragmentStorageData[0].osHandleStorage = &osHandleStorage;
+
+    allocation->fragmentsStorage = std::make_unique<OsHandleStorage>(storage);
+
+    EXPECT_EQ(0, allocation->makeBOsResident(&csr->getOsContext(), 0, nullptr, true, false));
+    EXPECT_EQ(0, allocation->makeBOsResident(&csr->getOsContext(), 0, nullptr, false, false));
+    EXPECT_EQ(2u, allocation->bindBOCalled);
+
+    allocation->fragmentsStorage.reset();
+    mm->freeGraphicsMemory(allocation);
 }
 
 HWTEST_TEMPLATED_F(DrmCommandStreamEnhancedTest, givenBindBOFailsThenBindBOsReturnsError) {

@@ -9,6 +9,8 @@ set(TARGET_NAME ${TARGET_NAME_L0}_fixtures)
 set(L0_FIXTURES_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/aub_csr_fixture.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/bcs_split_fixture.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bcs_split_fixture.h
     ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_fixture.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_fixture.h
     ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_fixture.inl
@@ -22,6 +24,7 @@ set(L0_FIXTURES_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/in_order_cmd_list_fixture.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_max_cooperative_groups_count_fixture.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel_max_cooperative_groups_count_fixture.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/local_memory_module_fixture.h
     ${CMAKE_CURRENT_SOURCE_DIR}/module_fixture.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/module_fixture.h
     ${CMAKE_CURRENT_SOURCE_DIR}/memory_ipc_fixture.cpp

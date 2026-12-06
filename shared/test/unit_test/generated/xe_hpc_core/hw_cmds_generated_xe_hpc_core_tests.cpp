@@ -22,7 +22,7 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenPipeControlWhenInitCalledThenField
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.PredicateEnable);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.HdcPipelineFlush);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.UnTypedDataPortCacheFlush); // patched
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.CompressionControlSurface_CcsFlush);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.CompressionControlSurfaceCcsFlush);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.WorkloadPartitionIdOffsetEnable);
     EXPECT_EQ(PIPE_CONTROL::_3D_COMMAND_SUB_OPCODE_PIPE_CONTROL, cmd.TheStructure.Common._3DCommandSubOpcode);
     EXPECT_EQ(PIPE_CONTROL::_3D_COMMAND_OPCODE_PIPE_CONTROL, cmd.TheStructure.Common._3DCommandOpcode);
@@ -37,7 +37,6 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenPipeControlWhenInitCalledThenField
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ProtectedMemoryDisable);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.L3FabricFlush);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.Address);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.AddressHigh);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.ImmediateData);
 }
 
@@ -117,15 +116,10 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenPipeControlWhenSetterUsedThenGette
     cmd.setL3FabricFlush(0x1u);
     EXPECT_EQ(0x1u, cmd.getL3FabricFlush());
 
-    cmd.setAddress(0x0u);
-    EXPECT_EQ(0x0u, cmd.getAddress());
-    cmd.setAddress(0xfffffffcu);
-    EXPECT_EQ(0xfffffffcu, cmd.getAddress());
-
-    cmd.setAddressHigh(0x0u);
-    EXPECT_EQ(0x0u, cmd.getAddressHigh());
-    cmd.setAddressHigh(0xffffffffu);
-    EXPECT_EQ(0xffffffffu, cmd.getAddressHigh());
+    cmd.setAddress(0x0ull);
+    EXPECT_EQ(0x0ull, cmd.getAddress());
+    cmd.setAddress(0xfffffffffffffffcull);
+    EXPECT_EQ(0xfffffffffffffffcull, cmd.getAddress());
 
     cmd.setImmediateData(0x0ull);
     EXPECT_EQ(0x0ull, cmd.getImmediateData());
@@ -379,9 +373,9 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenInitCalledTh
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceFormat);
     EXPECT_EQ(RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_1D, cmd.TheStructure.Common.SurfaceType);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceQpitch);
-    EXPECT_EQ(RENDER_SURFACE_STATE::SAMPLE_TAP_DISCARD_DISABLE_DISABLE, cmd.TheStructure.Common.SampleTapDiscardDisable);
+    EXPECT_FALSE(cmd.TheStructure.Common.SampleTapDiscardDisable);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.BaseMipLevel);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.MemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.IndexToMocsTables);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.Width);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.Height);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.DepthStencilResource);
@@ -397,8 +391,8 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenInitCalledTh
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.MipCountLod);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceMinLod);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.MipTailStartLod);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, cmd.TheStructure.Common.CoherencyType);      // patched
-    EXPECT_EQ(RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP, cmd.TheStructure.Common.L1CacheControlCachePolicy); // patched
+    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_SINGLE_GPU_COHERENT, cmd.TheStructure.Common.CoherencyType); // patched
+    EXPECT_EQ(RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP, cmd.TheStructure.Common.L1CacheControl);              // patched
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.YOffset);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.XOffset);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ResourceMinLod);
@@ -406,23 +400,21 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenInitCalledTh
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ShaderChannelSelectBlue);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ShaderChannelSelectGreen);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ShaderChannelSelectRed);
-    EXPECT_EQ(RENDER_SURFACE_STATE::MEMORY_COMPRESSION_MODE_HORIZONTAL, cmd.TheStructure.Common.MemoryCompressionMode);
+    EXPECT_FALSE(cmd.TheStructure.Common.MemoryCompressionType);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.SurfaceBaseAddress);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.QuiltWidth);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.QuiltHeight);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.ProceduralTexture);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.CompressionFormat);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.ClearAddressLow);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.ClearAddressHigh);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsPlanar.YOffsetForUOrUvPlane);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsPlanar.XOffsetForUOrUvPlane);
-    EXPECT_EQ(RENDER_SURFACE_STATE::HALF_PITCH_FOR_CHROMA_DISABLE, cmd.TheStructure._SurfaceFormatIsPlanar.HalfPitchForChroma);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsPlanar.YOffsetForVPlane);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsPlanar.XOffsetForVPlane);
-    EXPECT_EQ(RENDER_SURFACE_STATE::AUXILIARY_SURFACE_MODE_AUX_NONE, cmd.TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfaceMode);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfacePitch);
-    EXPECT_EQ(0x0u, cmd.TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfaceQpitch);
-    EXPECT_EQ(0x0ull, cmd.TheStructure._SurfaceFormatIsnotPlanarAndMemoryCompressionEnableIs0.AuxiliarySurfaceBaseAddress);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsPLANAR.YOffsetForUOrUvPlane);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsPLANAR.XOffsetForUOrUvPlane);
+    EXPECT_FALSE(cmd.TheStructure.SurfaceFormatIsPLANAR.HalfPitchForChroma);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsPLANAR.YOffsetForVPlane);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsPLANAR.XOffsetForVPlane);
+    EXPECT_EQ(RENDER_SURFACE_STATE::AUXILIARY_SURFACE_MODE_AUX_NONE, cmd.TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfaceMode);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfacePitch);
+    EXPECT_EQ(0x0u, cmd.TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfaceQpitch);
+    EXPECT_EQ(0x0ull, cmd.TheStructure.SurfaceFormatIsnotPLANARAndMemoryCompressionEnableIs0.AuxiliarySurfaceBaseAddress);
 }
 
 XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedThenGetterReturnsValidValue) { // patched
@@ -1264,11 +1256,11 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedTh
     cmd.setSurfaceQPitch(0x1fffcu);              // patched
     EXPECT_EQ(0x1fffcu, cmd.getSurfaceQPitch()); // patched
 
-    cmd.setSampleTapDiscardDisable(RENDER_SURFACE_STATE::SAMPLE_TAP_DISCARD_DISABLE_DISABLE);
-    EXPECT_EQ(RENDER_SURFACE_STATE::SAMPLE_TAP_DISCARD_DISABLE_DISABLE, cmd.getSampleTapDiscardDisable());
+    cmd.setSampleTapDiscardDisable(false);
+    EXPECT_FALSE(cmd.getSampleTapDiscardDisable());
 
-    cmd.setSampleTapDiscardDisable(RENDER_SURFACE_STATE::SAMPLE_TAP_DISCARD_DISABLE_ENABLE);
-    EXPECT_EQ(RENDER_SURFACE_STATE::SAMPLE_TAP_DISCARD_DISABLE_ENABLE, cmd.getSampleTapDiscardDisable());
+    cmd.setSampleTapDiscardDisable(true);
+    EXPECT_TRUE(cmd.getSampleTapDiscardDisable());
 
     cmd.setBaseMipLevel(0x0u);
     EXPECT_EQ(0x0u, cmd.getBaseMipLevel());
@@ -1371,11 +1363,11 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedTh
     cmd.setMipTailStartLOD(0xfu);              // patched
     EXPECT_EQ(0xfu, cmd.getMipTailStartLOD()); // patched
 
-    cmd.setCoherencyType(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);              // patched
-    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, cmd.getCoherencyType()); // patched
+    cmd.setCoherencyType(RENDER_SURFACE_STATE::COHERENCY_TYPE_SINGLE_GPU_COHERENT);              // patched
+    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_SINGLE_GPU_COHERENT, cmd.getCoherencyType()); // patched
 
-    cmd.setCoherencyType(RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT);              // patched
-    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT, cmd.getCoherencyType()); // patched
+    cmd.setCoherencyType(RENDER_SURFACE_STATE::COHERENCY_TYPE_SYSTEM_COHERENT);              // patched
+    EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_SYSTEM_COHERENT, cmd.getCoherencyType()); // patched
 
     cmd.setCoherencyType(RENDER_SURFACE_STATE::COHERENCY_TYPE_MULTI_GPU_COHERENT);
     EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_MULTI_GPU_COHERENT, cmd.getCoherencyType());
@@ -1467,13 +1459,10 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedTh
     cmd.setShaderChannelSelectRed(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ALPHA);
     EXPECT_EQ(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ALPHA, cmd.getShaderChannelSelectRed());
 
-    cmd.setMemoryCompressionMode(RENDER_SURFACE_STATE::MEMORY_COMPRESSION_MODE_HORIZONTAL);
-    EXPECT_EQ(RENDER_SURFACE_STATE::MEMORY_COMPRESSION_MODE_HORIZONTAL, cmd.getMemoryCompressionMode());
-
     cmd.setSurfaceBaseAddress(0x0ull);
     EXPECT_EQ(0x0ull, cmd.getSurfaceBaseAddress());
-    cmd.setSurfaceBaseAddress(0xffffffffffffffffull);
-    EXPECT_EQ(0xffffffffffffffffull, cmd.getSurfaceBaseAddress());
+    cmd.setSurfaceBaseAddress(0x1ffffffffffffffull);
+    EXPECT_EQ(0x1ffffffffffffffull, cmd.getSurfaceBaseAddress());
 
     cmd.setQuiltWidth(0x0u);
     EXPECT_EQ(0x0u, cmd.getQuiltWidth());
@@ -1490,60 +1479,10 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedTh
     cmd.setProceduralTexture(0x1u);
     EXPECT_EQ(0x1u, cmd.getProceduralTexture());
 
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_RGBA16_FLOAT);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_RGBA16_FLOAT, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y210);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y210, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YUY2);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YUY2, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y410_1010102);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y410_1010102, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y216);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y216, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y416);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_Y416, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_P010);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_P010, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_P016);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_P016, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_AYUV);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_AYUV, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_ARGB_8B);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_ARGB_8B, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPY);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPY, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPUV);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPUV, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPUVY);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_YCRCB_SWAPUVY, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_RGB_10B);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_RGB_10B, cmd.getCompressionFormat());
-
-    cmd.setCompressionFormat(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_NV21NV12);
-    EXPECT_EQ(RENDER_SURFACE_STATE::COMPRESSION_FORMAT_NV21NV12, cmd.getCompressionFormat());
-
-    cmd.setClearColorAddress(0x0u);                     // patched
-    EXPECT_EQ(0x0u, cmd.getClearColorAddress());        // patched
-    cmd.setClearColorAddress(0xffffffc0u);              // patched
-    EXPECT_EQ(0xffffffc0u, cmd.getClearColorAddress()); // patched
-
-    cmd.setClearColorAddressHigh(0x0u);                 // patched
-    EXPECT_EQ(0x0u, cmd.getClearColorAddressHigh());    // patched
-    cmd.setClearColorAddressHigh(0xffffu);              // patched
-    EXPECT_EQ(0xffffu, cmd.getClearColorAddressHigh()); // patched
+    cmd.setCompressionFormat(0x0u);
+    EXPECT_EQ(0x0u, cmd.getCompressionFormat());
+    cmd.setCompressionFormat(0x1fu);
+    EXPECT_EQ(0x1fu, cmd.getCompressionFormat());
 
     cmd.setYOffsetForUOrUvPlane(0x0u);
     EXPECT_EQ(0x0u, cmd.getYOffsetForUOrUvPlane());
@@ -1555,11 +1494,11 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenRenderSurfaceStateWhenSetterUsedTh
     cmd.setXOffsetForUOrUvPlane(0x3fffu);
     EXPECT_EQ(0x3fffu, cmd.getXOffsetForUOrUvPlane());
 
-    cmd.setHalfPitchForChroma(RENDER_SURFACE_STATE::HALF_PITCH_FOR_CHROMA_DISABLE);
-    EXPECT_EQ(RENDER_SURFACE_STATE::HALF_PITCH_FOR_CHROMA_DISABLE, cmd.getHalfPitchForChroma());
+    cmd.setHalfPitchForChroma(false);
+    EXPECT_FALSE(cmd.getHalfPitchForChroma());
 
-    cmd.setHalfPitchForChroma(RENDER_SURFACE_STATE::HALF_PITCH_FOR_CHROMA_ENABLE);
-    EXPECT_EQ(RENDER_SURFACE_STATE::HALF_PITCH_FOR_CHROMA_ENABLE, cmd.getHalfPitchForChroma());
+    cmd.setHalfPitchForChroma(true);
+    EXPECT_TRUE(cmd.getHalfPitchForChroma());
 
     cmd.setYOffsetForVPlane(0x0u);
     EXPECT_EQ(0x0u, cmd.getYOffsetForVPlane());
@@ -1612,23 +1551,21 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenStateBaseAddressWhenInitCalledThen
     EXPECT_EQ(STATE_BASE_ADDRESS::_3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED, cmd.TheStructure.Common._3DCommandOpcode);
     EXPECT_EQ(STATE_BASE_ADDRESS::COMMAND_SUBTYPE_GFXPIPE_COMMON, cmd.TheStructure.Common.CommandSubtype);
     EXPECT_EQ(STATE_BASE_ADDRESS::COMMAND_TYPE_GFXPIPE, cmd.TheStructure.Common.CommandType);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMOCSTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.GeneralStateBaseAddress);
-    EXPECT_EQ(STATE_BASE_ADDRESS::COHERENCY_SETTING_MODIFY_ENABLE_DISABLE_WRITE_TO_THIS_DW, cmd.TheStructure.Common.CoherencySettingModifyEnable);
-    EXPECT_EQ(STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_DISABLED, cmd.TheStructure.Common.EnableMemoryCompressionForAllStatelessAccesses);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMocsTables);
-    EXPECT_EQ(STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, cmd.TheStructure.Common.L1CachePolicyL1CacheControl); // patched
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMOCSTables);
+    EXPECT_EQ(STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, cmd.TheStructure.Common.L1CacheControl); // patched
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMOCSTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.SurfaceStateBaseAddress);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMOCSTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.DynamicStateBaseAddress);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.InstructionMemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.InstructionMemoryObjectControlStateIndexToMOCSTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.InstructionBaseAddress);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.GeneralStateBufferSize);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.DynamicStateBufferSize);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.IndirectObjectBufferSize);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.InstructionBufferSize);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMOCSTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.BindlessSurfaceStateBaseAddress);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.BindlessSurfaceStateSize);
 }
@@ -1647,18 +1584,6 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenStateBaseAddressWhenSetterUsedThen
     EXPECT_EQ(0x0ull, cmd.getGeneralStateBaseAddress());
     cmd.setGeneralStateBaseAddress(0x1fffffffffff000ull);              // patched
     EXPECT_EQ(0x1fffffffffff000ull, cmd.getGeneralStateBaseAddress()); // patched
-
-    cmd.setCoherencySettingModifyEnable(STATE_BASE_ADDRESS::COHERENCY_SETTING_MODIFY_ENABLE_DISABLE_WRITE_TO_THIS_DW);
-    EXPECT_EQ(STATE_BASE_ADDRESS::COHERENCY_SETTING_MODIFY_ENABLE_DISABLE_WRITE_TO_THIS_DW, cmd.getCoherencySettingModifyEnable());
-
-    cmd.setCoherencySettingModifyEnable(STATE_BASE_ADDRESS::COHERENCY_SETTING_MODIFY_ENABLE_ENABLE_WRITE_TO_THIS_DW);
-    EXPECT_EQ(STATE_BASE_ADDRESS::COHERENCY_SETTING_MODIFY_ENABLE_ENABLE_WRITE_TO_THIS_DW, cmd.getCoherencySettingModifyEnable());
-
-    cmd.setEnableMemoryCompressionForAllStatelessAccesses(STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_DISABLED);
-    EXPECT_EQ(STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_DISABLED, cmd.getEnableMemoryCompressionForAllStatelessAccesses());
-
-    cmd.setEnableMemoryCompressionForAllStatelessAccesses(STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_ENABLED);
-    EXPECT_EQ(STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_ENABLED, cmd.getEnableMemoryCompressionForAllStatelessAccesses());
 
     cmd.setStatelessDataPortAccessMemoryObjectControlState(0x0u);               // patched
     EXPECT_EQ(0x0u, cmd.getStatelessDataPortAccessMemoryObjectControlState());  // patched
@@ -2759,9 +2684,9 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenStateComputeModeWhenInitCalledThen
     EXPECT_EQ(STATE_COMPUTE_MODE::COMMAND_SUBTYPE_GFXPIPE_COMMON, cmd.TheStructure.Common.CommandSubtype);
     EXPECT_EQ(STATE_COMPUTE_MODE::COMMAND_TYPE_GFXPIPE, cmd.TheStructure.Common.CommandType);
     EXPECT_EQ(STATE_COMPUTE_MODE::FORCE_NON_COHERENT_FORCE_DISABLED, cmd.TheStructure.Common.ForceNonCoherent);
-    EXPECT_EQ(STATE_COMPUTE_MODE::FAST_CLEAR_DISABLED_ON_COMPRESSED_SURFACE_ENABLED, cmd.TheStructure.Common.FastClearDisabledOnCompressedSurface);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_SLM_READ_MERGE_OPTIMIZATION_ENABLED, cmd.TheStructure.Common.DisableSlmReadMergeOptimization);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_ATOMIC_ON_CLEAR_DATA_ENABLE, cmd.TheStructure.Common.DisableAtomicOnClearData);
+    EXPECT_FALSE(cmd.TheStructure.Common.FastClearDisabledOnCompressedSurface);
+    EXPECT_FALSE(cmd.TheStructure.Common.DisableSlmReadMergeOptimization);
+    EXPECT_FALSE(cmd.TheStructure.Common.DisableAtomicOnClearData);
     EXPECT_EQ(STATE_COMPUTE_MODE::EU_THREAD_SCHEDULING_MODE_HW_DEFAULT, cmd.TheStructure.Common.EuThreadSchedulingMode); // patched
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.LargeGrfMode);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.Mask);
@@ -2781,23 +2706,23 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenStateComputeModeWhenSetterUsedThen
     cmd.setForceNonCoherent(STATE_COMPUTE_MODE::FORCE_NON_COHERENT_FORCE_GPU_NON_COHERENT);
     EXPECT_EQ(STATE_COMPUTE_MODE::FORCE_NON_COHERENT_FORCE_GPU_NON_COHERENT, cmd.getForceNonCoherent());
 
-    cmd.setFastClearDisabledOnCompressedSurface(STATE_COMPUTE_MODE::FAST_CLEAR_DISABLED_ON_COMPRESSED_SURFACE_ENABLED);
-    EXPECT_EQ(STATE_COMPUTE_MODE::FAST_CLEAR_DISABLED_ON_COMPRESSED_SURFACE_ENABLED, cmd.getFastClearDisabledOnCompressedSurface());
+    cmd.setFastClearDisabledOnCompressedSurface(false);
+    EXPECT_FALSE(cmd.getFastClearDisabledOnCompressedSurface());
 
-    cmd.setFastClearDisabledOnCompressedSurface(STATE_COMPUTE_MODE::FAST_CLEAR_DISABLED_ON_COMPRESSED_SURFACE_DISABLED);
-    EXPECT_EQ(STATE_COMPUTE_MODE::FAST_CLEAR_DISABLED_ON_COMPRESSED_SURFACE_DISABLED, cmd.getFastClearDisabledOnCompressedSurface());
+    cmd.setFastClearDisabledOnCompressedSurface(true);
+    EXPECT_TRUE(cmd.getFastClearDisabledOnCompressedSurface());
 
-    cmd.setDisableSlmReadMergeOptimization(STATE_COMPUTE_MODE::DISABLE_SLM_READ_MERGE_OPTIMIZATION_ENABLED);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_SLM_READ_MERGE_OPTIMIZATION_ENABLED, cmd.getDisableSlmReadMergeOptimization());
+    cmd.setDisableSlmReadMergeOptimization(false);
+    EXPECT_FALSE(cmd.getDisableSlmReadMergeOptimization());
 
-    cmd.setDisableSlmReadMergeOptimization(STATE_COMPUTE_MODE::DISABLE_SLM_READ_MERGE_OPTIMIZATION_DISABLED);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_SLM_READ_MERGE_OPTIMIZATION_DISABLED, cmd.getDisableSlmReadMergeOptimization());
+    cmd.setDisableSlmReadMergeOptimization(true);
+    EXPECT_TRUE(cmd.getDisableSlmReadMergeOptimization());
 
-    cmd.setDisableAtomicOnClearData(STATE_COMPUTE_MODE::DISABLE_ATOMIC_ON_CLEAR_DATA_ENABLE);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_ATOMIC_ON_CLEAR_DATA_ENABLE, cmd.getDisableAtomicOnClearData());
+    cmd.setDisableAtomicOnClearData(false);
+    EXPECT_FALSE(cmd.getDisableAtomicOnClearData());
 
-    cmd.setDisableAtomicOnClearData(STATE_COMPUTE_MODE::DISABLE_ATOMIC_ON_CLEAR_DATA_DISABLE);
-    EXPECT_EQ(STATE_COMPUTE_MODE::DISABLE_ATOMIC_ON_CLEAR_DATA_DISABLE, cmd.getDisableAtomicOnClearData());
+    cmd.setDisableAtomicOnClearData(true);
+    EXPECT_TRUE(cmd.getDisableAtomicOnClearData());
 
     cmd.setEuThreadSchedulingMode(STATE_COMPUTE_MODE::EU_THREAD_SCHEDULING_MODE_HW_DEFAULT);              // patched
     EXPECT_EQ(STATE_COMPUTE_MODE::EU_THREAD_SCHEDULING_MODE_HW_DEFAULT, cmd.getEuThreadSchedulingMode()); // patched
@@ -2816,10 +2741,10 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenStateComputeModeWhenSetterUsedThen
     cmd.setLargeGrfMode(0x1u);
     EXPECT_EQ(0x1u, cmd.getLargeGrfMode());
 
-    cmd.setMaskBits(0x0u);                 // patched
-    EXPECT_EQ(0x0u, cmd.getMaskBits());    // patched
-    cmd.setMaskBits(0xffffu);              // patched
-    EXPECT_EQ(0xffffu, cmd.getMaskBits()); // patched
+    cmd.setMask(0x0u);
+    EXPECT_EQ(0x0u, cmd.getMask());
+    cmd.setMask(0xffffu);
+    EXPECT_EQ(0xffffu, cmd.getMask());
 }
 
 XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, GivenMemSetWhenInitCalledThenFieldsSetToDefault) {
@@ -3022,7 +2947,7 @@ XE_HPC_CORETEST_F(CommandsXeHpcCoreTest, Given3dstateBindingTablePoolAllocWhenIn
     EXPECT_EQ(_3DSTATE_BINDING_TABLE_POOL_ALLOC::_3D_COMMAND_OPCODE_3DSTATE_NONPIPELINED, cmd.TheStructure.Common._3DCommandOpcode);
     EXPECT_EQ(_3DSTATE_BINDING_TABLE_POOL_ALLOC::COMMAND_SUBTYPE_GFXPIPE_3D, cmd.TheStructure.Common.CommandSubtype);
     EXPECT_EQ(_3DSTATE_BINDING_TABLE_POOL_ALLOC::COMMAND_TYPE_GFXPIPE, cmd.TheStructure.Common.CommandType);
-    EXPECT_EQ(0x0u, cmd.TheStructure.Common.SurfaceObjectControlStateIndexToMocsTables);
+    EXPECT_EQ(0x0u, cmd.TheStructure.Common.IndexToMocsTables);
     EXPECT_EQ(0x0ull, cmd.TheStructure.Common.BindingTablePoolBaseAddress);
     EXPECT_EQ(0x0u, cmd.TheStructure.Common.BindingTablePoolBufferSize); // patched
 }

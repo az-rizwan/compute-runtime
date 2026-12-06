@@ -412,6 +412,15 @@ class DrmMock : public Drm {
         return storedGetDeviceMemoryMaxClockRateInMhzStatus ? 800u : 0u;
     }
 
+    bool storedGetDeviceMemoryMaxBandwidthInMbpsStatus = true;
+    bool useBaseGetDeviceMemoryMaxBandwidthInMbps = true;
+    uint32_t getDeviceMemoryMaxBandwidthInMbps(uint32_t tileId) override {
+        if (useBaseGetDeviceMemoryMaxBandwidthInMbps) {
+            return Drm::getDeviceMemoryMaxBandwidthInMbps(tileId);
+        }
+        return storedGetDeviceMemoryMaxBandwidthInMbpsStatus ? 800u : 0u;
+    }
+
     bool storedGetDeviceMemoryPhysicalSizeInBytesStatus = true;
     bool useBaseGetDeviceMemoryPhysicalSizeInBytes = true;
     uint64_t getDeviceMemoryPhysicalSizeInBytes(uint32_t tileId) override {
@@ -546,6 +555,7 @@ struct DrmMockCustom : public Drm {
     using Drm::pageFaultSupported;
     using Drm::queryTopology;
     using Drm::setupIoctlHelper;
+    using Drm::vmBindPatIndexProgrammingSupported;
 
     struct IoctlResExt {
         std::vector<int32_t> no;
@@ -675,6 +685,7 @@ struct DrmMockCustom : public Drm {
     // DRM_IOCTL_PRIME_FD_TO_HANDLE
     uint32_t outputHandle = 0;
     int32_t inputFd = 0;
+    bool incrementOutputHandleAfterCall = false;
     // DRM_IOCTL_PRIME_HANDLE_TO_FD
     uint32_t inputHandle = 0;
     int32_t outputFd = 0;

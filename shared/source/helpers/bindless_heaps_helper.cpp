@@ -50,12 +50,12 @@ using BindlesHeapType = BindlessHeapsHelper::BindlesHeapType;
 
 BindlessHeapsHelper::BindlessHeapsHelper(Device *rootDevice, bool isMultiOsContextCapable) : rootDevice(rootDevice),
                                                                                              memManager(rootDevice->getMemoryManager()),
+                                                                                             stateCacheDirtyForContext(memManager->getRegisteredEngines(rootDevice->getRootDeviceIndex()).size()),
                                                                                              deviceBitfield(rootDevice->getDeviceBitfield()),
                                                                                              surfaceStateSize(rootDevice->getRootDeviceEnvironment().getHelper<GfxCoreHelper>().getRenderSurfaceStateSize(rootDevice->getRootDeviceEnvironment())),
                                                                                              rootDeviceIndex(rootDevice->getRootDeviceIndex()),
+                                                                                             firstContextId(memManager->getFirstContextIdForRootDevice(rootDeviceIndex)),
                                                                                              isMultiOsContextCapable(isMultiOsContextCapable) {
-
-    stateCacheDirtyForContext.resize(memManager->getRegisteredEngines(rootDeviceIndex).size(), false);
 
     if (isReservedMemoryModeAvailable() &&
         !tryReservingMemoryForSpecialSsh(MemoryConstants::pageSize64k, MemoryConstants::pageSize64k)) {
@@ -163,18 +163,33 @@ bool BindlessHeapsHelper::isReservedMemoryModeAvailable() {
 }
 
 void BindlessHeapsHelper::clearStateDirtyForContext(uint32_t osContextId) {
-    auto lock = this->obtainUniqueOwnership();
-
-    uint32_t contextIdShifted = osContextId - memManager->getFirstContextIdForRootDevice(rootDeviceIndex);
+    uint32_t contextIdShifted = osContextId - firstContextId;
     DEBUG_BREAK_IF(contextIdShifted >= stateCacheDirtyForContext.size());
 
     stateCacheDirtyForContext.at(contextIdShifted) = false;
 }
 
-bool BindlessHeapsHelper::getStateDirtyForContext(uint32_t osContextId) {
-    auto lock = this->obtainUniqueOwnership();
+void BindlessHeapsHelper::markStateDirtyForAllContexts() {
+    std::fill(stateCacheDirtyForContext.begin(), stateCacheDirtyForContext.end(), true);
+}
 
-    uint32_t contextIdShifted = osContextId - memManager->getFirstContextIdForRootDevice(rootDeviceIndex);
+void BindlessHeapsHelper::markStateDirtyAfterReusedSlotWrite(SurfaceStateInHeapInfo &surfaceStateInfo) {
+    if (surfaceStateInfo.reusedFromPool) {
+        surfaceStateInfo.reusedFromPool = false;
+        markStateDirtyForAllContexts();
+    }
+}
+
+void BindlessHeapsHelper::markStateDirtyAfterReusedSlotWrite(GraphicsAllocation &allocation) {
+    if (allocation.getBindlessInfo().reusedFromPool) {
+        auto surfaceStateInfo = allocation.getBindlessInfo();
+        markStateDirtyAfterReusedSlotWrite(surfaceStateInfo);
+        allocation.setBindlessInfo(surfaceStateInfo);
+    }
+}
+
+bool BindlessHeapsHelper::getStateDirtyForContext(uint32_t osContextId) {
+    uint32_t contextIdShifted = osContextId - firstContextId;
     DEBUG_BREAK_IF(contextIdShifted >= stateCacheDirtyForContext.size());
 
     return stateCacheDirtyForContext.at(contextIdShifted);
@@ -191,9 +206,6 @@ SurfaceStateInHeapInfo BindlessHeapsHelper::allocateSSInHeap(size_t ssSize, Grap
 
         if (!allocateFromReusePool) {
             if ((surfaceStateInHeapVectorReuse[releasePoolIndex][0].size() + surfaceStateInHeapVectorReuse[releasePoolIndex][1].size()) > reuseSlotCountThreshold) {
-
-                // invalidate all contexts
-                std::fill(stateCacheDirtyForContext.begin(), stateCacheDirtyForContext.end(), true);
                 allocateFromReusePool = true;
                 allocatePoolIndex = releasePoolIndex;
                 releasePoolIndex = allocatePoolIndex == 0 ? 1 : 0;
@@ -206,6 +218,8 @@ SurfaceStateInHeapInfo BindlessHeapsHelper::allocateSSInHeap(size_t ssSize, Grap
             if (surfaceStateInHeapVectorReuse[allocatePoolIndex][index].size()) {
                 SurfaceStateInHeapInfo surfaceStateFromVector = surfaceStateInHeapVectorReuse[allocatePoolIndex][index].back();
                 surfaceStateInHeapVectorReuse[allocatePoolIndex][index].pop_back();
+                surfaceStateFromVector.reusedFromPool = true;
+                std::fill(stateCacheDirtyForContext.begin(), stateCacheDirtyForContext.end(), true);
 
                 if (surfaceStateInHeapVectorReuse[allocatePoolIndex][index].empty()) {
                     allocateFromReusePool = false;

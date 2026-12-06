@@ -24,6 +24,7 @@ namespace NEO {
 namespace LEO {
 
 class Event;
+class EventHandleSpan;
 
 template <>
 struct OpenCLObjectMapper<_cl_command_queue> {
@@ -66,7 +67,7 @@ class CommandQueue : public BaseObject<_cl_command_queue> {
         return 0;
     }
 
-    bool isProfilingEnabled() { return NEO::LEO::CommandQueue::getCmdQueueProperties<cl_command_queue_properties>(this->queueProperties.data()) & static_cast<cl_command_queue_properties>(CL_QUEUE_PROFILING_ENABLE); };
+    bool isProfilingEnabled() const { return this->profilingEnabled; }
     bool isOutOfOrder() const;
     bool isPerfCountersEnabled() const { return perfCountersEnabled; };
     bool setPerfCountersEnabled();
@@ -93,7 +94,7 @@ class CommandQueue : public BaseObject<_cl_command_queue> {
 
     static bool isInPlaceSharingAcquireReleaseEnabled(cl_uint cmdType);
 
-    void storeDependencies(cl_uint numEvents, const cl_event *eventWaitList);
+    EventHandleSpan storeDependencies(cl_uint numEvents, const cl_event *eventWaitList);
     void clearDependencies();
     bool hasDependencies();
     ze_result_t appendHostMemoryCopy(void *dstPtr, const void *srcPtr, size_t size, ze_event_handle_t hSignalEvent,
@@ -150,6 +151,7 @@ class CommandQueue : public BaseObject<_cl_command_queue> {
     Context *context = nullptr;
     const bool externalHandle = false;
     bool perfCountersEnabled = false;
+    bool profilingEnabled = false;
 
     ze_command_list_handle_t cmdListHandle = nullptr;
 };

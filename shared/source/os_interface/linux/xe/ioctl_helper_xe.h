@@ -124,6 +124,7 @@ class IoctlHelperXe : public IoctlHelper {
     std::string getFileForMaxGpuFrequency() const override;
     std::string getFileForMaxGpuFrequencyOfSubDevice(int subDeviceId) const override;
     std::string getFileForMaxMemoryFrequencyOfSubDevice(int subDeviceId) const override;
+    std::string getFileForMaxMemoryBandwidthOfSubDevice(int subDeviceId) const override;
     void configureCcsMode(std::vector<std::string> &files, const std::string expectedPrefix, uint32_t ccsMode,
                           std::vector<std::tuple<std::string, uint32_t>> &deviceCcsModeVec) override;
     bool getFabricLatency(uint32_t fabricId, uint32_t &latency, uint32_t &bandwidth) override;
@@ -157,6 +158,7 @@ class IoctlHelperXe : public IoctlHelper {
     bool isDeferBackingEnabledForAllocation(size_t allocationSize, AllocationType allocationType) const override;
     bool isSmallBarConfigAllowed() const override { return false; }
     bool isLocalMemorySizeNetOfKmdReservations() const override { return true; }
+    bool isCcsModeReflectedInEngineQuery() const override { return true; }
     void *pciBarrierMmap() override;
     bool retrieveMmapOffsetForBufferObject(BufferObject &bo, uint64_t flags, uint64_t &offset) override;
     bool is2MBSizeAlignmentRequired(AllocationType allocationType) const override;
@@ -170,7 +172,7 @@ class IoctlHelperXe : public IoctlHelper {
     bool setContextGroupPriority(uint32_t drmContextId, uint32_t hwPriority) override;
 
   protected:
-    static constexpr uint32_t maxContextSetProperties = 4;
+    static constexpr uint32_t maxContextSetProperties = 5;
 
     bool isDeferBackingSupported() const;
     virtual const char *xeGetClassName(int className) const;
@@ -225,8 +227,6 @@ class IoctlHelperXe : public IoctlHelper {
     std::mutex gemCloseLock;
     mutable std::once_flag checkDeferBackingOnce;
     mutable bool deferBackingSupported = false;
-    std::once_flag checkFaultModeVmSupportOnce;
-    bool faultModeVmSupported = false;
     mutable std::once_flag checkVmBindDecompressOnce;
     mutable bool vmBindDecompressAvailable = false;
     std::vector<BindInfo> bindInfo;

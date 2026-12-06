@@ -34,6 +34,7 @@
 #include "level_zero/core/test/unit_tests/mocks/mock_cmdqueue.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_module.h"
 #include "level_zero/core/test/unit_tests/sources/helper/ze_object_utils.h"
+#include "level_zero/driver_experimental/zex_graph.h"
 
 #include <cstdint>
 #include <limits>
@@ -114,6 +115,8 @@ HWTEST_F(CommandListCreateTests, givenCommandListWhenAppendWriteGlobalTimestampC
         .dualStreamCopyOffloadOperation = false,
     };
     commandList->appendWriteGlobalTimestamp(dstptr, nullptr, 0, nullptr, waitEventsParameters);
+    auto timestampAllocation = CommandList::whiteboxCast(commandList.get())->getAllocationFromHostPtrMap(dstptr, sizeof(uint64_t), false);
+    ASSERT_NE(nullptr, timestampAllocation);
 
     GenCmdList cmdList;
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(
@@ -129,7 +132,7 @@ HWTEST_F(CommandListCreateTests, givenCommandListWhenAppendWriteGlobalTimestampC
         if (cmd->getPostSyncOperation() == POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_TIMESTAMP) {
             EXPECT_TRUE(cmd->getCommandStreamerStallEnable());
             EXPECT_FALSE(cmd->getDcFlushEnable());
-            EXPECT_EQ(timestampAddress, NEO::UnitTestHelper<FamilyType>::getPipeControlPostSyncAddress(*cmd));
+            EXPECT_EQ(timestampAllocation->getGpuAddress(), NEO::UnitTestHelper<FamilyType>::getPipeControlPostSyncAddress(*cmd));
             foundTimestampPipeControl = true;
         }
     }
@@ -145,7 +148,6 @@ HWTEST_F(CommandListCreateTests, givenMovedDstptrWhenAppendWriteGlobalTimestampC
 
     uint64_t timestampAddress = 0x123456785500;
     uint64_t *dstptr = reinterpret_cast<uint64_t *>(timestampAddress) + 1;
-    uint64_t expectedTimestampAddress = timestampAddress + sizeof(uint64_t);
     const auto commandStreamOffset = commandContainer.getCommandStream()->getUsed();
     CmdListWaitEventParameters waitEventsParameters = {
         .outWaitCmds = nullptr,
@@ -156,6 +158,8 @@ HWTEST_F(CommandListCreateTests, givenMovedDstptrWhenAppendWriteGlobalTimestampC
         .dualStreamCopyOffloadOperation = false,
     };
     commandList->appendWriteGlobalTimestamp(dstptr, nullptr, 0, nullptr, waitEventsParameters);
+    auto timestampAllocation = CommandList::whiteboxCast(commandList.get())->getAllocationFromHostPtrMap(dstptr, sizeof(uint64_t), false);
+    ASSERT_NE(nullptr, timestampAllocation);
 
     GenCmdList cmdList;
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(
@@ -171,7 +175,7 @@ HWTEST_F(CommandListCreateTests, givenMovedDstptrWhenAppendWriteGlobalTimestampC
         if (cmd->getPostSyncOperation() == POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_TIMESTAMP) {
             EXPECT_TRUE(cmd->getCommandStreamerStallEnable());
             EXPECT_FALSE(cmd->getDcFlushEnable());
-            EXPECT_EQ(expectedTimestampAddress, NEO::UnitTestHelper<FamilyType>::getPipeControlPostSyncAddress(*cmd));
+            EXPECT_EQ(timestampAllocation->getGpuAddress(), NEO::UnitTestHelper<FamilyType>::getPipeControlPostSyncAddress(*cmd));
             foundTimestampPipeControl = true;
         }
     }
@@ -192,11 +196,13 @@ HWTEST_F(CommandListCreateTests, givenCommandListWhenAppendWriteGlobalTimestampC
         .dualStreamCopyOffloadOperation = false,
     };
     commandList->appendWriteGlobalTimestamp(dstptr, nullptr, 0, nullptr, waitEventsParameters);
+    auto timestampAllocation = CommandList::whiteboxCast(commandList.get())->getAllocationFromHostPtrMap(dstptr, sizeof(uint64_t), false);
+    ASSERT_NE(nullptr, timestampAllocation);
 
     auto &commandContainer = commandList->getCmdContainer();
     auto &residencyContainer = commandContainer.getResidencyContainer();
-    const bool addressIsInContainer = std::any_of(residencyContainer.begin(), residencyContainer.end(), [timestampAddress](NEO::GraphicsAllocation *alloc) {
-        return alloc->getGpuAddress() == timestampAddress;
+    const bool addressIsInContainer = std::any_of(residencyContainer.begin(), residencyContainer.end(), [timestampAllocation](NEO::GraphicsAllocation *alloc) {
+        return alloc == timestampAllocation;
     });
     EXPECT_TRUE(addressIsInContainer);
 }
@@ -232,24 +238,24 @@ HWTEST_F(CommandListCreateTests, givenImmediateCommandListWhenAppendWriteGlobalT
 }
 
 HWTEST2_F(CommandListCreateTests, givenUseCsrImmediateSubmissionEnabledForCopyImmediateCommandListThenAppendImageCopyRegionReturnsSuccess, IsAtLeastXeCore) {
-    ze_image_desc_t desc = {};
-    desc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
-    desc.type = ZE_IMAGE_TYPE_3D;
-    desc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
-    desc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
-    desc.width = 11;
-    desc.height = 13;
-    desc.depth = 17;
-
-    desc.format.x = ZE_IMAGE_FORMAT_SWIZZLE_A;
-    desc.format.y = ZE_IMAGE_FORMAT_SWIZZLE_0;
-    desc.format.z = ZE_IMAGE_FORMAT_SWIZZLE_1;
-    desc.format.w = ZE_IMAGE_FORMAT_SWIZZLE_X;
+    constexpr ze_image_desc_t desc = {
+        .stype = ZE_STRUCTURE_TYPE_IMAGE_DESC,
+        .type = ZE_IMAGE_TYPE_3D,
+        .format = {
+            .layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8,
+            .type = ZE_IMAGE_FORMAT_TYPE_UINT,
+            .x = ZE_IMAGE_FORMAT_SWIZZLE_A,
+            .y = ZE_IMAGE_FORMAT_SWIZZLE_0,
+            .z = ZE_IMAGE_FORMAT_SWIZZLE_1,
+            .w = ZE_IMAGE_FORMAT_SWIZZLE_X},
+        .width = 11,
+        .height = 13,
+        .depth = 17};
 
     const ze_command_queue_desc_t queueDesc = {};
-    const size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
-    void *srcPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
-    void *dstPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
+    constexpr size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
+    uint8_t srcMemory[imageMemSize] = {};
+    uint8_t dstMemory[imageMemSize] = {};
 
     neoDevice->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.blitterOperationsSupported = true;
     ze_result_t returnValue;
@@ -267,12 +273,10 @@ HWTEST2_F(CommandListCreateTests, givenUseCsrImmediateSubmissionEnabledForCopyIm
     CmdListMemoryCopyParams copyParams = {};
     returnValue = commandList0->appendImageCopy(imageHWDst->toHandle(), imageHWSrc->toHandle(), nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
-    returnValue = commandList0->appendImageCopyFromMemory(imageHWDst->toHandle(), srcPtr, nullptr, nullptr, 0, nullptr, copyParams);
+    returnValue = commandList0->appendImageCopyFromMemory(imageHWDst->toHandle(), srcMemory, nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
-    returnValue = commandList0->appendImageCopyToMemory(dstPtr, imageHWSrc->toHandle(), nullptr, nullptr, 0, nullptr, copyParams);
+    returnValue = commandList0->appendImageCopyToMemory(dstMemory, imageHWSrc->toHandle(), nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
-    alignedFree(srcPtr);
-    alignedFree(dstPtr);
 }
 
 HWTEST_F(CommandListCreateTests, givenUseCsrImmediateSubmissionEnabledForCopyImmediateCommandListThenAppendMemoryCopyRegionReturnsSuccess) {
@@ -308,7 +312,7 @@ using CommandListImmediateFlushTaskComputeTests = Test<CommandListImmediateFlush
 
 HWTEST_F(CommandListImmediateFlushTaskComputeTests, givenUseCsrImmediateSubmissionDisabledForImmediateCommandListForAppendLaunchKernelThenSuccessIsReturned) {
     Mock<Module> module(device, nullptr, ModuleType::user);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = &module;
 
     ze_command_queue_desc_t queueDesc = {};
@@ -1451,6 +1455,16 @@ HWTEST2_F(CommandListScratchPatchGlobalStatelessHeapsStateInitTest,
 }
 
 HWTEST2_F(CommandListScratchPatchGlobalStatelessHeapsStateInitTest,
+          givenHeaplessWithScratchPatchEnabledAndPatchPreambleWhenExecutingRegularCmdListWithScratchAlreadyPatchedThenNoPatchPreambleSpaceIsUsedForScratch, IsAtLeastXe3pCore) {
+    testScratchPatchPreambleSpaceOnlyWhenPatching<FamilyType>();
+}
+
+HWTEST2_F(CommandListScratchPatchPrivateHeapsStateInitTest,
+          givenHeaplessWithScratchPatchEnabledAndPatchPreambleWhenExecutingRegularCmdListWithScratchAlreadyPatchedThenNoPatchPreambleSpaceIsUsedForScratch, IsAtLeastXe3pCore) {
+    testScratchPatchPreambleSpaceOnlyWhenPatching<FamilyType>();
+}
+
+HWTEST2_F(CommandListScratchPatchGlobalStatelessHeapsStateInitTest,
           givenHeaplessWithScratchPatchEnabledOnRegularCmdListWhenAppendingAndExecutingKernelWithBiggerScratchSlot1ThenNewCorrectAddressPatched, IsAtLeastXe3pCore) {
     testScratchGrowingPatching<FamilyType>();
 }
@@ -1825,7 +1839,7 @@ HWTEST_F(ImmediateCommandListTest,
          givenImmediateCmdListWhenAppendingRegularCmdListWithPrintfKernelThenPrintfIsCalledAfterSynchronization) {
     ze_result_t returnValue;
 
-    auto kernel = new Mock<KernelImp>{};
+    auto kernel = new Mock<KernelImp>(device->getNEODevice()->getGmmHelper());
     kernel->setModule(module.get());
     kernel->descriptor.kernelAttributes.flags.usesPrintf = true;
     kernel->createPrintfBuffer();
@@ -1949,6 +1963,23 @@ HWCMDTEST_F(IGFX_XE_HP_CORE,
     EXPECT_EQ(expectedReturnAddress, chainBackBbStartCmd->getBatchBufferStartAddress());
 }
 
+HWCMDTEST_F(IGFX_XE_HP_CORE,
+            ImmediateCommandListTest,
+            givenImmediateQueueNotPatchingPreambleWhenEstimatingAppendOfRegularCommandListWithPatchPreambleEnabledThenPatchPreambleSizeIsAdded) {
+    ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->close());
+    auto immediateCmdList = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(static_cast<L0::CommandList *>(commandListImmediate.get()));
+    ASSERT_FALSE(immediateCmdList->cmdQImmediate->getPatchingPreamble());
+
+    auto commandListHandle = commandList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+
+    commandList->setupPatchPreambleEnabled(false);
+    EXPECT_EQ(0u, immediateCmdList->estimateAdditionalSizeAppendRegularCommandLists(1, &commandListHandle, internalOptions));
+
+    commandList->setupPatchPreambleEnabled(true);
+    EXPECT_NE(0u, immediateCmdList->estimateAdditionalSizeAppendRegularCommandLists(1, &commandListHandle, internalOptions));
+}
+
 HWTEST_F(CommandListCreateTests, givenRegularOutOfOrderCommandListWhenGettingInOrderPropertiesThenReturnZeros) {
     ze_result_t returnValue;
     std::unique_ptr<L0::CommandList> commandList(CommandList::create(device, NEO::EngineGroupType::compute, 0u, returnValue, false));
@@ -1957,7 +1988,8 @@ HWTEST_F(CommandListCreateTests, givenRegularOutOfOrderCommandListWhenGettingInO
     EXPECT_EQ(0u, commandList->getInOrderExecDeviceRequiredSize());
     EXPECT_EQ(0u, commandList->getInOrderExecDeviceGpuAddress());
     EXPECT_EQ(0u, commandList->getInOrderExecHostRequiredSize());
-    EXPECT_EQ(0u, commandList->getInOrderExecHostGpuAddress());
+    EXPECT_EQ(0u, commandList->getInOrderExecHostSlotRequiredSize());
+    EXPECT_EQ(0u, commandList->getInOrderExecHostGpuAddress(0));
 }
 
 HWTEST_F(CommandListCreateTests, givenCooperativeDescriptorWhenCloneAppendKernelIsCalledThenClonedValueDesciriptorIsAvailable) {
@@ -1973,6 +2005,113 @@ HWTEST_F(CommandListCreateTests, givenCooperativeDescriptorWhenCloneAppendKernel
     EXPECT_EQ(cooperativeDesc.isCooperative, cloneExt->isCooperative);
 
     CommandList::freeClonedAppendKernelExtensions(outExtPtr);
+}
+
+HWTEST_F(CommandListCreateTests, givenGraphNodeDescriptorWhenCloneAppendKernelIsCalledThenClonedDescriptorIsAvailable) {
+    ze_graph_node_handle_t nodeHandle = nullptr;
+    ze_graph_node_exp_desc_t graphNodeDesc{ZE_STRUCTURE_TYPE_GRAPH_NODE_EXP_DESC};
+    graphNodeDesc.flags = ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT;
+    graphNodeDesc.phNodeHandle = &nodeHandle;
+
+    void *outExtPtr = nullptr;
+    auto result = CommandList::cloneAppendKernelExtensions(reinterpret_cast<ze_base_desc_t *>(&graphNodeDesc), outExtPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    ASSERT_NE(nullptr, outExtPtr);
+
+    auto cloneExt = reinterpret_cast<ze_graph_node_exp_desc_t *>(outExtPtr);
+    EXPECT_NE(&graphNodeDesc, cloneExt);
+    EXPECT_EQ(graphNodeDesc.stype, cloneExt->stype);
+    EXPECT_EQ(graphNodeDesc.flags, cloneExt->flags);
+    EXPECT_EQ(graphNodeDesc.phNodeHandle, cloneExt->phNodeHandle);
+    EXPECT_EQ(nullptr, cloneExt->pNext);
+
+    CommandList::freeClonedAppendKernelExtensions(outExtPtr);
+}
+
+HWTEST_F(CommandListCreateTests, givenMutableKernelDataDescriptorWhenCloneAppendKernelIsCalledThenClonedDescriptorIsAvailable) {
+    ze_kernel_handle_t kernelGroup[2] = {};
+    ze_mutable_kernel_data_exp_desc_t mutableKernelDataDesc{ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_DATA_EXP_DESC};
+    mutableKernelDataDesc.numKernels = 2;
+    mutableKernelDataDesc.phKernelGroup = kernelGroup;
+
+    void *outExtPtr = nullptr;
+    auto result = CommandList::cloneAppendKernelExtensions(reinterpret_cast<ze_base_desc_t *>(&mutableKernelDataDesc), outExtPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    ASSERT_NE(nullptr, outExtPtr);
+
+    auto cloneExt = reinterpret_cast<ze_mutable_kernel_data_exp_desc_t *>(outExtPtr);
+    EXPECT_NE(&mutableKernelDataDesc, cloneExt);
+    EXPECT_EQ(mutableKernelDataDesc.stype, cloneExt->stype);
+    EXPECT_EQ(mutableKernelDataDesc.numKernels, cloneExt->numKernels);
+    EXPECT_EQ(mutableKernelDataDesc.phKernelGroup, cloneExt->phKernelGroup);
+    EXPECT_EQ(nullptr, cloneExt->pNext);
+
+    CommandList::freeClonedAppendKernelExtensions(outExtPtr);
+}
+
+HWTEST_F(CommandListCreateTests, givenGraphNodeDescChainedWithMutableKernelDataDescWhenCloneIsCalledThenValuesAndOrderClonedDescriptorsAreCorrect) {
+    ze_kernel_handle_t kernelGroup[2] = {};
+    ze_mutable_kernel_data_exp_desc_t mutableKernelDataDesc{ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_DATA_EXP_DESC};
+    mutableKernelDataDesc.numKernels = 2;
+    mutableKernelDataDesc.phKernelGroup = kernelGroup;
+
+    ze_graph_node_handle_t nodeHandle = nullptr;
+    ze_graph_node_exp_desc_t graphNodeDesc{ZE_STRUCTURE_TYPE_GRAPH_NODE_EXP_DESC};
+    graphNodeDesc.flags = ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT |
+                          ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION;
+    graphNodeDesc.phNodeHandle = &nodeHandle;
+    graphNodeDesc.pNext = &mutableKernelDataDesc;
+
+    void *outExtPtr = nullptr;
+    auto result = CommandList::cloneAppendKernelExtensions(reinterpret_cast<ze_base_desc_t *>(&graphNodeDesc), outExtPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    ASSERT_NE(nullptr, outExtPtr);
+
+    auto cloneGraphNodeDesc = reinterpret_cast<const ze_graph_node_exp_desc_t *>(outExtPtr);
+    EXPECT_NE(&graphNodeDesc, cloneGraphNodeDesc);
+    EXPECT_EQ(graphNodeDesc.stype, cloneGraphNodeDesc->stype);
+    EXPECT_EQ(graphNodeDesc.flags, cloneGraphNodeDesc->flags);
+    EXPECT_EQ(graphNodeDesc.phNodeHandle, cloneGraphNodeDesc->phNodeHandle);
+    ASSERT_NE(nullptr, cloneGraphNodeDesc->pNext);
+
+    auto cloneMutableKernelDataDesc = reinterpret_cast<const ze_mutable_kernel_data_exp_desc_t *>(cloneGraphNodeDesc->pNext);
+    EXPECT_NE(&mutableKernelDataDesc, cloneMutableKernelDataDesc);
+    EXPECT_EQ(mutableKernelDataDesc.stype, cloneMutableKernelDataDesc->stype);
+    EXPECT_EQ(mutableKernelDataDesc.numKernels, cloneMutableKernelDataDesc->numKernels);
+    EXPECT_EQ(mutableKernelDataDesc.phKernelGroup, cloneMutableKernelDataDesc->phKernelGroup);
+    EXPECT_EQ(nullptr, cloneMutableKernelDataDesc->pNext);
+
+    CommandList::freeClonedAppendKernelExtensions(outExtPtr);
+}
+
+HWTEST_F(CommandListCreateTests, givenGraphNodeDescriptorWhenObtainingLaunchParamsThenIsGraphNodePresentIsSet) {
+    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
+    commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    ze_graph_node_exp_desc_t graphNodeDesc{ZE_STRUCTURE_TYPE_GRAPH_NODE_EXP_DESC};
+    L0::CmdListKernelLaunchParams launchParams = {};
+    EXPECT_FALSE(launchParams.isGraphNodePresent);
+
+    auto result = commandList->obtainLaunchParamsFromExtensions(reinterpret_cast<ze_base_desc_t *>(&graphNodeDesc), launchParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_TRUE(launchParams.isGraphNodePresent);
+}
+
+HWTEST_F(CommandListCreateTests, givenMutableKernelDataDescriptorAloneOrChainedAfterGraphNodeDescriptorWhenObtainingLaunchParamsThenSuccessIsReturned) {
+    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
+    commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    ze_mutable_kernel_data_exp_desc_t mutableKernelDataDesc{ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_DATA_EXP_DESC};
+
+    L0::CmdListKernelLaunchParams launchParams = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->obtainLaunchParamsFromExtensions(reinterpret_cast<ze_base_desc_t *>(&mutableKernelDataDesc), launchParams));
+    EXPECT_FALSE(launchParams.isGraphNodePresent);
+
+    ze_graph_node_exp_desc_t graphNodeDesc{ZE_STRUCTURE_TYPE_GRAPH_NODE_EXP_DESC};
+    graphNodeDesc.pNext = &mutableKernelDataDesc;
+    L0::CmdListKernelLaunchParams chainedLaunchParams = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->obtainLaunchParamsFromExtensions(reinterpret_cast<ze_base_desc_t *>(&graphNodeDesc), chainedLaunchParams));
+    EXPECT_TRUE(chainedLaunchParams.isGraphNodePresent);
 }
 
 HWTEST_F(CommandListCreateTests, givenUnsupportedDescriptorWhenCloneAppendKernelIsCalledThenErrorIsReturned) {

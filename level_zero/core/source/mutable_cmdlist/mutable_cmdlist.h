@@ -9,6 +9,7 @@
 #include "level_zero/core/source/cmdlist/cmdlist_signal_event_parameters.h"
 #include "level_zero/core/source/helpers/api_handle_helper.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_interface_types.h"
+#include "level_zero/driver_experimental/zex_graph.h"
 #include <level_zero/ze_api.h>
 
 namespace NEO {
@@ -206,20 +207,27 @@ struct MutableCommandList {
 
     virtual ze_result_t getNextCommandId(const ze_mutable_command_id_ext_desc_t *desc, uint32_t numKernels, ze_kernel_handle_t *phKernels, uint64_t *pCommandId) = 0;
     virtual ze_result_t getNextCommandId(const ze_mutable_command_id_exp_desc_t *desc, uint32_t numKernels, ze_kernel_handle_t *phKernels, uint64_t *pCommandId) = 0;
+    virtual ze_result_t getNextCommandIdForGraphNode(ze_mutable_graph_node_exp_flags_t flags, uint32_t numKernels, ze_kernel_handle_t *phKernels, uint64_t *pCommandId) = 0;
     virtual ze_result_t updateMutableCommands(const ze_mutable_commands_ext_desc_t *desc) = 0;
+    virtual ze_result_t updateMutableCommands(const ze_mutable_commands_exp_desc_t *desc) = 0;
+    virtual ze_result_t updateMutableCommandForGraphNode(uint64_t commandId, ze_mutable_graph_node_exp_flags_t flags, const void *pUpdateDesc) = 0;
     virtual ze_result_t updateMutableCommandSignalEvent(uint64_t commandId, ze_event_handle_t signalEvent) = 0;
     virtual ze_result_t updateMutableCommandWaitEvents(uint64_t commandId, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents) = 0;
     virtual ze_result_t updateMutableCommandKernels(uint32_t numKernels, uint64_t *pCommandId, ze_kernel_handle_t *phKernels) = 0;
+    virtual auto applyGraphNodeMutation(const KernelArgumentMutationDescriptor &mutation) -> ze_result_t = 0;
+    virtual auto applyGraphNodeMutation(const GroupCountMutationDescriptor &mutation) -> ze_result_t = 0;
+    virtual auto applyGraphNodeMutation(const GroupSizeMutationDescriptor &mutation) -> ze_result_t = 0;
+    virtual auto applyGraphNodeMutation(const GlobalOffsetMutationDescriptor &mutation) -> ze_result_t = 0;
 
-    virtual void removeFromResidencyContainer(NEO::GraphicsAllocation *allocation, bool redirectToCopyOffload) = 0;
-    virtual void addToResidencyContainer(NEO::GraphicsAllocation *allocation, bool redirectToCopyOffload) = 0;
+    virtual void removeFromResidencyContainer(NEO::GraphicsAllocation *allocation, CommandList *copyOffloadSubCmdList) = 0;
+    virtual void addToResidencyContainer(NEO::GraphicsAllocation *allocation, CommandList *copyOffloadSubCmdList) = 0;
     virtual void processResidencyContainer(bool baseCmdListClosed) = 0;
 
     virtual void setBufferSurfaceState(void *address, NEO::GraphicsAllocation *alloc, Variable *variable) = 0;
 
     virtual MutableComputeWalker *getCommandWalker(size_t offsetToWalkerCommand, uint16_t indirectOffset, uint16_t scratchOffset) = 0;
 
-    virtual void switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, Event *newEvent, bool apiRequiredExternalGraphEvent) = 0;
+    virtual void switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, uint32_t inOrderHostCounterSlot, Event *newEvent, bool apiRequiredExternalGraphEvent) = 0;
 
     virtual bool isCbEventBoundToCmdList(Event *event) const = 0;
     virtual NEO::GraphicsAllocation *getDeviceCounterAllocForResidency(NEO::GraphicsAllocation *counterDeviceAlloc) = 0;
@@ -234,7 +242,7 @@ struct MutableCommandList {
     virtual void fillCmdListNoopPatchData(size_t noopPatchIndex, void *&cpuPtr, size_t &patchSize, size_t &offset, uint64_t &gpuAddress) = 0;
     virtual void disableAddressNoopPatch(size_t noopPatchIndex) = 0;
     virtual void addVariableToCommitList(Variable *variable) = 0;
-    virtual void addAsyncMutationElement(uint64_t gpuDestination, void *hostSource, size_t size, bool redirectToCopyOffload) = 0;
+    virtual void addAsyncMutationElement(uint64_t gpuDestination, void *hostSource, size_t size, CommandList *copyOffloadSubCmdList) = 0;
 
     virtual void toggleCommandListUpdated() = 0;
 };

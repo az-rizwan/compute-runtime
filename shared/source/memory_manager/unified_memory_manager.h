@@ -54,9 +54,11 @@ struct SvmAllocationData : NEO::NonCopyableAndNonMovableClass {
         this->allocId = svmAllocData.allocId;
         this->pageSizeForAlignment = svmAllocData.pageSizeForAlignment;
         this->isImportedAllocation = svmAllocData.isImportedAllocation;
+        this->remoteReadDenied = svmAllocData.remoteReadDenied;
         this->isExportedAllocation = svmAllocData.isExportedAllocation.load();
         this->isInternalAllocation = svmAllocData.isInternalAllocation;
         this->isExternalMemmapAllocation = svmAllocData.isExternalMemmapAllocation;
+        this->isAtomicAccessSet = svmAllocData.isAtomicAccessSet;
         for (auto allocation : svmAllocData.gpuAllocations.getGraphicsAllocations()) {
             if (allocation) {
                 this->gpuAllocations.addAllocation(allocation);
@@ -80,8 +82,10 @@ struct SvmAllocationData : NEO::NonCopyableAndNonMovableClass {
     MemoryProperties allocationFlagsProperty;
     Device *device = nullptr;
     bool isImportedAllocation = false;
+    bool remoteReadDenied = false;
     std::atomic<bool> isExportedAllocation = false;
     bool isExternalMemmapAllocation = false;
+    bool isAtomicAccessSet = false;
     std::vector<MemFreeCallback> memFreeCallbacks;
     void setAllocId(uint32_t id) {
         allocId = id;
@@ -225,6 +229,7 @@ class SVMAllocsManager {
     void cleanupUSMAllocCaches();
     MOCKABLE_VIRTUAL void trimUSMAllocCaches();
     void trimUSMDeviceAllocCache();
+    void trimUSMDeviceAllocCacheOfRootDevice(uint32_t rootDeviceIndex);
     void trimUSMHostAllocCache();
     void trimUSMSharedAllocCache();
     void insertSVMAlloc(const SvmAllocationData &svmData);
@@ -235,7 +240,10 @@ class SVMAllocsManager {
     size_t getNumAllocs() const { return svmAllocs.getNumAllocs(); }
     size_t getNumClaimableDeferFreeAllocs() { return this->getDeferFreeAllocCounts().claimable; }
     MOCKABLE_VIRTUAL size_t getNumDeferFreeAllocs() { return this->getDeferFreeAllocCounts().outstanding(); }
+    size_t getNumInFlightDeferFreeAllocs() const { return deferFreeInFlight.load(); }
+    size_t getRecycledDeviceMemorySize(const Device &device);
     SortedVectorBasedAllocationTracker *getSVMAllocs() { return &svmAllocs; }
+    MemoryManager *getMemoryManager() const { return this->memoryManager; }
 
     MOCKABLE_VIRTUAL void insertSvmMapOperation(void *regionSvmPtr, size_t regionSize, void *baseSvmPtr, size_t offset, bool readOnlyMap);
     void removeSvmMapOperation(const void *regionSvmPtr);
@@ -251,7 +259,7 @@ class SVMAllocsManager {
     std::atomic<uint32_t> maxLatestResidentObjectId = 0;
     bool isAllocIdScannedForIndirectAccess(uint32_t allocId) const { return allocId <= maxLatestResidentObjectId.load(); }
     MOCKABLE_VIRTUAL void makeIndirectAllocationsResident(CommandStreamReceiver &commandStreamReceiver, TaskCountType taskCount);
-    void prepareIndirectAllocationForDestruction(SvmAllocationData *allocationData, bool isNonBlockingFree);
+    void prepareIndirectAllocationForDestruction(SvmAllocationData *allocationData, bool isOwnTaskCountFinal);
     bool sharedSystemMemAdvise(Device &callingDevice, Device &targetDevice, MemAdvise memAdviseOp, const void *ptr, const size_t size);
     MOCKABLE_VIRTUAL void prefetchMemory(Device &device, CommandStreamReceiver &commandStreamReceiver, const void *ptr, const size_t size);
     void prefetchSVMAllocs(Device &device, CommandStreamReceiver &commandStreamReceiver);
@@ -267,7 +275,6 @@ class SVMAllocsManager {
     NonGpuDomainAllocsContainer nonGpuDomainAllocs;
 
     void initUsmAllocationsCaches(Device &device);
-    void initUsmAllocationsCaches(Device &device, bool enabledByDefault);
 
     bool submitIndirectAllocationsAsPack(CommandStreamReceiver &csr);
 

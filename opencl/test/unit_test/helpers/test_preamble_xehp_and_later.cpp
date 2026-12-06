@@ -10,6 +10,7 @@
 #include "shared/source/gen_common/reg_configs_common.h"
 #include "shared/source/gmm_helper/client_context/gmm_client_context.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/source/helpers/state_base_address.h"
 #include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/memory_manager/memory_manager.h"
@@ -18,6 +19,7 @@
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_release_helper.h"
+#include "shared/test/common/test_macros/hw_test.h"
 
 #include "opencl/source/helpers/hardware_commands_helper.h"
 #include "opencl/source/mem_obj/buffer.h"
@@ -244,14 +246,16 @@ HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, whenFlushCalledThenStateBaseA
     ASSERT_NE(nullptr, hwParserCsr.cmdStateBaseAddress);
     auto stateBaseAddress = static_cast<STATE_BASE_ADDRESS *>(hwParserCsr.cmdStateBaseAddress);
     auto expectedMocsForStateless = gmmHelper->getL1EnabledMOCS();
-    auto expectedMocsForHeap = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER);
+    auto expectedMocsForHeap = gmmHelper->getL3EnabledMOCS();
 
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getSurfaceStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getDynamicStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getGeneralStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getInstructionMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSurfaceStateMemoryObjectControlState());
-    EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState());
+    if constexpr (requires { stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState(); }) {
+        EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState());
+    }
     EXPECT_EQ(expectedMocsForStateless, stateBaseAddress->getStatelessDataPortAccessMemoryObjectControlState());
 }
 
@@ -271,14 +275,16 @@ HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, whenFlushCalledThenStateBaseA
     hwParserCsr.findHardwareCommands<FamilyType>();
     ASSERT_NE(nullptr, hwParserCsr.cmdStateBaseAddress);
     auto stateBaseAddress = static_cast<STATE_BASE_ADDRESS *>(hwParserCsr.cmdStateBaseAddress);
-    auto expectedMocsForHeap = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER_CACHELINE_MISALIGNED);
+    auto expectedMocsForHeap = gmmHelper->getUncachedMOCS();
 
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getSurfaceStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getDynamicStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getGeneralStateMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getInstructionMemoryObjectControlState());
     EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSurfaceStateMemoryObjectControlState());
-    EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState());
+    if constexpr (requires { stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState(); }) {
+        EXPECT_EQ(expectedMocsForHeap, stateBaseAddress->getBindlessSamplerStateMemoryObjectControlState());
+    }
 }
 
 HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, givenL3ToL1DebugFlagWhenStatelessMocsIsProgrammedThenItHasL1CachingOn, IsHeapfulRequiredAndAtLeastXeCore) {
@@ -337,7 +343,10 @@ HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, whenFlushingCommandStreamRece
     EXPECT_EQ(bindlessSurfaceSize, stateBaseAddress->getBindlessSurfaceStateSize());
 }
 
-HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, whenFlushingCommandStreamReceiverThenSetBindlessSamplerStateBaseAddressModifyEnable, IsHeapfulRequiredAndAtLeastXeCore) {
+using IsAtLeastXeCoreWithSampler = MatchAll<IsAtLeastXeCore, SupportsSampler>;
+using IsHeapfulRequiredAndAtLeastXeCoreWithSampler = IsHeapfulRequiredAnd<IsAtLeastXeCoreWithSampler>;
+
+HWTEST2_F(XeHpCommandStreamReceiverFlushTaskTests, whenFlushingCommandStreamReceiverThenSetBindlessSamplerStateBaseAddressModifyEnable, IsHeapfulRequiredAndAtLeastXeCoreWithSampler) {
     using STATE_BASE_ADDRESS = typename FamilyType::STATE_BASE_ADDRESS;
     auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
     if (commandStreamReceiver.heaplessModeEnabled) {
@@ -416,7 +425,7 @@ HWTEST2_F(RenderSurfaceStateXeHPAndLaterTests, givenSpecificProductFamilyWhenApp
     args.areMultipleSubDevicesInContext = true;
 
     EncodeSurfaceState<FamilyType>::encodeBuffer(args);
-    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, rssCmd.getCoherencyType());
+    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::COHERENCY_TYPE_SINGLE_GPU_COHERENT, rssCmd.getCoherencyType());
 }
 
 using PipelineSelectTest = ::testing::Test;
@@ -447,7 +456,10 @@ HWTEST2_F(PipelineSelectTest, WhenProgramPipelineSelectThenProperMaskIsSet, IsXe
 
     PreambleHelper<FamilyType>::programPipelineSelect(&pipelineSelectStream, pipelineArgs, rootDeviceEnvironment);
 
-    auto expectedMask = pipelineSelectEnablePipelineSelectMaskBits;
+    uint32_t expectedMask = 0;
+    if constexpr (requires { cmd->getPipelineSelection(); }) {
+        expectedMask = pipelineSelectEnablePipelineSelectMaskBits;
+    }
 
     if (pipelineArgs.systolicPipelineSelectSupport) {
         expectedMask |= pipelineSelectSystolicModeEnableMaskBits;
@@ -460,18 +472,20 @@ HWTEST2_F(PipelineSelectTest, WhenProgramPipelineSelectThenProperMaskIsSet, IsXe
     hwParser.parseCommands<FamilyType>(pipelineSelectStream, 0);
     hwParser.findHardwareCommands<FamilyType>();
 
-    if (MemorySynchronizationCommands<FamilyType>::isBarrierPriorToPipelineSelectWaRequired(rootDeviceEnvironment)) {
-        bool pcWithRenderFlushFound = false;
+    if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+        if (MemorySynchronizationCommands<FamilyType>::isBarrierPriorToPipelineSelectWaRequired(rootDeviceEnvironment)) {
+            bool pcWithRenderFlushFound = false;
 
-        auto itorPipeControl = hwParser.pipeControlList.begin();
-        if (itorPipeControl != hwParser.pipeControlList.end()) {
-            auto pipeControl = reinterpret_cast<PIPE_CONTROL *>(*itorPipeControl);
-            if (pipeControl->getRenderTargetCacheFlushEnable()) {
-                pcWithRenderFlushFound = true;
+            auto itorPipeControl = hwParser.pipeControlList.begin();
+            if (itorPipeControl != hwParser.pipeControlList.end()) {
+                auto pipeControl = reinterpret_cast<PIPE_CONTROL *>(*itorPipeControl);
+                if (pipeControl->getRenderTargetCacheFlushEnable()) {
+                    pcWithRenderFlushFound = true;
+                }
             }
-        }
 
-        EXPECT_TRUE(pcWithRenderFlushFound);
+            EXPECT_TRUE(pcWithRenderFlushFound);
+        }
     }
 }
 

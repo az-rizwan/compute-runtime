@@ -89,11 +89,8 @@ ze_result_t IpSamplingMetricStreamerImp::close() {
     return result;
 }
 
-Event::State IpSamplingMetricStreamerImp::getNotificationState() {
-
-    return ipSamplingSource.getMetricOsInterface()->isNReportsAvailable()
-               ? Event::State::STATE_SIGNALED
-               : Event::State::STATE_INITIAL;
+bool IpSamplingMetricStreamerImp::isNotificationReady() {
+    return ipSamplingSource.getMetricOsInterface()->isNReportsAvailable();
 }
 
 uint32_t IpSamplingMetricStreamerImp::getMaxSupportedReportCount() {
@@ -275,7 +272,7 @@ ze_result_t IpSamplingMetricCalcOpImp::updateCacheForSingleScope(const size_t ra
         auto ipSamplingCalculation = metricSource.ipSamplingCalculation.get();
 
         status = ipSamplingCalculation->updateStallDataMapFromData(rawDataSize, pRawData,
-                                                                   reportDataMap, &dataOverflow);
+                                                                   reportDataMap, &dataOverflow, true);
         if (status != ZE_RESULT_SUCCESS) {
             METRICS_LOG_ERR("%s", "Failed to update stall data map");
             return status;
@@ -616,17 +613,13 @@ ze_result_t MultiDeviceIpSamplingMetricStreamerImp::close() {
     return result;
 }
 
-Event::State MultiDeviceIpSamplingMetricStreamerImp::getNotificationState() {
-
-    Event::State state = Event::State::STATE_INITIAL;
+bool MultiDeviceIpSamplingMetricStreamerImp::isNotificationReady() {
     for (auto &streamer : subDeviceStreamers) {
-        state = streamer->getNotificationState();
-        if (state == Event::State::STATE_SIGNALED) {
-            break;
+        if (streamer->isNotificationReady()) {
+            return true;
         }
     }
-
-    return state;
+    return false;
 }
 
 } // namespace L0

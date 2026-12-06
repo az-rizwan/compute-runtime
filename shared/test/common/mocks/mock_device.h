@@ -39,7 +39,9 @@ inline bool invokeMockQueryPeerAccess(Device &device, const MockQueryPeerAccessF
 struct MockSubDevice : public SubDevice {
     using Device::allEngines;
     using Device::createEngines;
+    using Device::lowPrioritySecondaryEngines;
     using Device::secondaryEngines;
+    using Device::tryGetInternalSecondaryEngine;
     using SubDevice::getDeviceBitfield;
     using SubDevice::getGlobalMemorySize;
     using SubDevice::SubDevice;
@@ -92,6 +94,7 @@ class MockDevice : public RootDevice {
     using Device::initializePeerAccessForDevices;
     using Device::initUsmReuseLimits;
     using Device::isaPoolAllocator;
+    using Device::lowPrioritySecondaryEngines;
     using Device::maxBufferPoolCount;
     using Device::microsecondResolution;
     using Device::preemptionMode;
@@ -207,10 +210,6 @@ class MockDevice : public RootDevice {
         return getGlobalMemorySizeReturn;
     }
 
-    NEO::SipExternalLib *getSipExternalLibInterface() const override {
-        return mockSipLib.has_value() ? mockSipLib.value() : RootDevice::getSipExternalLibInterface();
-    }
-
     EngineControl *getSecondaryEngineCsr(EngineTypeUsage engineTypeUsage, std::optional<uint32_t> priorityLevel) override;
     bool isDeferredImmediateCmdListEnabled() const override;
     bool areSecondaryEnginesAvailable() const override;
@@ -231,7 +230,6 @@ class MockDevice : public RootDevice {
     uint64_t getGlobalMemorySizeReturn = 0u;
     bool callBaseGetGlobalMemorySize = true;
     bool disableSecondaryEngines = false;
-    std::optional<NEO::SipExternalLib *> mockSipLib;
     MockQueryPeerAccessFunc queryPeerAccessFunc;
 };
 

@@ -8,16 +8,21 @@
 #pragma once
 
 #include "shared/source/sip_external_lib/sip_external_lib.h"
+#include "shared/test/common/mocks/mock_sip.h"
 
 #include <map>
 #include <optional>
 
 class MockSipExternalLib : public NEO::SipExternalLib {
   public:
-    std::vector<char> getSipKernelBinaryRetBinary = {'t', 's', 's', 'a', 'r', 'e', 'a'};
-    std::vector<char> getSipKernelBinaryStateSaveAreaHeader;
+    std::vector<char> getSipKernelBinaryRetBinary = NEO::MockSipKernel::getDummyGenBinary();
+    std::vector<char> getSipKernelBinaryStateSaveAreaHeader = NEO::MockSipData::createStateSaveAreaHeaderV3WithoutHeapless();
     int getSipKernelBinaryRetValue = 0;
+    uint32_t getSipKernelBinaryCalled = 0;
+    std::optional<NEO::SipKernelType> getSipKernelBinaryCapturedType;
     int getSipKernelBinary(NEO::Device &device, NEO::SipKernelType type, std::vector<char> &retBinary, std::vector<char> &stateSaveAreaHeader) override {
+        ++getSipKernelBinaryCalled;
+        getSipKernelBinaryCapturedType = type;
         retBinary = getSipKernelBinaryRetBinary;
         stateSaveAreaHeader = getSipKernelBinaryStateSaveAreaHeader;
         return getSipKernelBinaryRetValue;
@@ -48,13 +53,23 @@ class MockSipExternalLib : public NEO::SipExternalLib {
     }
 
     std::optional<NEO::SipRegisterType> getSipLibRegisterAccessCapturedType;
+    std::vector<NEO::SipRegisterType> getSipLibRegisterAccessQueriedTypes;
+    std::vector<void *> getSipLibRegisterAccessQueriedHandles;
     bool getSipLibRegisterAccessRetValue = true;
+    std::optional<size_t> getSipLibRegisterAccessFailingCall;
     uint32_t getSipLibRegisterAccessCount;
+    std::vector<uint32_t> getSipLibRegisterAccessCountPerCall;
     uint32_t getSipLibRegisterAccessStartOffset;
     bool getSipLibRegisterAccess(void *sipHandle, NEO::SipLibThreadId sipThreadId, NEO::SipRegisterType sipRegisterType, uint32_t *registerCount, uint32_t *registerStartOffset) override {
+        const auto callIndex = getSipLibRegisterAccessQueriedTypes.size();
         getSipLibRegisterAccessCapturedType = sipRegisterType;
+        getSipLibRegisterAccessQueriedTypes.push_back(sipRegisterType);
+        getSipLibRegisterAccessQueriedHandles.push_back(sipHandle);
+        if (getSipLibRegisterAccessFailingCall == callIndex) {
+            return false;
+        }
         if (registerCount) {
-            *registerCount = getSipLibRegisterAccessCount;
+            *registerCount = callIndex < getSipLibRegisterAccessCountPerCall.size() ? getSipLibRegisterAccessCountPerCall[callIndex] : getSipLibRegisterAccessCount;
         }
         if (registerStartOffset) {
             *registerStartOffset = getSipLibRegisterAccessStartOffset;
@@ -78,5 +93,25 @@ class MockSipExternalLib : public NEO::SipExternalLib {
             *startOffset = getBarrierStartOffsetResult;
         }
         return getBarrierStartOffsetRetValue;
+    }
+
+    bool openSipSessionRetValue = true;
+    void *openSipSessionHandle = reinterpret_cast<void *>(0x1000);
+    NEO::SipReadMemoryFn openSipSessionCapturedReadMemory = nullptr;
+    NEO::SipWriteMemoryFn openSipSessionCapturedWriteMemory = nullptr;
+    void *openSipSessionCapturedUserArg = nullptr;
+    bool openSipSession(void **sipHandle, NEO::SipReadMemoryFn readMemory, NEO::SipWriteMemoryFn writeMemory, void *userArg) override {
+        openSipSessionCapturedReadMemory = readMemory;
+        openSipSessionCapturedWriteMemory = writeMemory;
+        openSipSessionCapturedUserArg = userArg;
+        if (openSipSessionRetValue) {
+            *sipHandle = openSipSessionHandle;
+        }
+        return openSipSessionRetValue;
+    }
+
+    std::vector<void *> closedSipHandles;
+    void closeSipSession(void *sipHandle) override {
+        closedSipHandles.push_back(sipHandle);
     }
 };

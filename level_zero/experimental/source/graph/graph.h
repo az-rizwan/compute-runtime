@@ -7,20 +7,25 @@
 
 #pragma once
 
+#include "shared/source/command_stream/task_count_helper.h"
 #include "shared/source/utilities/mem_lifetime.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 #include "shared/source/utilities/stackvec.h"
 
 #include "level_zero/core/source/cmdqueue/counters_cross_sync_definitions.h"
+#include "level_zero/driver_experimental/zex_graph.h"
 #include "level_zero/driver_experimental/zex_visit.h"
 #include "level_zero/experimental/source/graph/graph_captured_apis.h"
 #include "level_zero/ze_api.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -33,9 +38,13 @@ static_assert(IsCompliantWithDdiHandlesExt<_ze_graph_handle_t>);
 struct _ze_executable_graph_handle_t : BaseHandle {};
 static_assert(IsCompliantWithDdiHandlesExt<_ze_executable_graph_handle_t>);
 
+struct _ze_graph_node_handle_t : BaseHandle {};
+static_assert(IsCompliantWithDdiHandlesExt<_ze_graph_node_handle_t>);
+
 typedef void(ZE_CALLBACK *zex_mem_graph_free_callback_fn_t)(void *pUserData);
 
 namespace NEO {
+class CommandStreamReceiver;
 class TagNodeBase;
 } // namespace NEO
 
@@ -227,19 +236,240 @@ struct RecordedApiCommands {
     bool brokenCapture = false;
 };
 
+struct GraphNode : _ze_graph_node_handle_t {
+    using CurrentKernelArguments = StackVec<KernelArgumentValue, decltype(NEO::KernelDescriptor::PayloadMappings::explicitArgs)::onStackCaps>;
+
+    GraphNode(ze_graph_node_exp_type_t type, ze_mutable_graph_node_exp_flags_t flags)
+        : flags(flags),
+          type(type) {
+        this->kernelEntries.emplace_back();
+    }
+
+    static GraphNode *fromHandle(ze_graph_node_handle_t handle) {
+        return static_cast<GraphNode *>(handle);
+    }
+    inline ze_graph_node_handle_t toHandle() { return this; }
+
+    auto setIndex(uint32_t index) -> void {
+        this->index = index;
+    }
+
+    auto getIndex() const -> uint32_t {
+        return this->index;
+    }
+
+    auto getProperties(ze_graph_node_exp_properties_t *pProperties) const -> ze_result_t {
+        pProperties->type = this->type;
+        pProperties->flags = this->flags;
+        return ZE_RESULT_SUCCESS;
+    }
+
+    auto getType() const -> ze_graph_node_exp_type_t {
+        return this->type;
+    }
+
+    auto getFlags() const -> ze_mutable_graph_node_exp_flags_t {
+        return this->flags;
+    }
+
+    auto getEffectiveFlags() const -> ze_mutable_graph_node_exp_flags_t {
+        return resolveGraphNodeFlags(this->flags);
+    }
+
+    auto setGroupCounts(ze_group_count_t *groupCounts) -> void {
+        this->getCurrentKernelEntry().groupCounts = groupCounts;
+    }
+
+    auto getGroupCounts() const -> ze_group_count_t * {
+        return this->getCurrentKernelEntry().groupCounts;
+    }
+
+    auto updateGroupCount(const ze_group_count_t &groupCount) -> void {
+        *this->getCurrentGroupCountStorage() = groupCount;
+    }
+
+    auto getCurrentGroupCount() const -> ze_group_count_t {
+        return *this->getCurrentGroupCountStorage();
+    }
+
+    auto updateGroupSize(const ze_group_size_t &groupSize) -> ze_result_t {
+        auto &entry = this->getCurrentKernelEntry();
+        // WithArguments, appended kernel: the closure keeps the group size.
+        if (nullptr != entry.groupSizes) {
+            *entry.groupSizes = groupSize;
+            return ZE_RESULT_SUCCESS;
+        }
+        // WithArguments, other kernel of the group: the node keeps the group size.
+        if (entry.groupSize.has_value()) {
+            entry.groupSize = groupSize;
+            return ZE_RESULT_SUCCESS;
+        }
+        // WithParameters, any kernel: the append takes the group size from the kernel clone.
+        UNRECOVERABLE_IF(nullptr == entry.kernel);
+        return entry.kernel->setGroupSize(groupSize.groupSizeX, groupSize.groupSizeY, groupSize.groupSizeZ);
+    }
+
+    auto getCurrentGroupSize() const -> ze_group_size_t {
+        const auto &entry = this->getCurrentKernelEntry();
+        // WithArguments, appended kernel: the closure keeps the group size.
+        if (nullptr != entry.groupSizes) {
+            return *entry.groupSizes;
+        }
+        // WithArguments, other kernel of the group: the node keeps the group size.
+        if (entry.groupSize.has_value()) {
+            return *entry.groupSize;
+        }
+        // WithParameters, any kernel: the append takes the group size from the kernel clone.
+        UNRECOVERABLE_IF(nullptr == entry.kernel);
+        const auto kernelGroupSize = entry.kernel->getGroupSize();
+        return {kernelGroupSize[0], kernelGroupSize[1], kernelGroupSize[2]};
+    }
+
+    auto setGroupSizes(ze_group_size_t *groupSizes) -> void {
+        this->getCurrentKernelEntry().groupSizes = groupSizes;
+    }
+
+    auto getGroupSizes() const -> ze_group_size_t * {
+        return this->getCurrentKernelEntry().groupSizes;
+    }
+
+    auto setKernel(KernelImp *kernel) -> void {
+        this->getCurrentKernelEntry().kernel = kernel;
+    }
+
+    auto setUserKernel(ze_kernel_handle_t userKernel) -> void {
+        this->getCurrentKernelEntry().userKernel = userKernel;
+    }
+
+    auto getKernel() const -> KernelImp * {
+        return this->getCurrentKernelEntry().kernel;
+    }
+
+    auto reserveKernelEntries(size_t count) -> void {
+        this->kernelEntries.reserve(count);
+    }
+
+    auto addKernelEntry(ze_kernel_handle_t userKernel, const ze_group_count_t &groupCount) -> void;
+
+    auto getMutableKernelGroupNumKernels() const -> uint32_t {
+        if (0u == (this->getEffectiveFlags() & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION)) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(this->kernelEntries.size());
+    }
+
+    auto getMutableKernelGroupKernel(uint32_t entryIndex) const -> ze_kernel_handle_t {
+        UNRECOVERABLE_IF(entryIndex >= this->kernelEntries.size());
+        return this->kernelEntries[entryIndex].userKernel;
+    }
+
+    auto getKernelEntryClones() const -> std::vector<ze_kernel_handle_t>;
+
+    auto setArgumentsId(ClosureExternalStorage::KernelArgumentsId argumentsId) -> void {
+        this->getCurrentKernelEntry().argumentsId = argumentsId;
+    }
+
+    auto setExternalStorage(ClosureExternalStorage *externalStorage) -> void {
+        this->externalStorage = externalStorage;
+    }
+
+    auto initializeGroupKernelEntriesWithArguments() -> void;
+
+    auto updateKernelArgument(const ClosureExternalStorage::KernelArguments &storedKernelArguments, const void *argValue, size_t argSize, uint32_t argIndex) -> ze_result_t;
+
+    auto getStoredKernelArguments() const -> ClosureExternalStorage::KernelArguments {
+        const auto &entry = this->getCurrentKernelEntry();
+        if (ClosureExternalStorage::invalidKernelArgumentsId == entry.argumentsId) {
+            return {};
+        }
+        UNRECOVERABLE_IF(nullptr == entry.kernel);
+        UNRECOVERABLE_IF(nullptr == this->externalStorage);
+        const auto &explicitArgs = entry.kernel->getKernelDescriptor().payloadMappings.explicitArgs;
+        return this->externalStorage->getKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), entry.argumentsId);
+    }
+
+    auto getCurrentKernelArguments() -> CurrentKernelArguments;
+
+    auto updateGlobalOffset(uint32_t offsetX, uint32_t offsetY, uint32_t offsetZ) -> ze_result_t {
+        const auto &entry = this->getCurrentKernelEntry();
+        UNRECOVERABLE_IF(nullptr == entry.kernel);
+        return entry.kernel->setGlobalOffsetExp(offsetX, offsetY, offsetZ);
+    }
+
+    auto getCurrentGlobalOffset() const -> std::span<const uint32_t, 3> {
+        const auto &entry = this->getCurrentKernelEntry();
+        UNRECOVERABLE_IF(nullptr == entry.kernel);
+        return std::span<const uint32_t, 3>{entry.kernel->getGlobalOffsets(), 3U};
+    }
+
+  protected:
+    static constexpr uint32_t appendedKernelEntryIndex = 0u;
+
+    struct KernelEntry {
+        ze_kernel_handle_t userKernel = nullptr;
+        KernelImp *kernel = nullptr;
+        std::unique_ptr<KernelImp> ownedKernel;
+        ClosureExternalStorage::KernelArgumentsId argumentsId = ClosureExternalStorage::invalidKernelArgumentsId;
+        ze_group_count_t *groupCounts = nullptr;
+        ze_group_count_t groupCount = {};
+        // Appended kernel of a WithArguments node: points to the group size that the closure passes to the append.
+        ze_group_size_t *groupSizes = nullptr;
+        // Other kernel of the group of a WithArguments node: the node keeps the group size until this kernel is appended.
+        std::optional<ze_group_size_t> groupSize;
+        std::vector<std::vector<uint8_t>> immediateValueBuffers;
+    };
+
+    auto getCurrentKernelEntry() -> KernelEntry & {
+        return this->kernelEntries[this->currentKernelEntryIndex];
+    }
+
+    auto getCurrentKernelEntry() const -> const KernelEntry & {
+        return this->kernelEntries[this->currentKernelEntryIndex];
+    }
+
+    auto getCurrentGroupCountStorage() -> ze_group_count_t * {
+        return const_cast<ze_group_count_t *>(std::as_const(*this).getCurrentGroupCountStorage());
+    }
+
+    auto getCurrentGroupCountStorage() const -> const ze_group_count_t * {
+        const auto &entry = this->getCurrentKernelEntry();
+        if (appendedKernelEntryIndex == this->currentKernelEntryIndex) {
+            UNRECOVERABLE_IF(nullptr == entry.groupCounts);
+            return entry.groupCounts;
+        }
+        return &entry.groupCount;
+    }
+
+    ze_mutable_graph_node_exp_flags_t flags;
+    ze_graph_node_exp_type_t type;
+    uint32_t index = 0u;
+    ClosureExternalStorage *externalStorage = nullptr;
+    std::vector<KernelEntry> kernelEntries;
+    uint32_t currentKernelEntryIndex = 0u;
+};
+
+using GraphNodesContainer = std::vector<std::unique_ptr<GraphNode>>;
+
 struct Graph : _ze_graph_handle_t {
-    Graph(L0::Context *ctx, bool preallocated, WeaklyShared<OrderedCommandsRegistry> &&orderedCommandsRegistry)
+    Graph(L0::Context *ctx, bool preallocated, bool mutableGraph, WeaklyShared<OrderedCommandsRegistry> &&orderedCommandsRegistry, WeaklyShared<GraphNodesContainer> &&graphNodesContainer)
         : ctx(ctx),
           orderedCommands(std::move(orderedCommandsRegistry)),
-          preallocated(preallocated) {
+          graphNodes(std::move(graphNodesContainer)),
+          preallocated(preallocated),
+          mutableGraph(mutableGraph) {
         if (orderedCommands.empty()) {
             orderedCommands = WeaklyShared<OrderedCommandsRegistry>(new OrderedCommandsRegistry);
+            graphNodes = WeaklyShared<GraphNodesContainer>(new GraphNodesContainer);
             internalEvents = std::make_shared<GraphInternalEvents>();
+        }
+        this->recordedApiCommands.externalStorage.graphNodeCreationEnabled = mutableGraph;
+        if (mutableGraph) {
+            enableMutableCommandList();
         }
         enabledGraphs();
     }
 
-    Graph(L0::Context *ctx, bool preallocated) : Graph(ctx, preallocated, {}) {
+    Graph(L0::Context *ctx, bool preallocated, bool mutableGraph) : Graph(ctx, preallocated, mutableGraph, {}, {}) {
     }
 
     MOCKABLE_VIRTUAL ~Graph();
@@ -255,6 +485,10 @@ struct Graph : _ze_graph_handle_t {
 
     bool wasPreallocated() const {
         return preallocated;
+    }
+
+    bool isMutableGraph() const {
+        return mutableGraph;
     }
 
     void startCapturingFrom(L0::CommandList &captureSrc, bool isSubGraph);
@@ -276,12 +510,27 @@ struct Graph : _ze_graph_handle_t {
         return recordedApiCommands.capture<api>(apiArgs...);
     }
 
+    auto storeCreatedGraphNode() -> void {
+        auto &createdGraphNode = this->recordedApiCommands.externalStorage.graphNode;
+        if (createdGraphNode) {
+            createdGraphNode->setIndex(static_cast<uint32_t>(this->graphNodes->size()));
+            this->graphNodes->push_back(std::move(createdGraphNode));
+        }
+    }
+
+    auto getNodes(uint32_t *pGraphNodesCount, ze_graph_node_handle_t *phGraphNodes) -> ze_result_t;
+    auto updateNodes(uint32_t numNodes, ze_graph_node_handle_t *phNodes, const void **ppUpdateDescs) -> ze_result_t;
+
     const std::vector<CapturedCommand> &getCapturedCommands() const {
         return recordedApiCommands.commands;
     }
 
     const StackVec<Graph *, 16> &getSubgraphs() const {
         return subGraphs;
+    }
+
+    auto getGraphNodes() const -> const GraphNodesContainer & {
+        return *this->graphNodes;
     }
 
     const std::unordered_map<L0::CommandList *, ForkJoinInfo> &getJoinedForks() const {
@@ -328,6 +577,7 @@ struct Graph : _ze_graph_handle_t {
         ze_device_handle_t hDevice = nullptr;
         ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
         ze_mutable_command_list_ext_desc_t mutableExtDesc{ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXT_DESC};
+        ze_command_queue_priority_t priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     };
 
     const CaptureTargetDesc &getCaptureTargetDesc() const {
@@ -496,6 +746,7 @@ struct Graph : _ze_graph_handle_t {
     const uint64_t id = getNextGraphId();
 
     WeaklyShared<OrderedCommandsRegistry> orderedCommands; // shared between graph and subgraphs
+    WeaklyShared<GraphNodesContainer> graphNodes;
     std::shared_ptr<GraphInternalEvents> internalEvents;
 
     struct DestructorCallbackEntry {
@@ -506,6 +757,7 @@ struct Graph : _ze_graph_handle_t {
     std::vector<DestructorCallbackEntry> destructorCallbacks;
 
     bool preallocated = false;
+    bool mutableGraph = false;
     bool wasCapturingStopped = false;
     bool multiEngineGraph = false;
     bool mutableCmdlist = false;
@@ -516,6 +768,7 @@ struct Graph : _ze_graph_handle_t {
 void recordHandleWaitEventsFromNextCommand(L0::CommandList &srcCmdList, Graph *&captureTarget, std::span<ze_event_handle_t> events);
 void recordHandleSignalEventFromPreviousCommand(L0::CommandList &srcCmdList, Graph &captureTarget, ze_event_handle_t event);
 void releaseRecordedSignalForEagerCommand(ze_event_handle_t event);
+const Graph *getCaptureSessionGraph(const Graph *captureTarget, std::span<ze_event_handle_t> waitEvents);
 
 bool isGraphCapturingAllowed(const L0::CommandList &srcCmdList);
 bool isGraphInstantiationTarget(const L0::CommandList &srcCmdList);
@@ -561,6 +814,16 @@ ze_result_t captureCommand(L0::CommandList &srcCmdList, Graph *&graphCaptureTarg
             return ZE_RESULT_ERROR_GRAPH_INTERNAL_EVENT;
         }
     }
+    if (isCommandsGraphNodeDescriptorPresent<api>(apiArgs...)) {
+        if (const auto *captureSessionGraph = getCaptureSessionGraph(graphCaptureTarget, eventsWaitList); nullptr != captureSessionGraph) {
+            if (false == captureSessionGraph->isMutableGraph()) {
+                return ZE_RESULT_ERROR_INVALID_OPERATION_EXP;
+            }
+            if (false == areCommandsGraphNodeDescriptorFlagsSupported<api>(apiArgs...)) {
+                return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+            }
+        }
+    }
     if ((false == eventsWaitList.empty()) && ((nullptr == graphCaptureTarget) || (graphCaptureTarget->getRootGraph()->hasUnjoinedForks()))) { // either is not capturing and is potential fork or this can be a join operation (against any unjoined fork in the whole capture session)
         recordHandleWaitEventsFromNextCommand(srcCmdList, graphCaptureTarget, eventsWaitList);
     }
@@ -587,6 +850,9 @@ ze_result_t captureCommand(L0::CommandList &srcCmdList, Graph *&graphCaptureTarg
     if (ZE_RESULT_SUCCESS != ret) {
         return ret;
     }
+    if constexpr (IsGraphNodeCreatingApi<api>) {
+        graphCaptureTarget->storeCreatedGraphNode();
+    }
 
     if (apiExternalGraphFlag) {
         graphCaptureTarget->enableMutableCommandList();
@@ -611,12 +877,27 @@ struct ExecutableGraph;
 using GraphSubmissionSegment = std::variant<L0::CommandList *, ExecutableGraph *>;
 using GraphSubmissionChain = std::vector<GraphSubmissionSegment>;
 
-void handleExternalCbSignalEvent(L0::Event *event, CbExternalEventInstantiateContext &cbEventContext);
+void handleExternalCbSignalEvent(L0::Event *event, ClosureInstantiateContext &instantiateContext);
+bool isExternalWaitEventPresent(uint32_t numWaitEvents,
+                                ze_event_handle_t *phWaitEvents,
+                                const ClosureInstantiateContext &instantiateContext,
+                                bool apiRequiredExternalFlag);
+void registerExternalCbWaitEvents(uint32_t numWaitEvents,
+                                  ze_event_handle_t *phWaitEvents,
+                                  ClosureInstantiateContext &instantiateContext,
+                                  L0::CommandList *executionTarget,
+                                  bool externalWaitEventPresent,
+                                  uint64_t commandId);
 void handleExternalCbWaitEvents(uint32_t numWaitEvents,
                                 ze_event_handle_t *phWaitEvents,
-                                CbExternalEventInstantiateContext &cbEventContext,
+                                ClosureInstantiateContext &instantiateContext,
                                 L0::CommandList *executionTarget,
                                 bool apiRequiredExternalFlag);
+ze_result_t handleGraphNodeCommandWithExternalCbWaitEvents(ze_graph_node_handle_t graphNodeHandle,
+                                                           uint32_t numWaitEvents,
+                                                           ze_event_handle_t *phWaitEvents,
+                                                           ClosureInstantiateContext &instantiateContext,
+                                                           L0::CommandList *executionTarget);
 
 struct GraphInstatiateSettings {
     GraphInstatiateSettings() = default;
@@ -720,9 +1001,11 @@ struct GraphSegmentsCrossSync {
 
 struct ExecutableGraph : _ze_executable_graph_handle_t {
     ExecutableGraph(WeaklyShared<OrderedExecutableSegmentsList> &&orderedSegments,
-                    WeaklyShared<ExternalCbEventInfoContainer> &&externalCbEvent);
+                    WeaklyShared<ExternalCbEventInfoContainer> &&externalCbEvent,
+                    WeaklyShared<ExecutableGraphNodeCommands> &&nodeCommands);
     ExecutableGraph() : ExecutableGraph(WeaklyShared(new OrderedExecutableSegmentsList),
-                                        WeaklyShared(new ExternalCbEventInfoContainer)) {}
+                                        WeaklyShared(new ExternalCbEventInfoContainer),
+                                        WeaklyShared(new ExecutableGraphNodeCommands)) {}
     ExecutableGraph(const ExecutableGraph &) = delete;
     ExecutableGraph &operator=(const ExecutableGraph &) = delete;
     ExecutableGraph(ExecutableGraph &&) = delete;
@@ -761,6 +1044,9 @@ struct ExecutableGraph : _ze_executable_graph_handle_t {
     ze_result_t executeSegment(L0::CommandList *executionTarget, GraphCommandId segmentStart, ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents,
                                GraphSegmentsCrossSync *segmentsCrossSync);
 
+    auto updateNodes(uint32_t numNodes, ze_graph_node_handle_t *phNodes, const void **ppUpdateDescs) -> ze_result_t;
+    auto update(const Graph &sourceGraph) -> ze_result_t;
+
     WeaklyShared<ExternalCbEventInfoContainer> getExternalCbEventInfoContainer() {
         return externalCbEventStorage;
     }
@@ -775,6 +1061,10 @@ struct ExecutableGraph : _ze_executable_graph_handle_t {
 
     WeaklyShared<OrderedExecutableSegmentsList> getOrderedCommands() {
         return orderedCommands;
+    }
+
+    WeaklyShared<ExecutableGraphNodeCommands> getNodeCommands() {
+        return nodeCommands;
     }
 
     Graph *getSourceGraph() const {
@@ -793,6 +1083,12 @@ struct ExecutableGraph : _ze_executable_graph_handle_t {
 
     L0::CommandList *allocateAndAddCommandListSubmissionNode(uint32_t estimatedNumberOfCommands);
 
+    auto executeOnTarget(L0::CommandList *executionTarget, ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents) -> ze_result_t;
+    auto waitForLastExecution() -> ze_result_t;
+    auto commitUpdatedNodeCommandLists() -> void;
+    auto applyCurrentNodeState(GraphNode &graphNode) -> ze_result_t;
+    auto addUpdatedNodeCommandList(L0::CommandList *commandList) -> void;
+
     Graph *src = nullptr;
     L0::CommandList *executionTarget = nullptr;
     std::vector<std::unique_ptr<L0::CommandList>> myCommandLists;
@@ -802,6 +1098,8 @@ struct ExecutableGraph : _ze_executable_graph_handle_t {
 
     WeaklyShared<OrderedExecutableSegmentsList> orderedCommands; // shared between graph and subgraphs
     WeaklyShared<ExternalCbEventInfoContainer> externalCbEventStorage;
+    WeaklyShared<ExecutableGraphNodeCommands> nodeCommands;
+    std::vector<L0::CommandList *> updatedNodeCommandLists;
 
     L0::EventPool *trailingEventsPool = nullptr;
     std::vector<ze_event_handle_t> trailingEvents;
@@ -811,7 +1109,11 @@ struct ExecutableGraph : _ze_executable_graph_handle_t {
     GraphPatchPreambleBarrierCounter patchPreambleBarrierCounter;
     GraphSegmentsCrossSync segmentsCrossSync;
 
+    NEO::CommandStreamReceiver *lastExecutionCsr = nullptr;
+    TaskCountType lastExecutionTaskCount = 0;
+
     bool usePatchingPreamble = true;
+    bool implicitSyncMutation = true;
     bool patchPreambleBarrierSupported = false;
     bool mutableExecGraph = false;
 };

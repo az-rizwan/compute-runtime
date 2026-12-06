@@ -144,7 +144,7 @@ CommandQueue::CommandQueue(Context *context, ClDevice *device, const cl_queue_pr
         this->defaultBuiltInMode = compilerProductHelper.getDefaultBuiltInAddressingMode(
             ApiSpecificConfig::getBindlessMode(device->getDevice()));
         this->l3FlushAfterPostSyncEnabled = productHelper.isL3FlushAfterPostSyncSupported();
-        this->shouldRegisterEnqueuedWalkerWithProfiling = productHelper.shouldRegisterEnqueuedWalkerWithProfiling();
+        this->shouldRegisterEnqueuedWalkerWithProfiling = hwInfo.caps.goSyncWithWalkerPostSyncRequired;
         this->isBarrierForImplicitDependenciesAllowed = productHelper.isResolveDependenciesByPipeControlsSupported();
         this->postSyncRequiredForAllWalkers = productHelper.isPostSyncRequiredForAllWalkers();
         if (this->postSyncRequiredForAllWalkers) {
@@ -210,6 +210,16 @@ void tryAssignSecondaryEngine(Device &device, EngineControl *&engineControl, Eng
     if (newEngine) {
         engineControl = newEngine;
         queueOwnershipTaken = true;
+    }
+}
+
+void CommandQueue::selectLowPriorityGpgpuEngine() {
+    this->releaseGpgpuQueueOwnership();
+    auto &lowPriorityDevice = this->device->getNearestGenericSubDevice(0)->getDevice();
+    const auto lowPriorityEngineType = getChosenEngineType(this->device->getHardwareInfo());
+    this->gpgpuEngine = &lowPriorityDevice.getEngine(lowPriorityEngineType, EngineUsage::lowPriority);
+    if (this->gpgpuEngine->osContext->isPartOfContextGroup()) {
+        tryAssignSecondaryEngine(lowPriorityDevice, this->gpgpuEngine, {lowPriorityEngineType, EngineUsage::lowPriority}, this->gpgpuQueueOwnershipTaken);
     }
 }
 
@@ -411,7 +421,8 @@ void CommandQueue::constructBcsEngine(bool internalUsage) {
                 bcsQueueEngineType = bcsEngineType;
 
                 if (gfxCoreHelper.areSecondaryContextsSupported() && !internalUsage) {
-                    tryAssignSecondaryEngine(device->getDevice(), bcsEngines[bcsIndex], {bcsEngineType, engineUsage}, bcsQueueOwnershipTaken[bcsIndex]);
+                    const auto secondaryEngineUsage = (priority == QueuePriority::high) ? EngineUsage::highPriority : engineUsage;
+                    tryAssignSecondaryEngine(device->getDevice(), bcsEngines[bcsIndex], {bcsEngineType, secondaryEngineUsage}, bcsQueueOwnershipTaken[bcsIndex]);
                 }
 
                 bcsEngines[bcsIndex]->osContext->ensureContextInitialized();

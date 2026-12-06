@@ -47,7 +47,6 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     using MemoryManager::getLocalOnlyRequired;
     using MemoryManager::gfxPartitions;
     using MemoryManager::internalLocalMemoryUsageBankSelector;
-    using MemoryManager::isNonSvmBuffer;
     using MemoryManager::multiContextResourceDestructor;
     using MemoryManager::overrideAllocationData;
     using MemoryManager::pageFaultManager;
@@ -57,6 +56,7 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     using MemoryManager::useNonSvmHostPtrAlloc;
     using MemoryManager::usmReuseInfo;
     using OsAgnosticMemoryManager::allocateGraphicsMemoryForImageFromHostPtr;
+    using OsAgnosticMemoryManager::allocateGraphicsMemoryWithGpuVa;
     using MemoryManagerCreate<OsAgnosticMemoryManager>::MemoryManagerCreate;
     using MemoryManager::customHeapAllocators;
     using MemoryManager::enable64kbpages;
@@ -88,6 +88,7 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     }
     ADDMETHOD_NOBASE(registerLocalMemAlloc, AllocationStatus, AllocationStatus::Success, (GraphicsAllocation * allocation, uint32_t rootDeviceIndex));
     ADDMETHOD_NOBASE(obtainDmaBufFd, int, -1, (GraphicsAllocation & graphicsAllocation));
+    ADDMETHOD_CONST_NOBASE(isReservedHandleDataExportUnsupported, bool, false, (uint32_t rootDeviceIndex));
 
     GraphicsAllocation *allocateGraphicsMemory64kb(const AllocationData &allocationData) override;
     void setDeferredDeleter(DeferredDeleter *deleter);
@@ -101,6 +102,7 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
 
     GraphicsAllocation *allocateGraphicsMemoryInDevicePool(const AllocationData &allocationData, AllocationStatus &status) override;
     GraphicsAllocation *allocateGraphicsMemoryWithAlignment(const AllocationData &allocationData) override;
+    GraphicsAllocation *allocateSystemMemoryWithAlignment(const AllocationData &allocationData) override;
     GraphicsAllocation *allocateGraphicsMemoryWithProperties(const AllocationProperties &properties) override;
     GraphicsAllocation *allocateGraphicsMemoryWithProperties(const AllocationProperties &properties, const void *ptr) override;
     GraphicsAllocation *createGraphicsAllocationFromExistingStorage(AllocationProperties &properties, void *ptr, MultiGraphicsAllocation &multiGraphicsAllocation) override;
@@ -123,6 +125,7 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
 
     StackVec<ReserveGpuAddressOnHeapParams, 2> reserveGpuAddressOnHeapParamsPassed{};
     StackVec<size_t, 5> reserveGpuAddressOnHeapFailOnCalls;
+    StackVec<uint32_t, 2> freeGpuAddressRootDeviceIndicesPassed;
 
     void freeGpuAddress(AddressRange addressRange, uint32_t rootDeviceIndex) override;
 
@@ -130,7 +133,18 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
 
     void unlockResourceImpl(GraphicsAllocation &gfxAllocation) override;
 
+    bool isCpuMappingCoherent(const GraphicsAllocation &graphicsAllocation) const override { return cpuMappingCoherent; }
+
     bool allocInUse(GraphicsAllocation &graphicsAllocation) override;
+    uint64_t getCurrentUsedLocalMemorySize(uint32_t rootDeviceIndex, uint32_t deviceBitfield) override {
+        return currentUsedMemorySize;
+    }
+    uint64_t getCurrentUsedSystemSharedMemorySize(uint32_t rootDeviceIndex) override {
+        return currentUsedMemorySize;
+    }
+    bool isMemoryBackingGuaranteed(const GraphicsAllocation &graphicsAllocation) const override {
+        return memoryBackingGuaranteed;
+    }
 
     void waitForEnginesCompletion(GraphicsAllocation &graphicsAllocation) override;
 
@@ -145,18 +159,20 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     }
 
     void *createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices,
-                                                          AllocationProperties &properties,
+                                                          const AllocationProperties &properties,
                                                           MultiGraphicsAllocation &multiGraphicsAllocation) override;
 
     bool isCpuCopyRequired(const void *ptr) override { return cpuCopyRequired; }
 
+    bool isHostMemoryMappable(const void *ptr, size_t size, bool writable) override {
+        isHostMemoryMappableWritable = writable;
+        return isHostMemoryMappableResult;
+    }
+    bool isHostMemoryMappableResult = true;
+    bool isHostMemoryMappableWritable = false;
+
     GraphicsAllocation *allocate32BitGraphicsMemory(uint32_t rootDeviceIndex, size_t size, const void *ptr, AllocationType allocationType);
     GraphicsAllocation *allocate32BitGraphicsMemoryImpl(const AllocationData &allocationData) override;
-
-    bool isLimitedGPU(uint32_t rootDeviceIndex) override {
-        return limitedGPU;
-    }
-    void forceLimitedRangeAllocator(uint32_t rootDeviceIndex, uint64_t range);
 
     bool setMemAdvise(GraphicsAllocation *gfxAllocation, MemAdviseFlags flags, uint32_t rootDeviceIndex) override;
 
@@ -208,11 +224,11 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
 
     bool supportsPhysicalDeviceMemoryMultiMapping(uint32_t rootDeviceIndex) const override { return mockSupportsPhysicalDeviceMemoryMultiMapping; }
 
-    bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) override;
+    bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) override;
 
-    bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) override;
+    bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) override;
 
-    bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) override;
+    bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) override;
 
     [[nodiscard]] std::unique_lock<std::mutex> lockVirtualMemoryReservationMap() override;
 
@@ -247,6 +263,7 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     std::vector<void *> lockResourcePointers;
     std::map<uint64_t, GraphicsAllocation *> storedIpcAllocations;
     std::atomic<uint32_t> handleFenceCompletionCalled{0u};
+    uint64_t currentUsedMemorySize = 0u;
     uint32_t waitForEnginesCompletionCalled = 0u;
     std::function<void()> waitForEnginesCompletionCallback{};
     std::atomic<uint32_t> allocateGraphicsMemoryWithPropertiesCount{0};
@@ -276,8 +293,12 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     bool failReserveAddress = false;
     bool failReserveGpuAddressOnHeap = false;
     bool failAllocateSystemMemory = false;
+    bool failAllocateGraphicsMemoryWithProperties = false;
+    bool stopFailingAllocateGraphicsMemoryWithPropertiesOnFree = false;
+    bool memoryBackingGuaranteed = true;
     bool failAllocate32Bit = false;
     bool failLockResource = false;
+    bool cpuMappingCoherent = true;
     bool failSetMemAdvise = false;
     bool failSetAtomicAccess = false;
     bool failSetSharedSystemMemAdvise = false;
@@ -299,7 +320,6 @@ class MockMemoryManager : public MemoryManagerCreate<OsAgnosticMemoryManager> {
     bool callBaseAllocInUse = false;
     std::function<void()> allocInUseCallback;
     bool isMockEventPoolCreateMemoryManager = false;
-    bool limitedGPU = false;
     bool returnFakeAllocation = false;
     bool callBasePopulateOsHandles = true;
     bool callBaseAllocateGraphicsMemoryForNonSvmHostPtr = true;
@@ -472,6 +492,17 @@ class MockMemoryManagerWithCapacity : public MockMemoryManager {
     };
 
     size_t capacity = 0u;
+};
+
+class NumaPreferringMockMemoryManager : public MockMemoryManager {
+  public:
+    using MockMemoryManager::MockMemoryManager;
+    std::optional<uint32_t> getRootDeviceIndexClosestToPreferredNumaNode(const RootDeviceIndicesContainer &rootDeviceIndices) override {
+        getRootDeviceIndexClosestToPreferredNumaNodeCalled++;
+        return numaRootDeviceIndex;
+    }
+    std::optional<uint32_t> numaRootDeviceIndex;
+    uint32_t getRootDeviceIndexClosestToPreferredNumaNodeCalled = 0u;
 };
 
 class MemoryManagerMemHandleMock : public MockMemoryManager {

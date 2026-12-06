@@ -7,6 +7,7 @@
 
 #include "shared/source/os_interface/linux/pci_path.h"
 #include "shared/test/common/helpers/ult_hw_config.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
 #include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
@@ -14,6 +15,7 @@
 
 #include "level_zero/include/level_zero/zes_intel_gpu_sysman.h"
 #include "level_zero/sysman/source/api/pci/sysman_pci_utils.h"
+#include "level_zero/sysman/source/driver/sysman_driver_handle_imp.h"
 #include "level_zero/sysman/source/shared/linux/kmd_interface/sysman_kmd_interface.h"
 #include "level_zero/sysman/source/shared/linux/product_helper/sysman_product_helper_hw.h"
 #include "level_zero/sysman/test/unit_tests/sources/global_operations/linux/mock_global_operations.h"
@@ -2226,7 +2228,7 @@ TEST_F(SysmanGlobalOperationsFixture,
 HWTEST2_F(SysmanGlobalOperationsFixture,
           GivenValidDeviceUidSysfsNodeWhenCallingZesDeviceGetPropertiesForSocUidPropertiesThenValidSocUidIsReturned, IsCRI) {
     zes_device_properties_t properties = {ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES};
-    zes_intel_device_soc_uid_exp_properties_t socUidProperties = {ZES_INTEL_STRUCTURE_TYPE_DEVICE_SOC_UID_EXP_PROPERTIES};
+    zes_device_soc_uid_ext_properties_t socUidProperties = {ZES_STRUCTURE_TYPE_DEVICE_SOC_UID_EXT_PROPERTIES};
     memset(socUidProperties.socUid.id, 0xff, ZES_MAX_UUID_SIZE);
     properties.pNext = &socUidProperties;
 
@@ -2240,7 +2242,7 @@ HWTEST2_F(SysmanGlobalOperationsFixture,
           GivenDeviceUidSysfsReadFailsWhenCallingZesDeviceGetPropertiesForSocUidPropertiesThenSocUidIsZero, IsCRI) {
     pSysfsAccess->mockSocUidReadResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
     zes_device_properties_t properties = {ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES};
-    zes_intel_device_soc_uid_exp_properties_t socUidProperties = {ZES_INTEL_STRUCTURE_TYPE_DEVICE_SOC_UID_EXP_PROPERTIES};
+    zes_device_soc_uid_ext_properties_t socUidProperties = {ZES_STRUCTURE_TYPE_DEVICE_SOC_UID_EXT_PROPERTIES};
     memset(socUidProperties.socUid.id, 0xff, ZES_MAX_UUID_SIZE);
     properties.pNext = &socUidProperties;
 
@@ -2253,7 +2255,7 @@ HWTEST2_F(SysmanGlobalOperationsFixture,
 HWTEST2_F(SysmanGlobalOperationsFixture,
           GivenUnsupportedProductWhenCallingZesDeviceGetPropertiesForSocUidPropertiesThenSocUidIsZero, IsNotCRI) {
     zes_device_properties_t properties = {ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES};
-    zes_intel_device_soc_uid_exp_properties_t socUidProperties = {ZES_INTEL_STRUCTURE_TYPE_DEVICE_SOC_UID_EXP_PROPERTIES};
+    zes_device_soc_uid_ext_properties_t socUidProperties = {ZES_STRUCTURE_TYPE_DEVICE_SOC_UID_EXT_PROPERTIES};
     memset(socUidProperties.socUid.id, 0xff, ZES_MAX_UUID_SIZE);
     properties.pNext = &socUidProperties;
 

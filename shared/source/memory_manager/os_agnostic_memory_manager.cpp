@@ -30,17 +30,35 @@
 #include "shared/source/memory_manager/residency.h"
 #include "shared/source/os_interface/os_context.h"
 #include "shared/source/os_interface/product_helper.h"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+
 namespace NEO {
 struct OsHandleOsAgnostic : OsHandle {
 };
+
+namespace {
+constexpr bool systemMemoryPlacement = true;
+constexpr bool localMemoryPlacement = false;
+constexpr bool userPtrCpuCacheable = true;
+
+std::unique_ptr<Gmm> createHostMemoryBufferGmm(GmmHelper &gmmHelper, AllocationType allocationType, size_t size) {
+    constexpr bool forceUncached = false;
+    return gmmHelper.createBufferGmm(allocationType, forceUncached, systemMemoryPlacement, size);
+}
+} // namespace
 
 OsAgnosticMemoryManager::OsAgnosticMemoryManager(bool aubUsage, ExecutionEnvironment &executionEnvironment) : MemoryManager(executionEnvironment) {
     initialize(aubUsage);
 }
 
 void OsAgnosticMemoryManager::initialize(bool aubUsage) {
-    // 4 x sizeof(Heap32) + 2 x sizeof(Standard/Standard64k)
-    size_t reservedCpuAddressRangeSize = (4 * 4 + 2 * (aubUsage ? 32 : 4)) * MemoryConstants::gigaByte;
+    const auto fallbackStandardHeapReservationSize = aubUsage ? aubStandardHeapReservationSize : defaultStandardHeapReservationSize;
+    const std::array<uint64_t, 2> reservedCpuAddressRangeSizes = {
+        heap32ReservationSize + standardHeapsCount * extendedStandardHeapReservationSize,
+        heap32ReservationSize + defaultReservedStandardHeapsCount * fallbackStandardHeapReservationSize};
 
     for (uint32_t rootDeviceIndex = 0; rootDeviceIndex < gfxPartitions.size(); ++rootDeviceIndex) {
         auto hwInfo = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->getHardwareInfo();
@@ -50,7 +68,11 @@ void OsAgnosticMemoryManager::initialize(bool aubUsage) {
         this->localMemorySupported.push_back(gfxCoreHelper.getEnableLocalMemory(*hwInfo));
         auto gpuAddressSpace = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->getHardwareInfo()->capabilityTable.gpuAddressSpace;
         auto gfxTop = gpuAddressSpace + 1;
-        if (!getGfxPartition(rootDeviceIndex)->init(gpuAddressSpace, reservedCpuAddressRangeSize, rootDeviceIndex, gfxPartitions.size(), heapAssigners[rootDeviceIndex]->apiAllowExternalHeapForSshAndDsh, OsAgnosticMemoryManager::getSystemSharedMemory(rootDeviceIndex), gfxTop, &productHelper)) {
+        auto partitionInitialized = std::any_of(reservedCpuAddressRangeSizes.begin(), reservedCpuAddressRangeSizes.end(), [&](uint64_t reservedCpuAddressRangeSize) {
+            auto sizeToReserve = static_cast<size_t>(std::min<uint64_t>(reservedCpuAddressRangeSize, std::numeric_limits<size_t>::max()));
+            return getGfxPartition(rootDeviceIndex)->init(gpuAddressSpace, sizeToReserve, rootDeviceIndex, gfxPartitions.size(), heapAssigners[rootDeviceIndex]->apiAllowExternalHeapForSshAndDsh, OsAgnosticMemoryManager::getSystemSharedMemory(rootDeviceIndex), gfxTop, &productHelper);
+        });
+        if (!partitionInitialized) {
             initialized = false;
             return;
         }
@@ -67,6 +89,14 @@ bool OsAgnosticMemoryManager::is64kbPagesEnabled(const HardwareInfo *hwInfo) {
 }
 
 GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment(const AllocationData &allocationData) {
+    auto allocation = this->allocateSystemMemoryWithAlignment(allocationData);
+    if (allocation && !allocation->getDefaultGmm()) {
+        allocation->setDefaultGmm(this->getGmmHelper(allocationData.rootDeviceIndex)->createBufferGmm(allocationData.type, allocationData.flags.uncacheable, systemMemoryPlacement, allocation->getUnderlyingBufferSize()));
+    }
+    return allocation;
+}
+
+GraphicsAllocation *OsAgnosticMemoryManager::allocateSystemMemoryWithAlignment(const AllocationData &allocationData) {
     auto alignment = alignUpNonZero(allocationData.alignment, getMinimalSystemMemoryAlignment(allocationData.rootDeviceIndex));
     auto sizeAligned = alignUp(allocationData.size, alignment);
     MemoryAllocation *memoryAllocation = nullptr;
@@ -74,7 +104,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment
     if (fakeBigAllocations && sizeAligned > bigAllocation) {
         memoryAllocation = createMemoryAllocation(
             allocationData.type, nullptr, reinterpret_cast<void *>(dummyAddress), dummyAddress, sizeAligned, counter.fetch_add(1),
-            MemoryPool::system4KBPages, allocationData.rootDeviceIndex, allocationData.flags.uncacheable, allocationData.flags.flushL3, false);
+            MemoryPool::system4KBPages, allocationData.rootDeviceIndex, allocationData.flags.uncacheable);
 
         return memoryAllocation;
     }
@@ -101,7 +131,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment
     auto ptr = allocateSystemMemory(cpuAllocationSize, alignment);
     if (ptr != nullptr) {
         memoryAllocation = createMemoryAllocation(allocationData.type, ptr, ptr, reinterpret_cast<uint64_t>(ptr), sizeAligned,
-                                                  counter.load(), MemoryPool::system4KBPages, allocationData.rootDeviceIndex, allocationData.flags.uncacheable, allocationData.flags.flushL3, false);
+                                                  counter.load(), MemoryPool::system4KBPages, allocationData.rootDeviceIndex, allocationData.flags.uncacheable);
 
         if (allocationData.type == AllocationType::svmCpu) {
             // add  padding in case mapPtr is not aligned
@@ -140,7 +170,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment
                                              CacheSettingsHelper::getGmmUsageType(memoryAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *pHwInfo),
                                              allocationData.storageInfo,
                                              gmmRequirements);
-            memoryAllocation->setDefaultGmm(gmm.release());
+            memoryAllocation->setDefaultGmm(std::move(gmm));
         }
     }
     counter++;
@@ -178,11 +208,25 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryForNonSvmHost
     auto alignedPtr = alignDown(allocationData.hostPtr, MemoryConstants::pageSize);
     auto offsetInPage = ptrDiff(allocationData.hostPtr, alignedPtr);
 
-    auto memoryAllocation = createMemoryAllocation(allocationData.type, nullptr, const_cast<void *>(allocationData.hostPtr),
-                                                   reinterpret_cast<uint64_t>(alignedPtr), allocationData.size, counter.fetch_add(1),
-                                                   MemoryPool::system4KBPages, allocationData.rootDeviceIndex, false, allocationData.flags.flushL3, false);
+    uint64_t gpuAddress = reinterpret_cast<uint64_t>(alignedPtr);
+    size_t gpuRangeSize = 0u;
+    if (isAllocationMemorySharedWithSimulator(allocationData.rootDeviceIndex)) {
+        gpuRangeSize = alignSizeWholePage(allocationData.hostPtr, allocationData.size);
+        gpuAddress = getGfxPartition(allocationData.rootDeviceIndex)->heapAllocate(HeapIndex::heapStandard, gpuRangeSize);
+        if (!gpuAddress) {
+            return nullptr;
+        }
+    }
 
+    auto memoryAllocation = createMemoryAllocation(allocationData.type, nullptr, const_cast<void *>(allocationData.hostPtr),
+                                                   gpuAddress, allocationData.size, counter.fetch_add(1),
+                                                   MemoryPool::system4KBPages, allocationData.rootDeviceIndex, false);
+
+    memoryAllocation->sizeToFree = gpuRangeSize;
     memoryAllocation->setAllocationOffset(offsetInPage);
+    const auto &rootDeviceEnvironment = *this->executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex];
+    const auto usageType = CacheSettingsHelper::getGmmUsageTypeForUserPtr(allocationData.flags.flushL3, allocationData.hostPtr, allocationData.size, *rootDeviceEnvironment.getHardwareInfo(), rootDeviceEnvironment.getReleaseHelper());
+    memoryAllocation->setDefaultGmm(rootDeviceEnvironment.getGmmHelper()->createBufferGmm(usageType, userPtrCpuCacheable, systemMemoryPlacement, allocationData.size));
 
     return memoryAllocation;
 }
@@ -206,7 +250,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemory64kb(const Al
                                   ? MemoryConstants::megaByte
                                   : MemoryConstants::pageSize64k;
     allocationDataAlign.alignment = std::max(allocationData.alignment, minimalAlignment);
-    auto memoryAllocation = allocateGraphicsMemoryWithAlignment(allocationDataAlign);
+    auto memoryAllocation = this->allocateSystemMemoryWithAlignment(allocationDataAlign);
     if (memoryAllocation) {
         static_cast<MemoryAllocation *>(memoryAllocation)->overrideMemoryPool(MemoryPool::system64KBPages);
         if (memoryAllocation->getDefaultGmm() == nullptr) {
@@ -220,7 +264,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemory64kb(const Al
                                              allocationDataAlign.alignment,
                                              CacheSettingsHelper::getGmmUsageType(memoryAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *hwInfo),
                                              allocationData.storageInfo, gmmRequirements);
-            memoryAllocation->setDefaultGmm(gmm.release());
+            memoryAllocation->setDefaultGmm(std::move(gmm));
         }
     }
     return memoryAllocation;
@@ -244,11 +288,12 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocate32BitGraphicsMemoryImpl(con
         MemoryAllocation *memAlloc = new MemoryAllocation(
             allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, nullptr, const_cast<void *>(allocationData.hostPtr),
             canonizedGpuAddress, allocationData.size,
-            counter.fetch_add(1), MemoryPool::system4KBPagesWith32BitGpuAddressing, false, false, maxOsContextCount);
+            counter.fetch_add(1), MemoryPool::system4KBPagesWith32BitGpuAddressing, false, maxOsContextCount);
 
         memAlloc->set32BitAllocation(true);
         memAlloc->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(heap)));
         memAlloc->sizeToFree = allocationSize;
+        memAlloc->setDefaultGmm(createHostMemoryBufferGmm(*this->getGmmHelper(allocationData.rootDeviceIndex), allocationData.type, allocationData.size));
 
         return memAlloc;
     }
@@ -271,11 +316,12 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocate32BitGraphicsMemoryImpl(con
         memoryAllocation = new MemoryAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, ptrAlloc, ptrAlloc,
                                                 canonizedGpuAddress,
                                                 allocationData.size, counter.load(), MemoryPool::system4KBPagesWith32BitGpuAddressing,
-                                                false, allocationData.flags.flushL3, maxOsContextCount);
+                                                false, maxOsContextCount);
 
         memoryAllocation->set32BitAllocation(true);
         memoryAllocation->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(heap)));
         memoryAllocation->sizeToFree = allocationSize;
+        memoryAllocation->setDefaultGmm(createHostMemoryBufferGmm(*this->getGmmHelper(allocationData.rootDeviceIndex), allocationData.type, allocationData.size));
     }
     counter++;
     return memoryAllocation;
@@ -292,13 +338,14 @@ GraphicsAllocation *OsAgnosticMemoryManager::createGraphicsAllocationFromSharedH
     }
     auto graphicsAllocation = createMemoryAllocation(properties.allocationType, nullptr, gpuPtr, castToUint64(gpuPtr),
                                                      4096u, static_cast<uint64_t>(osHandleData.handle), MemoryPool::systemCpuInaccessible, properties.rootDeviceIndex,
-                                                     false, false, requireSpecificBitness);
+                                                     false);
     graphicsAllocation->setSharedHandle(osHandleData.handle);
     graphicsAllocation->set32BitAllocation(requireSpecificBitness);
 
     if (properties.imgInfo) {
-        Gmm *gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[properties.rootDeviceIndex]->getGmmHelper(), *properties.imgInfo, createStorageInfoFromProperties(properties), false);
-        graphicsAllocation->setDefaultGmm(gmm);
+        graphicsAllocation->setDefaultGmm(std::make_unique<Gmm>(executionEnvironment.rootDeviceEnvironments[properties.rootDeviceIndex]->getGmmHelper(), *properties.imgInfo, createStorageInfoFromProperties(properties), false));
+    } else {
+        graphicsAllocation->setDefaultGmm(this->getGmmHelper(properties.rootDeviceIndex)->createBufferGmm(properties.allocationType, properties.flags.uncacheable, systemMemoryPlacement, graphicsAllocation->getUnderlyingBufferSize()));
     }
 
     return graphicsAllocation;
@@ -337,9 +384,6 @@ void OsAgnosticMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllo
         DEBUG_BREAK_IF(true);
         return;
     }
-    for (auto handleId = 0u; handleId < gfxAllocation->getNumGmms(); handleId++) {
-        delete gfxAllocation->getGmm(handleId);
-    }
 
     removeAllocationFromDownloadAllocationsInCsr(gfxAllocation);
 
@@ -353,7 +397,7 @@ void OsAgnosticMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllo
         return;
     }
 
-    if (gfxAllocation->fragmentsStorage.fragmentCount) {
+    if (gfxAllocation->getFragmentCount()) {
         cleanGraphicsMemoryCreatedFromHostPtr(gfxAllocation);
         delete gfxAllocation;
         return;
@@ -364,7 +408,8 @@ void OsAgnosticMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllo
 
     if (executionEnvironment.rootDeviceEnvironments.size() > rootDeviceIndex) {
         auto aubCenter = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->aubCenter.get();
-        if (aubCenter && aubCenter->getAubManager() && debugManager.flags.EnableFreeMemory.get() && gfxAllocation->getAllocationType() != AllocationType::externalHostPtr) {
+        const bool sharesGpuVaWithOtherHostPtrAllocations = gfxAllocation->getAllocationType() == AllocationType::externalHostPtr && sizeToFree == 0u;
+        if (aubCenter && aubCenter->getAubManager() && debugManager.flags.EnableFreeMemory.get() && !sharesGpuVaWithOtherHostPtrAllocations) {
             freeMemoryInAubManager(*aubCenter, rootDeviceIndex, getGmmHelper(rootDeviceIndex)->decanonize(gfxAllocation->getGpuAddress()), gfxAllocation->getUnderlyingBufferSize());
         }
     }
@@ -392,9 +437,10 @@ uint64_t OsAgnosticMemoryManager::getSystemSharedMemory(uint32_t rootDeviceIndex
 GraphicsAllocation *OsAgnosticMemoryManager::createGraphicsAllocation(OsHandleStorage &handleStorage, const AllocationData &allocationData) {
     auto allocation = createMemoryAllocation(allocationData.type, nullptr, const_cast<void *>(allocationData.hostPtr),
                                              reinterpret_cast<uint64_t>(allocationData.hostPtr), allocationData.size, counter.fetch_add(1),
-                                             MemoryPool::system4KBPages, allocationData.rootDeviceIndex, false, allocationData.flags.flushL3, false);
+                                             MemoryPool::system4KBPages, allocationData.rootDeviceIndex, false);
 
-    allocation->fragmentsStorage = handleStorage;
+    allocation->fragmentsStorage = std::make_unique<OsHandleStorage>(handleStorage);
+    allocation->setDefaultGmm(createHostMemoryBufferGmm(*this->getGmmHelper(allocationData.rootDeviceIndex), allocationData.type, allocationData.size));
     return allocation;
 }
 
@@ -426,9 +472,13 @@ void OsAgnosticMemoryManager::freeMemoryInAubManager(AubCenter &aubCenter, uint3
     setNewResourceBoundOnRegisteredEngines(rootDeviceIndex);
 }
 
-size_t OsAgnosticMemoryManager::getMinimalSystemMemoryAlignment(uint32_t rootDeviceIndex) const {
+bool OsAgnosticMemoryManager::isAllocationMemorySharedWithSimulator(uint32_t rootDeviceIndex) const {
     auto aubCenter = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->aubCenter.get();
-    if (aubCenter && aubCenter->isAllocationMemorySharedWithSimulator()) {
+    return aubCenter && aubCenter->isAllocationMemorySharedWithSimulator();
+}
+
+size_t OsAgnosticMemoryManager::getMinimalSystemMemoryAlignment(uint32_t rootDeviceIndex) const {
+    if (isAllocationMemorySharedWithSimulator(rootDeviceIndex)) {
         return MemoryConstants::pageSize64k;
     }
     return MemoryConstants::pageSize;
@@ -447,7 +497,7 @@ void OsAgnosticMemoryManager::cleanOsHandles(OsHandleStorage &handleStorage, uin
     }
 }
 
-bool OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) {
+bool OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) {
     auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(physicalAllocation->getRootDeviceIndex());
     if (mappedAllocation == nullptr) {
         return false;
@@ -455,7 +505,7 @@ bool OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGr
 
     multiGraphicsAllocation.removeAllocation(mappedAllocation->getRootDeviceIndex());
 
-    // The mapping borrows the physical backing storage and GMMs, so it is not released through
+    // The mapping borrows the physical backing storage, so it is not released through
     // freeGraphicsMemory; only the residency and download tracking it was given are dropped.
     auto &memoryOperationsInterface = executionEnvironment.rootDeviceEnvironments[mappedAllocation->getRootDeviceIndex()]->memoryOperationsInterface;
     if (memoryOperationsInterface) {
@@ -471,7 +521,7 @@ bool OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGr
     return true;
 }
 
-bool OsAgnosticMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) {
+bool OsAgnosticMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) {
     for (uint32_t i = 0; i < static_cast<uint32_t>(multiGraphicsAllocation.getGraphicsAllocations().size()); i++) {
         delete multiGraphicsAllocation.getGraphicsAllocation(i);
         multiGraphicsAllocation.removeAllocation(i);
@@ -484,7 +534,10 @@ bool OsAgnosticMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphi
     // (SVM tracking indexes by getGpuAddress(), matching the DRM/WDDM backends where the offset
     // lives in the kernel binding, not on the GraphicsAllocation). The os-agnostic/AUB backend has
     // no kernel binding to carry it, so the real offset semantics are exercised on DRM/WDDM only.
-    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize, false)) {
+    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize)) {
+        parkedAllocation->setGpuPtr(gpuRange);
+        parkedAllocation->setReservedAddressRange(reinterpret_cast<void *>(gpuRange), bufferSize);
+        parkedAllocation->setSize(bufferSize);
         multiGraphicsAllocation.addAllocation(parkedAllocation);
         return true;
     }
@@ -500,21 +553,20 @@ bool OsAgnosticMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphi
     mappedAllocation->setGpuPtr(gpuRange);
     mappedAllocation->setReservedAddressRange(reinterpret_cast<void *>(gpuRange), bufferSize);
     mappedAllocation->storageInfo = physicalAllocation->storageInfo;
-    for (uint32_t handleId = 0; handleId < physicalAllocation->getNumGmms(); handleId++) {
-        mappedAllocation->setGmm(physicalAllocation->getGmm(handleId), handleId);
-    }
-    registerPhysicalMemoryMapping(*physicalAllocation, *mappedAllocation);
+    mappedAllocation->setMappedPhysicalAllocation(physicalAllocation);
+    registerPhysicalMemoryMapping(*physicalAllocation);
     multiGraphicsAllocation.addAllocation(mappedAllocation);
 
     return true;
 }
 
-bool OsAgnosticMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) {
+bool OsAgnosticMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) {
     // offset is intentionally not modeled here: these allocations only reference the physical
     // memory by shared handle (no backing pointer to offset into), and gpuAddress must stay
     // gpuRange for SVM tracking. The real offset semantics are exercised on DRM/WDDM only.
     for (size_t i = 0; i < rootDeviceIndices.size(); i++) {
         auto allocation = new GraphicsAllocation(rootDeviceIndices[i], 1u, AllocationType::bufferHostMemory, addrToPtr(gpuRange), bufferSize, physicalAllocation->peekSharedHandle(), MemoryPool::systemCpuInaccessible, 1, gpuRange);
+        allocation->setDefaultGmm(createHostMemoryBufferGmm(*this->getGmmHelper(rootDeviceIndices[i]), AllocationType::bufferHostMemory, bufferSize));
         if (i == 0) {
             allocation->setGpuPtr(gpuRange);
             allocation->setReservedAddressRange(addrToPtr(gpuRange), bufferSize);
@@ -550,9 +602,9 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocatePhysicalLocalDeviceMemory(c
         auto sizeOfHeapChunk = sizeAligned64k;
         allocation = new MemoryAllocation(allocationData.rootDeviceIndex, numHandles, allocationData.type, systemMemory, systemMemory,
                                           0u, sizeAligned64k, counter.fetch_add(1),
-                                          MemoryPool::localMemory, false, allocationData.flags.flushL3, maxOsContextCount);
+                                          MemoryPool::localMemory, false, maxOsContextCount);
 
-        allocation->setDefaultGmm(gmm.release());
+        allocation->setDefaultGmm(std::move(gmm));
         allocation->sizeToFree = sizeOfHeapChunk;
     }
 
@@ -582,11 +634,11 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocatePhysicalDeviceMemory(const 
     auto ptr = allocateSystemMemory(alignUp(allocationData.size, MemoryConstants::pageSize), MemoryConstants::pageSize);
     if (ptr != nullptr) {
         alloc = new MemoryAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, ptr, ptr, 0u, allocationData.size,
-                                     counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.flags.uncacheable, allocationData.flags.flushL3, maxOsContextCount);
+                                     counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.flags.uncacheable, maxOsContextCount);
     }
 
     if (alloc) {
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(std::move(gmm));
         status = AllocationStatus::Success;
     }
     return alloc;
@@ -609,11 +661,11 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocatePhysicalHostMemory(const Al
     auto ptr = allocateSystemMemory(alignUp(allocationData.size, MemoryConstants::pageSize), MemoryConstants::pageSize2M);
     if (ptr != nullptr) {
         alloc = new MemoryAllocation(allocationData.rootDeviceIndex, 1u /*num gmms*/, allocationData.type, ptr, ptr, 0u, allocationData.size,
-                                     counter.fetch_add(1), MemoryPool::system4KBPages, allocationData.flags.uncacheable, allocationData.flags.flushL3, maxOsContextCount);
+                                     counter.fetch_add(1), MemoryPool::system4KBPages, allocationData.flags.uncacheable, maxOsContextCount);
     }
 
     if (alloc) {
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(std::move(gmm));
         status = AllocationStatus::Success;
     }
 
@@ -637,11 +689,11 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateMemoryByKMD(const Allocatio
     auto ptr = allocateSystemMemory(alignUp(allocationData.size, alignment), alignment);
     if (ptr != nullptr) {
         alloc = createMemoryAllocation(allocationData.type, ptr, ptr, reinterpret_cast<uint64_t>(ptr), allocationData.size,
-                                       counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.rootDeviceIndex, allocationData.flags.uncacheable, allocationData.flags.flushL3, false);
+                                       counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.rootDeviceIndex, allocationData.flags.uncacheable);
     }
 
     if (alloc) {
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(std::move(gmm));
     }
 
     return alloc;
@@ -651,9 +703,9 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryForImageImpl(
     GraphicsAllocation *alloc = nullptr;
 
     if (allocationData.imgInfo->linearStorage && allocationData.imgInfo->mipCount == 0) {
-        alloc = allocateGraphicsMemoryWithAlignment(allocationData);
+        alloc = this->allocateSystemMemoryWithAlignment(allocationData);
         if (alloc) {
-            alloc->setDefaultGmm(gmm.release());
+            alloc->setDefaultGmm(std::move(gmm));
         }
         return alloc;
     }
@@ -661,11 +713,11 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryForImageImpl(
     auto ptr = allocateSystemMemory(alignUp(allocationData.imgInfo->size, MemoryConstants::pageSize), MemoryConstants::pageSize);
     if (ptr != nullptr) {
         alloc = createMemoryAllocation(allocationData.type, ptr, ptr, reinterpret_cast<uint64_t>(ptr), allocationData.imgInfo->size,
-                                       counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.rootDeviceIndex, allocationData.flags.uncacheable, allocationData.flags.flushL3, false);
+                                       counter.fetch_add(1), MemoryPool::systemCpuInaccessible, allocationData.rootDeviceIndex, allocationData.flags.uncacheable);
     }
 
     if (alloc) {
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(std::move(gmm));
     }
 
     return alloc;
@@ -690,31 +742,10 @@ void OsAgnosticMemoryManager::freeCpuAddress(AddressRange addressRange) {
 
 MemoryAllocation *OsAgnosticMemoryManager::createMemoryAllocation(AllocationType allocationType, void *driverAllocatedCpuPointer,
                                                                   void *pMem, uint64_t gpuAddress, size_t memSize, uint64_t count,
-                                                                  MemoryPool pool, uint32_t rootDeviceIndex, bool uncacheable,
-                                                                  bool flushL3Required, bool requireSpecificBitness) {
-    auto gmmHelper = getGmmHelper(rootDeviceIndex);
-    if (!isLimitedRange(rootDeviceIndex)) {
-        auto canonizedGpuAddress = gmmHelper->canonize(gpuAddress);
-        return new MemoryAllocation(rootDeviceIndex, 1u /*num gmms*/, allocationType, driverAllocatedCpuPointer, pMem, canonizedGpuAddress, memSize,
-                                    count, pool, uncacheable, flushL3Required, maxOsContextCount);
-    }
-
-    size_t alignedSize = alignSizeWholePage(pMem, memSize);
-
-    auto heap = requireSpecificBitness ? HeapIndex::heapExternal : HeapIndex::heapStandard;
-
-    auto gfxPartition = getGfxPartition(rootDeviceIndex);
-    uint64_t limitedGpuAddress = gfxPartition->heapAllocate(heap, alignedSize);
-    auto canonizedGpuAddress = gmmHelper->canonize(limitedGpuAddress);
-    auto memoryAllocation = new MemoryAllocation(rootDeviceIndex, 1u /*num gmms*/, allocationType, driverAllocatedCpuPointer, pMem, canonizedGpuAddress, memSize,
-                                                 count, pool, uncacheable, flushL3Required, maxOsContextCount);
-
-    if (heap == HeapIndex::heapExternal) {
-        memoryAllocation->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(heap)));
-    }
-    memoryAllocation->sizeToFree = alignedSize;
-
-    return memoryAllocation;
+                                                                  MemoryPool pool, uint32_t rootDeviceIndex, bool uncacheable) {
+    auto canonizedGpuAddress = getGmmHelper(rootDeviceIndex)->canonize(gpuAddress);
+    return new MemoryAllocation(rootDeviceIndex, 1u /*num gmms*/, allocationType, driverAllocatedCpuPointer, pMem, canonizedGpuAddress, memSize,
+                                count, pool, uncacheable, maxOsContextCount);
 }
 
 size_t OsAgnosticMemoryManager::selectAlignmentAndHeap(size_t size, HeapIndex *heap) {
@@ -797,7 +828,7 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryInDevicePool(
         auto storage = allocateSystemMemory(sizeAligned, MemoryConstants::pageSize2M);
         auto canonizedGpuAddress = gmmHelper->canonize(reinterpret_cast<uint64_t>(allocationData.hostPtr));
         allocation = new MemoryAllocation(allocationData.rootDeviceIndex, numHandles, allocationData.type, storage, storage, canonizedGpuAddress,
-                                          sizeAligned, counter.fetch_add(1), MemoryPool::localMemory, false, allocationData.flags.flushL3, maxOsContextCount);
+                                          sizeAligned, counter.fetch_add(1), MemoryPool::localMemory, false, maxOsContextCount);
 
         if (allocationData.flags.preferCompressed) {
             GmmRequirements gmmRequirements{};
@@ -811,7 +842,9 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryInDevicePool(
                                              CacheSettingsHelper::getGmmUsageType(allocationData.type, allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
                                              allocationData.storageInfo,
                                              gmmRequirements);
-            allocation->setDefaultGmm(gmm.release());
+            allocation->setDefaultGmm(std::move(gmm));
+        } else {
+            allocation->setDefaultGmm(gmmHelper->createBufferGmm(allocationData.type, allocationData.flags.uncacheable, localMemoryPlacement, sizeAligned));
         }
     } else {
         std::unique_ptr<Gmm> gmm;
@@ -871,9 +904,12 @@ GraphicsAllocation *OsAgnosticMemoryManager::allocateGraphicsMemoryInDevicePool(
         }
         allocation = new MemoryAllocation(allocationData.rootDeviceIndex, numHandles, allocationData.type, systemMemory, systemMemory,
                                           canonizedGpuAddress, sizeAligned, counter.fetch_add(1),
-                                          MemoryPool::localMemory, false, allocationData.flags.flushL3, maxOsContextCount);
+                                          MemoryPool::localMemory, false, maxOsContextCount);
 
-        allocation->setDefaultGmm(gmm.release());
+        if (!gmm) {
+            gmm = gmmHelper->createBufferGmm(allocationData.type, allocationData.flags.uncacheable, localMemoryPlacement, sizeAligned);
+        }
+        allocation->setDefaultGmm(std::move(gmm));
         allocation->sizeToFree = sizeOfHeapChunk;
         if (use32Allocator) {
             allocation->setGpuBaseAddress(gmmHelper->canonize(gfxPartition->getHeapBase(heapIndex)));

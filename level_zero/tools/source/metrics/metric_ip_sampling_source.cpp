@@ -22,6 +22,7 @@
 #include "level_zero/zet_intel_gpu_metric_export.h"
 #include <level_zero/zet_api.h>
 
+#include <bit>
 #include <cstring>
 
 namespace L0 {
@@ -39,6 +40,17 @@ IpSamplingMetricSourceImp::IpSamplingMetricSourceImp(const MetricDeviceContext &
     const auto device = &metricDeviceContext.getDevice();
     L0::L0GfxCoreHelper &l0GfxCoreHelper = device->getNEODevice()->getRootDeviceEnvironment().getHelper<L0GfxCoreHelper>();
     ipSamplingCalculation = std::make_unique<IpSamplingCalculation>(l0GfxCoreHelper, *this);
+
+    zet_intel_metric_type_ip_bits_exp_t ipBits{};
+    ipBits.ipValidBits = static_cast<uint32_t>(std::bit_width(l0GfxCoreHelper.getIpSamplingIpMask()));
+    ipBits.ipShiftLeftBitCount = l0GfxCoreHelper.getIpSamplingIpBitShift();
+    strncpy_s(ipBits.calculationApiName, ZET_INTEL_MAX_CALCULATION_API_NAME_EXP, "zetMetricGroupCalculateMetricValues", ZET_INTEL_MAX_CALCULATION_API_NAME_EXP - 1);
+    metricTypeIpBits.push_back(ipBits);
+
+    ipBits.ipValidBits = static_cast<uint32_t>(std::bit_width(l0GfxCoreHelper.getIpSamplingIpMask() << l0GfxCoreHelper.getIpSamplingIpBitShift()));
+    ipBits.ipShiftLeftBitCount = 0;
+    strncpy_s(ipBits.calculationApiName, ZET_INTEL_MAX_CALCULATION_API_NAME_EXP, "zetMetricGroupCalculateMultipleMetricValuesExp", ZET_INTEL_MAX_CALCULATION_API_NAME_EXP - 1);
+    metricTypeIpBits.push_back(ipBits);
 }
 
 ze_result_t IpSamplingMetricSourceImp::getTimerResolution(uint64_t &resolution) {
@@ -120,23 +132,28 @@ ze_result_t IpSamplingMetricSourceImp::cacheMetricGroup() {
         cachedMetricGroup = MultiDeviceIpSamplingMetricGroupImp::create(*this, subDeviceMetricGroup, metrics);
         return ZE_RESULT_SUCCESS;
     }
-    // Confirm whether sample collection is possible
-    uint32_t notifyEveryNReports = 100;
-    uint32_t samplingPeriodNs = 100;
-    if (ZE_RESULT_SUCCESS == getMetricOsInterface()->startMeasurement(notifyEveryNReports, samplingPeriodNs)) {
-        if (ZE_RESULT_SUCCESS != getMetricOsInterface()->stopMeasurement()) {
-            METRICS_LOG_ERR("%s", "Failed to stop measurement for IP Sampling");
+
+    auto &l0GfxCoreHelper = device->getNEODevice()->getRootDeviceEnvironment().getHelper<L0GfxCoreHelper>();
+    metricCount = l0GfxCoreHelper.getIpSamplingMetricCount();
+
+    // Platforms not supporting IP sampling (metricCount == 0) are identified during enable stage.
+    if (metricCount == ipSamplingMetricCountXe) {
+        uint32_t notifyEveryNReports = 100;
+        uint32_t samplingPeriodNs = 100;
+        if (ZE_RESULT_SUCCESS == getMetricOsInterface()->startMeasurement(notifyEveryNReports, samplingPeriodNs)) {
+            if (ZE_RESULT_SUCCESS != getMetricOsInterface()->stopMeasurement()) {
+                METRICS_LOG_ERR("%s", "Failed to stop measurement for IP Sampling");
+                return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
+            }
+        } else {
+            METRICS_LOG_ERR("%s", "Cannot start measurement for IP Sampling");
             return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
         }
-    } else {
-        METRICS_LOG_ERR("%s", "Cannot start measurement for IP Sampling");
-        return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
     }
 
     std::vector<IpSamplingMetricImp> metrics = {};
-    auto &l0GfxCoreHelper = device->getNEODevice()->getRootDeviceEnvironment().getHelper<L0GfxCoreHelper>();
-    metrics.reserve(l0GfxCoreHelper.getIpSamplingMetricCount());
-    metricCount = l0GfxCoreHelper.getIpSamplingMetricCount();
+
+    metrics.reserve(metricCount);
     zet_metric_properties_t metricProperties = {};
 
     metricProperties.stype = ZET_STRUCTURE_TYPE_METRIC_PROPERTIES;
@@ -334,6 +351,21 @@ ze_result_t IpSamplingMetricSourceImp::initMetricScopes(MetricDeviceContext &met
     return ZE_RESULT_SUCCESS;
 }
 
+ze_result_t IpSamplingMetricSourceImp::getMetricTypeIpBits(uint32_t *pApiCount, zet_intel_metric_type_ip_bits_exp_t *pMetricTypeIpBits) {
+    if (*pApiCount == 0) {
+        *pApiCount = static_cast<uint32_t>(metricTypeIpBits.size());
+        return ZE_RESULT_SUCCESS;
+    }
+
+    *pApiCount = std::min(*pApiCount, static_cast<uint32_t>(metricTypeIpBits.size()));
+    for (uint32_t i = 0; i < *pApiCount; i++) {
+        pMetricTypeIpBits[i].ipValidBits = metricTypeIpBits[i].ipValidBits;
+        pMetricTypeIpBits[i].ipShiftLeftBitCount = metricTypeIpBits[i].ipShiftLeftBitCount;
+        strncpy_s(pMetricTypeIpBits[i].calculationApiName, ZET_INTEL_MAX_CALCULATION_API_NAME_EXP, metricTypeIpBits[i].calculationApiName, ZET_INTEL_MAX_CALCULATION_API_NAME_EXP - 1);
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
 IpSamplingMetricGroupImp::IpSamplingMetricGroupImp(IpSamplingMetricSourceImp &metricSource,
                                                    std::vector<IpSamplingMetricImp> &metrics) : IpSamplingMetricGroupBase(metricSource) {
     this->metrics.reserve(metrics.size());
@@ -384,7 +416,7 @@ ze_result_t IpSamplingMetricGroupBase::metricGet(uint32_t *pCount,
 ze_result_t IpSamplingMetricGroupImp::calculateMetricValues(const zet_metric_group_calculation_type_t type, size_t rawDataSize,
                                                             const uint8_t *pRawData, uint32_t *pMetricValueCount,
                                                             zet_typed_value_t *pMetricValues) {
-    return getMetricSource().ipSamplingCalculation->calculateMetricForSubdevice(type, rawDataSize, pRawData, pMetricValueCount, pMetricValues);
+    return getMetricSource().ipSamplingCalculation->calculateMetricForSubdevice(type, rawDataSize, pRawData, pMetricValueCount, pMetricValues, false);
 }
 
 ze_result_t IpSamplingMetricGroupImp::calculateMetricValuesExp(const zet_metric_group_calculation_type_t type, size_t rawDataSize,
@@ -399,7 +431,7 @@ ze_result_t IpSamplingMetricGroupImp::calculateMetricValuesExp(const zet_metric_
     }
 
     if (!IpSamplingCalculation::isMultiDeviceCaptureData(rawDataSize, pRawData)) {
-        result = this->calculateMetricValues(type, rawDataSize, pRawData, pTotalMetricValueCount, pMetricValues);
+        result = getMetricSource().ipSamplingCalculation->calculateMetricForSubdevice(type, rawDataSize, pRawData, pTotalMetricValueCount, pMetricValues, true);
     } else {
         METRICS_LOG_ERR("%s", "Calculating sub-device results using root device captured data is not supported");
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -570,16 +602,6 @@ ze_result_t IpSamplingMetricImp::getProperties(zet_metric_properties_t *pPropert
     *pProperties = properties;
     pProperties->pNext = pNext;
 
-    while (pNext != nullptr) {
-        auto extendedProperties = reinterpret_cast<zet_base_properties_t *>(pNext);
-        if (static_cast<uint32_t>(extendedProperties->stype) == ZET_INTEL_STRUCTURE_TYPE_METRIC_CALCULABLE_PROPERTIES_EXP) {
-            auto calculableProperties = reinterpret_cast<zet_intel_metric_calculable_properties_exp_t *>(extendedProperties);
-            // All metrics are calculable in IP Sampling
-            calculableProperties->isCalculable = true;
-        }
-        pNext = extendedProperties->pNext;
-    }
-
     return ZE_RESULT_SUCCESS;
 }
 
@@ -666,7 +688,7 @@ ze_result_t IpSamplingCalculation::getMetricValueCountSubDevIndex(const size_t r
 
 ze_result_t IpSamplingCalculation::calculateMetricValues(const zet_metric_group_calculation_type_t type, const size_t rawDataSize,
                                                          const uint8_t *pRawData, uint32_t &metricValueCount,
-                                                         zet_typed_value_t *pCalculatedData) {
+                                                         zet_typed_value_t *pCalculatedData, bool shiftIP) {
     bool dataOverflow = false;
     std::map<uint64_t, void *> stallReportDataMap;
 
@@ -678,7 +700,7 @@ ze_result_t IpSamplingCalculation::calculateMetricValues(const zet_metric_group_
 
     DEBUG_BREAK_IF(pCalculatedData == nullptr);
 
-    ze_result_t status = updateStallDataMapFromData(rawDataSize, pRawData, stallReportDataMap, &dataOverflow);
+    ze_result_t status = updateStallDataMapFromData(rawDataSize, pRawData, stallReportDataMap, &dataOverflow, shiftIP);
     if (status != ZE_RESULT_SUCCESS) {
         metricValueCount = 0;
         METRICS_LOG_ERR("%s", "Failed to update stall data map");
@@ -713,7 +735,7 @@ ze_result_t IpSamplingCalculation::calculateMetricValuesSubDevIndex(const zet_me
 
         auto processMetricRawData = processMetricData + sizeof(IpSamplingMultiDevDataHeader);
         auto currTotalMetricValueCount = requestTotalMetricValueCount;
-        auto result = calculateMetricValues(type, header->rawDataSize, processMetricRawData, currTotalMetricValueCount, pCalculatedData);
+        auto result = calculateMetricValues(type, header->rawDataSize, processMetricRawData, currTotalMetricValueCount, pCalculatedData, true);
         if (result != ZE_RESULT_SUCCESS) {
             if (result == ZE_RESULT_WARNING_DROPPED_DATA) {
                 isDataDropped = true;
@@ -732,7 +754,7 @@ ze_result_t IpSamplingCalculation::calculateMetricValuesSubDevIndex(const zet_me
 
 ze_result_t IpSamplingCalculation::calculateMetricForSubdevice(const zet_metric_group_calculation_type_t type, size_t rawDataSize,
                                                                const uint8_t *pRawData, uint32_t *pMetricValueCount,
-                                                               zet_typed_value_t *pMetricValues) {
+                                                               zet_typed_value_t *pMetricValues, bool shiftIP) {
     const bool calculateCountOnly = *pMetricValueCount == 0;
 
     if (isMultiDeviceCaptureData(rawDataSize, pRawData)) {
@@ -743,13 +765,13 @@ ze_result_t IpSamplingCalculation::calculateMetricForSubdevice(const zet_metric_
     if (calculateCountOnly) {
         return getMetricValueCount(rawDataSize, pRawData, *pMetricValueCount);
     } else {
-        return calculateMetricValues(type, rawDataSize, pRawData, *pMetricValueCount, pMetricValues);
+        return calculateMetricValues(type, rawDataSize, pRawData, *pMetricValueCount, pMetricValues, shiftIP);
     }
 }
 
 ze_result_t IpSamplingCalculation::updateStallDataMapFromData(const size_t rawDataSize, const uint8_t *pRawData,
                                                               std::map<uint64_t, void *> &stallReportDataMap,
-                                                              bool *dataOverflow) {
+                                                              bool *dataOverflow, bool shiftIP) {
 
     if ((rawDataSize % rawReportSize) != 0) {
         METRICS_LOG_ERR("%s", "Invalid input raw data size");
@@ -760,7 +782,7 @@ ze_result_t IpSamplingCalculation::updateStallDataMapFromData(const size_t rawDa
     const uint8_t *dataToProcess = pRawData;
 
     do {
-        *dataOverflow |= gfxCoreHelper.stallIpDataMapUpdateFromData(dataToProcess, stallReportDataMap);
+        *dataOverflow |= gfxCoreHelper.stallIpDataMapUpdateFromData(dataToProcess, stallReportDataMap, shiftIP);
         processedSize += rawReportSize;
         dataToProcess += rawReportSize;
     } while (processedSize < rawDataSize);

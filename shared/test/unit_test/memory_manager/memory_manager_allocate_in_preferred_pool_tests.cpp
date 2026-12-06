@@ -257,6 +257,36 @@ INSTANTIATE_TEST_SUITE_P(Disallow32BitAnd64kbPagesTypes,
                          MemoryManagerGetAlloctionData32BitAnd64kbPagesNotAllowedTest,
                          ::testing::ValuesIn(allocationTypesWith32BitAnd64KbPagesNotAllowed));
 
+TEST(MemoryManagerTest, givenImportedHostPtrPropertyWhenGettingAllocationDataThenItIsPassedToAllocationData) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(false, false, executionEnvironment);
+    int hostMemory = 0;
+
+    AllocationData allocData;
+    AllocationProperties properties(mockRootDeviceIndex, false, sizeof(hostMemory), AllocationType::externalHostPtr, false, mockDeviceBitfield);
+    memoryManager.getAllocationData(allocData, properties, &hostMemory, memoryManager.createStorageInfoFromProperties(properties));
+    EXPECT_EQ(0u, allocData.flags.isImportedHostPtr);
+
+    properties.flags.isImportedHostPtr = true;
+    memoryManager.getAllocationData(allocData, properties, &hostMemory, memoryManager.createStorageInfoFromProperties(properties));
+    EXPECT_EQ(1u, allocData.flags.isImportedHostPtr);
+}
+
+TEST(MemoryManagerTest, givenReadOnlyPropertyWhenGettingAllocationDataThenItIsPassedToAllocationData) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(false, false, executionEnvironment);
+    int hostMemory = 0;
+
+    AllocationData allocData;
+    AllocationProperties properties(mockRootDeviceIndex, false, sizeof(hostMemory), AllocationType::bufferHostMemory, false, mockDeviceBitfield);
+    memoryManager.getAllocationData(allocData, properties, &hostMemory, memoryManager.createStorageInfoFromProperties(properties));
+    EXPECT_EQ(0u, allocData.flags.readOnly);
+
+    properties.flags.readOnly = true;
+    memoryManager.getAllocationData(allocData, properties, &hostMemory, memoryManager.createStorageInfoFromProperties(properties));
+    EXPECT_EQ(1u, allocData.flags.readOnly);
+}
+
 TEST(MemoryManagerTest, givenEnabledShareableWhenGraphicsAllocationIsAllocatedThenAllocationIsReturned) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     executionEnvironment.initGmm();
@@ -390,7 +420,7 @@ TEST(MemoryManagerTest, givenEnabled64kbPagesWhenGraphicsMemoryIsAllocatedWithHo
 
     auto allocation = memoryManager.allocateGraphicsMemory(allocData);
     ASSERT_NE(nullptr, allocation);
-    EXPECT_EQ(is32bit, allocation->fragmentsStorage.fragmentCount);
+    EXPECT_EQ(is32bit, allocation->getFragmentCount());
     EXPECT_EQ(MemoryPool::system4KBPages, allocation->getMemoryPool());
 
     memoryManager.freeGraphicsMemory(allocation);

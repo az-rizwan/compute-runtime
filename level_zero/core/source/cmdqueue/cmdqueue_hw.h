@@ -67,6 +67,8 @@ struct CommandQueueHw : public CommandQueue {
     bool getPreemptionCmdProgramming() override;
     void patchCommands(CommandList &commandList, uint64_t scratchAddress, bool patchNewScratchController,
                        bool patchPreambleEnabled, void **patchPreambleBuffer);
+    void patchCommands(CommandList &commandList, uint64_t scratchAddress, uint32_t scratch0SizeAllocated, bool patchNewScratchController,
+                       bool patchPreambleEnabled, void **patchPreambleBuffer);
     COLD_SECTION NEO::PauseOnGpuProperties::PauseSelection patchDebugPauses(ze_command_list_handle_t *phCommandLists, uint32_t numCommandLists);
     COLD_SECTION void programDebugPause(NEO::LinearStream &commandStream, bool isBlit, bool beforeWorkload);
 
@@ -130,7 +132,7 @@ struct CommandQueueHw : public CommandQueue {
     inline void dispatchPatchPreambleAsyncPatchElems(CommandListExecutionContext &ctx, CommandList *commandList);
     inline void dispatchPatchPreambleCrossSync(CommandListExecutionContext &ctx, CommandList *commandList, NEO::LinearStream &commandStream);
     inline void dispatchPatchPreambleBarrierSignalAndWait(const PatchPreambleBarrier &barrier, uint64_t waitValue, NEO::LinearStream &commandStream);
-    inline void ensurePatchPreambleCounterForCopyOffload(CommandListExecutionContext &ctx, ze_command_list_handle_t *phCommandLists, uint32_t numCommandLists);
+    inline void ensurePatchPreambleCounterForSubCmdLists(CommandListExecutionContext &ctx, ze_command_list_handle_t *phCommandLists, uint32_t numCommandLists);
     inline size_t estimateCommandListResidencySize(CommandList *commandList);
     inline void setFrontEndStateProperties(CommandListExecutionContext &ctx);
     inline ze_result_t handleScratchSpaceAndUpdateGSBAStateDirtyFlag(CommandListExecutionContext &ctx);
@@ -241,12 +243,15 @@ struct CommandQueueHw : public CommandQueue {
     inline void updateBaseAddressState(CommandList *lastCommandList);
     inline void updateDebugSurfaceState(CommandListExecutionContext &ctx);
     inline void patchCommands(CommandList &commandList, CommandListExecutionContext &ctx);
+    inline void getScratchPatchParams(CommandList &commandList, CommandListExecutionContext &ctx, uint64_t &scratchAddress, bool &patchNewScratchController);
+    inline bool isScratchPatchRequired(CommandList &commandList, CommandListExecutionContext &ctx);
     void prepareInOrderCommandList(CommandList *commandList, CommandListExecutionContext &ctx);
     inline void handleIndirectMigration(CommandListExecutionContext &ctx, std::unique_lock<std::mutex> &lockForIndirect);
     struct CommandsToPatchVisitor {
         CommandQueueHw &queue;
         uint32_t &hostFunctionsCounter;
         uint64_t scratchAddress;
+        uint32_t scratch0SizeAllocated;
         void **patchPreambleBuffer;
         bool patchNewScratchController;
         bool patchPreambleEnabled;

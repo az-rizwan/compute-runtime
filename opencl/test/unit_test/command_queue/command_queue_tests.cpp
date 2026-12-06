@@ -6,6 +6,7 @@
  */
 
 #include "shared/source/built_ins/sip.h"
+#include "shared/source/command_container/command_encoder.h"
 #include "shared/source/command_stream/command_stream_receiver.h"
 #include "shared/source/command_stream/wait_status.h"
 #include "shared/source/gmm_helper/gmm.h"
@@ -25,12 +26,14 @@
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/mocks/mock_release_helper.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test.h"
+#include "shared/test/common/utilities/base_object_utils.h"
 
 #include "opencl/source/built_ins/builtins_dispatch_builder.h"
 #include "opencl/source/command_queue/command_queue_hw.h"
@@ -144,36 +147,6 @@ TEST(CommandQueue, WhenGettingErrorCodeFromTaskCountThenProperValueIsReturned) {
     EXPECT_EQ(CL_OUT_OF_RESOURCES, CommandQueue::getErrorCodeFromTaskCount(CompletionStamp::failed));
 }
 
-TEST(CommandQueue, givenCommandQueueWhenDestructedThenWaitForAllEngines) {
-    uint32_t waitCalled = 0;
-
-    class MyMockCommandQueue : public MockCommandQueue {
-      public:
-        MyMockCommandQueue(uint32_t *waitCalled, Context *context, ClDevice *device)
-            : MockCommandQueue(context, device, nullptr, false), waitCalled(waitCalled) {
-        }
-
-        WaitStatus waitForAllEngines(bool blockedQueue, PrintfHandler *printfHandler, bool cleanTemporaryAllocationsList, bool waitForTaskCountRequired) override {
-            (*waitCalled)++;
-            return WaitStatus::ready;
-        }
-
-        uint32_t *waitCalled = nullptr;
-    };
-
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockContext context(mockDevice.get());
-
-    auto cmdQ = new MyMockCommandQueue(&waitCalled, &context, mockDevice.get());
-    EXPECT_EQ(0u, waitCalled);
-
-    cl_int retVal = CL_SUCCESS;
-    releaseQueue(cmdQ, retVal);
-
-    EXPECT_EQ(1u, waitCalled); // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
-    EXPECT_EQ(CL_SUCCESS, retVal);
-}
-
 TEST(CommandQueue, GivenCommandQueueWhenIsBcsIsCalledThenIsCopyOnlyIsReturned) {
     MockCommandQueue cmdQ(nullptr, nullptr, 0, false);
     EXPECT_EQ(cmdQ.isBcs(), cmdQ.isCopyOnly);
@@ -264,7 +237,7 @@ TEST_F(GetTagTest, GivenSetHwTagWhenGettingHwTagThenCorrectTagIsReturned) {
 }
 
 TEST_F(GetTagTest, GivenInitialValueWhenGettingHwTagThenCorrectTagIsReturned) {
-    MockContext context;
+    MockContext context(pClDevice);
     MockCommandQueue commandQueue(&context, pClDevice, 0, false);
 
     EXPECT_EQ(initialHardwareTag, commandQueue.getHwTag());
@@ -400,30 +373,27 @@ TEST(CommandQueue, whenCommandQueueWithInternalUsageIsCreatedThenInternalBcsEngi
 
 TEST(CommandQueue, givenCmdQueueBlockedByReadyVirtualEventWhenUnblockingThenUpdateFlushTaskFromEvent) {
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    auto context = new MockContext;
-    auto cmdQ = new MockCommandQueue(context, mockDevice.get(), 0, false);
-    auto userEvent = new Event(cmdQ, CL_COMMAND_NDRANGE_KERNEL, 0, 0);
+    auto context = makeReleaseable<MockContext>(mockDevice.get());
+    auto cmdQ = makeReleaseable<MockCommandQueue>(context.get(), mockDevice.get(), nullptr, false);
+    auto userEvent = makeReleaseable<Event>(cmdQ.get(), CL_COMMAND_NDRANGE_KERNEL, 0, 0);
     userEvent->setStatus(CL_COMPLETE);
     userEvent->flushStamp->setStamp(5);
     userEvent->incRefInternal();
 
     FlushStamp expectedFlushStamp = 0;
     EXPECT_EQ(expectedFlushStamp, cmdQ->flushStamp->peekStamp());
-    cmdQ->virtualEvent = userEvent;
+    cmdQ->virtualEvent = userEvent.get();
 
     EXPECT_FALSE(cmdQ->isQueueBlocked());
     EXPECT_EQ(userEvent->flushStamp->peekStamp(), cmdQ->flushStamp->peekStamp());
-    userEvent->decRefInternal();
-    cmdQ->decRefInternal();
-    context->decRefInternal();
 }
 
 TEST(CommandQueue, givenCmdQueueBlockedByAbortedVirtualEventWhenUnblockingThenUpdateFlushTaskFromEvent) {
-    auto context = new MockContext;
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    auto cmdQ = new MockCommandQueue(context, mockDevice.get(), 0, false);
+    auto context = makeReleaseable<MockContext>(mockDevice.get());
+    auto cmdQ = makeReleaseable<MockCommandQueue>(context.get(), mockDevice.get(), nullptr, false);
 
-    auto userEvent = new Event(cmdQ, CL_COMMAND_NDRANGE_KERNEL, 0, 0);
+    auto userEvent = makeReleaseable<Event>(cmdQ.get(), CL_COMMAND_NDRANGE_KERNEL, 0, 0);
     userEvent->setStatus(-1);
     userEvent->flushStamp->setStamp(5);
 
@@ -431,13 +401,10 @@ TEST(CommandQueue, givenCmdQueueBlockedByAbortedVirtualEventWhenUnblockingThenUp
 
     EXPECT_EQ(expectedFlushStamp, cmdQ->flushStamp->peekStamp());
     userEvent->incRefInternal();
-    cmdQ->virtualEvent = userEvent;
+    cmdQ->virtualEvent = userEvent.get();
 
     EXPECT_FALSE(cmdQ->isQueueBlocked());
     EXPECT_EQ(expectedFlushStamp, cmdQ->flushStamp->peekStamp());
-    userEvent->decRefInternal();
-    cmdQ->decRefInternal();
-    context->decRefInternal();
 }
 
 struct CommandQueueCommandStreamTest : public CommandQueueMemoryDevice,
@@ -455,11 +422,8 @@ struct CommandQueueCommandStreamTest : public CommandQueueMemoryDevice,
 };
 
 HWTEST_F(CommandQueueCommandStreamTest, givenCommandQueueThatWaitsOnAbortedUserEventWhenIsQueueBlockedIsCalledThenTaskLevelAlignsToCsr) {
-    MockContext context;
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-
-    MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
-    auto &commandStreamReceiver = mockDevice->getUltCommandStreamReceiver<FamilyType>();
+    MockCommandQueue cmdQ(context.get(), pClDevice, 0, false);
+    auto &commandStreamReceiver = pClDevice->getUltCommandStreamReceiver<FamilyType>();
     commandStreamReceiver.taskLevel = 100u;
 
     Event userEvent(&cmdQ, CL_COMMAND_NDRANGE_KERNEL, 0, 0);
@@ -472,11 +436,9 @@ HWTEST_F(CommandQueueCommandStreamTest, givenCommandQueueThatWaitsOnAbortedUserE
 }
 
 HWTEST_F(CommandQueueCommandStreamTest, WhenCheckIsDirectSubmissionImageCacheFlushNeededThenReturnProperValueRegardlessOfHeaplessMode) {
-    MockContext context;
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
-    auto &commandStreamReceiver = mockDevice->getUltCommandStreamReceiver<FamilyType>();
-    const auto &hwInfo = mockDevice->getHardwareInfo();
+    MockCommandQueue cmdQ(context.get(), pClDevice, 0, false);
+    auto &commandStreamReceiver = pClDevice->getUltCommandStreamReceiver<FamilyType>();
+    const auto &hwInfo = pClDevice->getHardwareInfo();
 
     std::set<cl_command_type> imageWriteTypes = {CL_COMMAND_COPY_IMAGE, CL_COMMAND_WRITE_IMAGE, CL_COMMAND_FILL_IMAGE, CL_COMMAND_COPY_BUFFER_TO_IMAGE};
     std::set<cl_command_type> imageReadTypes = {CL_COMMAND_READ_IMAGE, CL_COMMAND_COPY_IMAGE_TO_BUFFER};
@@ -499,11 +461,10 @@ HWTEST_F(CommandQueueCommandStreamTest, WhenCheckIsDirectSubmissionImageCacheFlu
 }
 
 HWTEST_F(CommandQueueCommandStreamTest, givenHeaplessModeDisabledWhenCheckIsTextureCacheFlushNeededThenReturnDirectSubmissionImageCacheFlushNeed) {
-    MockContext context;
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
+    MockCommandQueue cmdQ(context.get(), pClDevice, 0, false);
     cmdQ.heaplessModeEnabled = false;
-    auto &commandStreamReceiver = mockDevice->getUltCommandStreamReceiver<FamilyType>();
+    auto &commandStreamReceiver = pClDevice->getUltCommandStreamReceiver<FamilyType>();
+    VariableBackup<bool> directSubmissionAvailableBackup(&commandStreamReceiver.directSubmissionAvailable);
 
     for (auto directSubmissionAvailable : {false, true}) {
         commandStreamReceiver.directSubmissionAvailable = directSubmissionAvailable;
@@ -516,11 +477,9 @@ HWTEST_F(CommandQueueCommandStreamTest, givenHeaplessModeDisabledWhenCheckIsText
 }
 
 HWTEST_F(CommandQueueCommandStreamTest, givenHeaplessModeEnabledWhenCheckIsTextureCacheFlushNeededThenReturnFalse) {
-    MockContext context;
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
+    MockCommandQueue cmdQ(context.get(), pClDevice, 0, false);
     cmdQ.heaplessModeEnabled = true;
-    auto &commandStreamReceiver = mockDevice->getUltCommandStreamReceiver<FamilyType>();
+    auto &commandStreamReceiver = pClDevice->getUltCommandStreamReceiver<FamilyType>();
 
     for (auto operation = CL_COMMAND_NDRANGE_KERNEL; operation < CL_COMMAND_SVM_MIGRATE_MEM; operation++) {
         commandStreamReceiver.directSubmissionAvailable = true;
@@ -531,10 +490,8 @@ HWTEST_F(CommandQueueCommandStreamTest, givenHeaplessModeEnabledWhenCheckIsTextu
 }
 
 HWTEST_F(CommandQueueCommandStreamTest, givenImageWriteOperationWhenCheckShouldFlushDcThenDcFlushIsRequiredWithDirectSubmissionRegardlessOfHeaplessMode) {
-    MockContext context;
-    auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
-    auto &commandStreamReceiver = mockDevice->getUltCommandStreamReceiver<FamilyType>();
+    MockCommandQueue cmdQ(context.get(), pClDevice, 0, false);
+    auto &commandStreamReceiver = pClDevice->getUltCommandStreamReceiver<FamilyType>();
 
     for (auto heaplessModeEnabled : {false, true}) {
         cmdQ.heaplessModeEnabled = heaplessModeEnabled;
@@ -608,7 +565,7 @@ TEST_F(CommandQueueCommandStreamTest, givenCommandStreamReceiverWithReusableAllo
     commandStreamReceiver.getInternalAllocationStorage()->storeAllocation(std::unique_ptr<GraphicsAllocation>(allocation), REUSABLE_ALLOCATION);
 
     EXPECT_FALSE(commandStreamReceiver.getAllocationsForReuse().peekIsEmpty());
-    EXPECT_TRUE(commandStreamReceiver.getAllocationsForReuse().peekContains(*allocation));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(commandStreamReceiver.getAllocationsForReuse()).peekContains(*allocation));
 
     const auto &indirectHeap = cmdQ.getCS(100);
 
@@ -629,7 +586,7 @@ TEST_F(CommandQueueCommandStreamTest, givenCommandQueueWhenItIsDestroyedThenComm
     // now destroy command queue, heap should go to reusable list
     delete cmdQ;
     EXPECT_FALSE(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse().peekIsEmpty());
-    EXPECT_TRUE(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse().peekContains(*graphicsAllocation));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse()).peekContains(*graphicsAllocation));
 }
 
 TEST_F(CommandQueueCommandStreamTest, WhenAskedForNewCommandStreamThenOldHeapIsStoredForReuse) {
@@ -651,7 +608,7 @@ TEST_F(CommandQueueCommandStreamTest, WhenAskedForNewCommandStreamThenOldHeapIsS
 
     EXPECT_FALSE(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse().peekIsEmpty());
 
-    EXPECT_TRUE(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse().peekContains(*graphicsAllocation));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(pDevice->getDefaultEngine().commandStreamReceiver->getAllocationsForReuse()).peekContains(*graphicsAllocation));
 }
 
 TEST_F(CommandQueueCommandStreamTest, givenCommandQueueWhenGetCSIsCalledThenCommandStreamAllocationTypeShouldBeSetToCommandBuffer) {
@@ -805,7 +762,7 @@ HWTEST_F(CommandQueueIndirectHeapTest, givenCommandStreamReceiverWithReusableAll
         commandStreamReceiver.getInternalAllocationStorage()->storeAllocation(std::unique_ptr<GraphicsAllocation>(allocation), REUSABLE_ALLOCATION);
 
         EXPECT_FALSE(commandStreamReceiver.getAllocationsForReuse().peekIsEmpty());
-        EXPECT_TRUE(commandStreamReceiver.getAllocationsForReuse().peekContains(*allocation));
+        EXPECT_TRUE(MockAllocationsList::whiteboxCast(commandStreamReceiver.getAllocationsForReuse()).peekContains(*allocation));
 
         const auto &indirectHeap = cmdQ.getIndirectHeap(heapType, 100);
 
@@ -849,7 +806,7 @@ HWTEST_F(CommandQueueIndirectHeapTest, WhenAskedForNewHeapThenOldHeapIsStoredFor
 
         EXPECT_FALSE(commandStreamReceiver.getAllocationsForReuse().peekIsEmpty());
 
-        EXPECT_TRUE(commandStreamReceiver.getAllocationsForReuse().peekContains(*graphicsAllocation));
+        EXPECT_TRUE(MockAllocationsList::whiteboxCast(commandStreamReceiver.getAllocationsForReuse()).peekContains(*graphicsAllocation));
         *commandStreamReceiver.getTagAddress() = 2u;
     }
 }
@@ -1525,7 +1482,7 @@ HWTEST_F(CommandQueueTests, givenDirectSubmissionAndSharedImageWhenReleasingShar
 
 TEST(CommandQueue, givenEnqueuesForSharedObjectsWithImageWhenUsingSharingHandlerWithEventThenReturnSuccess) {
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockContext context;
+    MockContext context(mockDevice.get());
     MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
     MockSharingHandler *mockSharingHandler = new MockSharingHandler;
     constexpr cl_command_type expectedCmd = CL_COMMAND_NDRANGE_KERNEL;
@@ -1556,7 +1513,7 @@ TEST(CommandQueue, givenEnqueuesForSharedObjectsWithImageWhenUsingSharingHandler
 
 TEST(CommandQueue, givenEventWaitlistWhenEnqueueReleaseSharedObjectsThenWaitForNonUserEvents) {
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockContext context;
+    MockContext context(mockDevice.get());
     MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
     MockSharingHandler *mockSharingHandler = new MockSharingHandler;
 
@@ -1591,7 +1548,7 @@ TEST(CommandQueue, givenEventWaitlistWhenEnqueueReleaseSharedObjectsThenWaitForN
 
 TEST(CommandQueue, givenEventWithGpuHangWhenEnqueueReleaseSharedObjectsThenReturnError) {
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockContext context;
+    MockContext context(mockDevice.get());
     MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
     MockSharingHandler *mockSharingHandler = new MockSharingHandler;
 
@@ -1612,7 +1569,7 @@ TEST(CommandQueue, givenEventWithGpuHangWhenEnqueueReleaseSharedObjectsThenRetur
 
 TEST(CommandQueue, givenEventWithNegativeStatusWhenEnqueueReleaseSharedObjectsThenReturnError) {
     auto mockDevice = std::make_unique<MockClDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(nullptr));
-    MockContext context;
+    MockContext context(mockDevice.get());
     MockCommandQueue cmdQ(&context, mockDevice.get(), 0, false);
     MockSharingHandler *mockSharingHandler = new MockSharingHandler;
 
@@ -2134,7 +2091,7 @@ HWTEST_F(MultiRootDeviceCommandQueueTest, givenBuffersInLocalMemoryWhenMultiGrap
 
     std::unique_ptr<Buffer> srcBuffer(BufferHelper<>::create(&context));
     size_t size = MemoryConstants::kiloByte;
-    auto dstPtr = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto dstPtr = reinterpret_cast<void *>(0x100000);
 
     BuiltIn::OpParams operationParams;
     operationParams.srcMemObj = srcBuffer.get();
@@ -2150,8 +2107,6 @@ HWTEST_F(MultiRootDeviceCommandQueueTest, givenBuffersInLocalMemoryWhenMultiGrap
     queue.migrateMultiGraphicsAllocationsIfRequired(operationParams, csr);
 
     EXPECT_EQ(targetRootDeviceIndex, srcBuffer->getMultiGraphicsAllocation().getMigrationSyncData()->getCurrentLocation());
-
-    alignedFree(dstPtr);
 }
 
 template <bool blitter, bool selectBlitterWithQueueFamilies>
@@ -2339,7 +2294,7 @@ TEST_F(CsrSelectionCommandQueueWithBlitterTests, givenInvalidTransferDirectionWh
     MockBuffer dstMemObj{dstGraphicsAllocation};
 
     CsrSelectionArgs args{CL_COMMAND_COPY_BUFFER, &srcMemObj, &dstMemObj, 0u, nullptr};
-    args.direction = static_cast<TransferDirection>(0xFF); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+    args.direction = static_cast<TransferDirection>(0xFF);
     EXPECT_ANY_THROW(queue->selectCsrForBuiltinOperation(args));
 }
 
@@ -3936,12 +3891,22 @@ HWTEST2_F(PrefetchTests, givenKernelWhenWalkerIsProgrammedThenPrefetchIsaBeforeW
     auto itorStatePrefetch = find<STATE_PREFETCH *>(hwParse.cmdList.begin(), itorWalker);
     EXPECT_NE(itorWalker, itorStatePrefetch);
 
-    auto statePrefetchCmd = genCmdCast<STATE_PREFETCH *>(*itorStatePrefetch);
-    EXPECT_NE(nullptr, statePrefetchCmd);
-
     auto gmmHelper = clDevice->getRootDeviceEnvironment().getGmmHelper();
+    auto isaAllocation = mockKernel->kernelInfo.getIsaGraphicsAllocation();
+    auto isaAddress = gmmHelper->decanonize(isaAllocation->getGpuAddress());
 
-    EXPECT_EQ(gmmHelper->decanonize(mockKernel->kernelInfo.getIsaGraphicsAllocation()->getGpuAddress()), statePrefetchCmd->getAddress());
+    auto additionalPrefetchCount = EncodeMemoryPrefetch<FamilyType>::getSizeForAdditionalMemoryPrefetch(*isaAllocation, mockKernel->kernelInfo.heapInfo.kernelHeapSize, 0, clDevice->getRootDeviceEnvironment()) / sizeof(STATE_PREFETCH);
+    for (size_t i = 0; i < additionalPrefetchCount; i++, itorStatePrefetch++) {
+        auto additionalPrefetchCmd = genCmdCast<STATE_PREFETCH *>(*itorStatePrefetch);
+        ASSERT_NE(nullptr, additionalPrefetchCmd);
+        EXPECT_EQ(alignDown(isaAddress, MemoryConstants::pageSize), additionalPrefetchCmd->getAddress());
+        EXPECT_FALSE(additionalPrefetchCmd->getKernelInstructionPrefetch());
+    }
+
+    auto statePrefetchCmd = genCmdCast<STATE_PREFETCH *>(*itorStatePrefetch);
+    ASSERT_NE(nullptr, statePrefetchCmd);
+
+    EXPECT_EQ(isaAddress, statePrefetchCmd->getAddress());
     EXPECT_TRUE(statePrefetchCmd->getKernelInstructionPrefetch());
 }
 
@@ -4078,6 +4043,54 @@ HWTEST_F(CommandQueueSecondaryContextOwnershipTest, givenLowPriorityQueueWhenEng
     for (auto &engine : secondaryEngines.engines) {
         EXPECT_EQ(0u, engine.commandStreamReceiver->getOwningQueueCount());
     }
+}
+
+HWTEST_F(CommandQueueSecondaryContextOwnershipTest, givenTwoLiveLowPriorityQueuesWhenCreatedThenDifferentSecondaryContextsFromLowPriorityGroupAreAssigned) {
+    cl_queue_properties lowPriorityProps[] = {CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR, 0};
+
+    auto &mockDevice = static_cast<MockDevice &>(clDevice->getDevice());
+    if (!mockDevice.getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    auto lowPriorityEnginesIt = mockDevice.lowPrioritySecondaryEngines.find(aub_stream::ENGINE_CCS);
+    ASSERT_NE(mockDevice.lowPrioritySecondaryEngines.end(), lowPriorityEnginesIt);
+    auto &lowPriorityEngines = lowPriorityEnginesIt->second;
+    ASSERT_LE(2u, lowPriorityEngines.engines.size());
+    {
+        MockCommandQueueHw<FamilyType> firstQueue(context.get(), clDevice.get(), lowPriorityProps);
+        MockCommandQueueHw<FamilyType> secondQueue(context.get(), clDevice.get(), lowPriorityProps);
+        auto firstCsr = &firstQueue.getGpgpuCommandStreamReceiver();
+        auto secondCsr = &secondQueue.getGpgpuCommandStreamReceiver();
+
+        EXPECT_NE(firstCsr, secondCsr);
+        EXPECT_EQ(lowPriorityEngines.engines[0].commandStreamReceiver, firstCsr);
+        EXPECT_EQ(lowPriorityEngines.engines[1].commandStreamReceiver, secondCsr);
+        EXPECT_TRUE(firstCsr->getOsContext().isLowPriority());
+        EXPECT_TRUE(secondCsr->getOsContext().isLowPriority());
+        EXPECT_TRUE(firstQueue.gpgpuQueueOwnershipTaken);
+        EXPECT_TRUE(secondQueue.gpgpuQueueOwnershipTaken);
+        EXPECT_EQ(1u, firstCsr->getOwningQueueCount());
+        EXPECT_EQ(1u, secondCsr->getOwningQueueCount());
+    }
+
+    for (auto &engine : lowPriorityEngines.engines) {
+        EXPECT_EQ(0u, engine.commandStreamReceiver->getOwningQueueCount());
+    }
+}
+
+HWTEST_F(CommandQueueSecondaryContextOwnershipTest, givenLowPriorityEngineNotPartOfContextGroupWhenCreatingLowPriorityQueueThenStandaloneLowPriorityEngineIsUsedWithoutOwnership) {
+    cl_queue_properties lowPriorityProps[] = {CL_QUEUE_PRIORITY_KHR, CL_QUEUE_PRIORITY_LOW_KHR, 0};
+
+    auto lowPriorityEngine = clDevice->getDevice().tryGetEngine(getChosenEngineType(clDevice->getHardwareInfo()), EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, lowPriorityEngine);
+    const auto contextGroupCount = lowPriorityEngine->osContext->getContextGroupCount();
+    lowPriorityEngine->osContext->setContextGroupCount(0);
+    {
+        MockCommandQueueHw<FamilyType> queue(context.get(), clDevice.get(), lowPriorityProps);
+        EXPECT_EQ(lowPriorityEngine->commandStreamReceiver, &queue.getGpgpuCommandStreamReceiver());
+        EXPECT_FALSE(queue.gpgpuQueueOwnershipTaken);
+    }
+    lowPriorityEngine->osContext->setContextGroupCount(contextGroupCount);
 }
 
 HWTEST_F(CommandQueueSecondaryContextOwnershipTest, givenInternalQueueWhenEngineIsOverwrittenThenPreviousOwnershipIsReleased) {

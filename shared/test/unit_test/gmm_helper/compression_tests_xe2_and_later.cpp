@@ -6,9 +6,11 @@
  */
 
 #include "shared/source/gmm_helper/client_context/gmm_client_context.h"
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/test/common/fixtures/device_fixture.h"
 #include "shared/test/common/fixtures/mock_execution_environment_gmm_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
@@ -207,7 +209,7 @@ HWTEST2_F(GmmAdditionalCompressionSettingsTests, givenDisabledE2ECAndEnabledDebu
 HWTEST2_F(GmmAdditionalCompressionSettingsTests, givenAllValidInputsWhenQueryingThenSetAppropriateFlags, IsAtLeastXe2HpgCore) {
     setupImgInfo();
     EXPECT_TRUE(localPlatformDevice.capabilityTable.ftrRenderCompressedImages);
-    EXPECT_TRUE(imgInfo.surfaceFormat->gmmSurfaceFormat != GMM_RESOURCE_FORMAT::GMM_FORMAT_NV12);
+    EXPECT_TRUE(imgInfo.surfaceFormat->gmmSurfaceFormat != GmmFormat::nv12);
     EXPECT_TRUE(imgInfo.plane == ImagePlane::noPlane);
 
     auto queryGmm = MockGmm::queryImgParams(getGmmHelper(), imgInfo, true);

@@ -13,7 +13,6 @@ namespace NEO {
 class Device;
 enum class ImagePlane;
 class Gmm;
-class GmmHelper;
 class GraphicsAllocation;
 class IndirectHeap;
 class LinearStream;
@@ -40,12 +39,12 @@ struct EncodeSurfaceState {
     using R_SURFACE_STATE = typename GfxFamily::RENDER_SURFACE_STATE;
     using SURFACE_FORMAT = typename R_SURFACE_STATE::SURFACE_FORMAT;
     using AUXILIARY_SURFACE_MODE = typename R_SURFACE_STATE::AUXILIARY_SURFACE_MODE;
-    using COHERENCY_TYPE = typename R_SURFACE_STATE::COHERENCY_TYPE;
 
     static void encodeBuffer(EncodeSurfaceStateArgs &args);
     static void encodeExtraBufferParams(EncodeSurfaceStateArgs &args);
     static void encodeExtraCacheSettings(R_SURFACE_STATE *surfaceState, const EncodeSurfaceStateArgs &args);
     static void appendBufferSurfaceState(EncodeSurfaceStateArgs &args);
+    static uint32_t getBufferMocsForCachePolicy(const EncodeSurfaceStateArgs &args, uint32_t mocs);
 
     static constexpr uintptr_t getSurfaceBaseAddressAlignmentMask() {
         return ~(getSurfaceBaseAddressAlignment() - 1);
@@ -61,9 +60,9 @@ struct EncodeSurfaceState {
                                                    const void *srcKernelSsh, size_t srcKernelSshSize,
                                                    size_t numberOfBindingTableStates, size_t offsetOfBindingTable);
 
-    static void appendImageCompressionParams(R_SURFACE_STATE *surfaceState, GraphicsAllocation *allocation, GmmHelper *gmmHelper,
+    static void appendImageCompressionParams(R_SURFACE_STATE *surfaceState, GraphicsAllocation *allocation,
                                              bool imageFromBuffer, ImagePlane plane);
-    static void setCoherencyType(R_SURFACE_STATE *surfaceState, COHERENCY_TYPE coherencyType);
+    static void setCoherencyType(R_SURFACE_STATE *surfaceState, bool cpuCoherent);
     static void setBufferAuxParamsForCCS(R_SURFACE_STATE *surfaceState);
     static void setImageAuxParamsForCCS(R_SURFACE_STATE *surfaceState, Gmm *gmm);
     static bool isAuxModeEnabled(R_SURFACE_STATE *surfaceState, Gmm *gmm);

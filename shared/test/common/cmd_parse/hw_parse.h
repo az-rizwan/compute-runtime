@@ -7,7 +7,9 @@
 
 #pragma once
 #include "shared/source/command_stream/linear_stream.h"
+#include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/non_copyable_or_moveable.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/source/helpers/pipeline_select_helper.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/indirect_heap/indirect_heap.h"
@@ -86,13 +88,15 @@ struct HardwareParse : NEO::NonCopyableAndNonMovableClass {
         }
         EXPECT_EQ(pipeControlCmd->getCommandStreamerStallEnable(), true);
         EXPECT_EQ(pipeControlCmd->getDcFlushEnable(), false);
-        EXPECT_EQ(pipeControlCmd->getRenderTargetCacheFlushEnable(), false);
         EXPECT_EQ(pipeControlCmd->getInstructionCacheInvalidateEnable(), false);
         EXPECT_EQ(pipeControlCmd->getTextureCacheInvalidationEnable(), false);
-        EXPECT_EQ(pipeControlCmd->getPipeControlFlushEnable(), false);
-        EXPECT_EQ(pipeControlCmd->getVfCacheInvalidationEnable(), false);
         EXPECT_EQ(pipeControlCmd->getConstantCacheInvalidationEnable(), false);
         EXPECT_EQ(pipeControlCmd->getStateCacheInvalidationEnable(), false);
+        if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+            EXPECT_EQ(pipeControlCmd->getRenderTargetCacheFlushEnable(), false);
+            EXPECT_EQ(pipeControlCmd->getPipeControlFlushEnable(), false);
+            EXPECT_EQ(pipeControlCmd->getVfCacheInvalidationEnable(), false);
+        }
         return true;
     }
 
@@ -189,13 +193,17 @@ struct HardwareParse : NEO::NonCopyableAndNonMovableClass {
         auto itorCmd = find<PIPELINE_SELECT *>(cmdList.begin(), cmdList.end());
         while (itorCmd != cmdList.end()) {
             auto cmd = getCommand<PIPELINE_SELECT>(itorCmd, cmdList.end());
-            if (cmd->getPipelineSelection() == PIPELINE_SELECT::PIPELINE_SELECTION_GPGPU &&
-                pipelineSelectEnablePipelineSelectMaskBits == (pipelineSelectEnablePipelineSelectMaskBits & cmd->getMaskBits())) {
+            if constexpr (requires { cmd->getPipelineSelection(); }) {
+                if (cmd->getPipelineSelection() == PIPELINE_SELECT::PIPELINE_SELECTION_GPGPU &&
+                    pipelineSelectEnablePipelineSelectMaskBits == (pipelineSelectEnablePipelineSelectMaskBits & cmd->getMaskBits())) {
+                    numberOfGpgpuSelects++;
+                }
+                if (cmd->getPipelineSelection() == PIPELINE_SELECT::PIPELINE_SELECTION_3D &&
+                    pipelineSelectEnablePipelineSelectMaskBits == (pipelineSelectEnablePipelineSelectMaskBits & cmd->getMaskBits())) {
+                    numberOf3dSelects++;
+                }
+            } else {
                 numberOfGpgpuSelects++;
-            }
-            if (cmd->getPipelineSelection() == PIPELINE_SELECT::PIPELINE_SELECTION_3D &&
-                pipelineSelectEnablePipelineSelectMaskBits == (pipelineSelectEnablePipelineSelectMaskBits & cmd->getMaskBits())) {
-                numberOf3dSelects++;
             }
             itorCmd = find<PIPELINE_SELECT *>(++itorCmd, cmdList.end());
         }

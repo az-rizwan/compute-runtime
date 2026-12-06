@@ -15,6 +15,7 @@
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
 #include "shared/test/common/helpers/mock_product_helper_hw.h"
 #include "shared/test/common/helpers/raii_product_helper.h"
+#include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/mocks/mock_bindless_heaps_helper.h"
 #include "shared/test/common/mocks/mock_gmm_helper.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
@@ -242,7 +243,7 @@ HWTEST_P(L0DebuggerParameterizedTests, givenDebuggerWhenAppendingKernelToCommand
     auto bindlessHeapsHelper = device->getNEODevice()->getExecutionEnvironment()->rootDeviceEnvironments[device->getNEODevice()->getRootDeviceIndex()]->bindlessHeapsHelper.get();
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     ze_result_t returnValue;
     std::unique_ptr<L0::CommandList> commandList(L0::CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
@@ -275,7 +276,7 @@ HWTEST_P(L0DebuggerParameterizedTests, givenDebuggerWhenAppendingKernelToCommand
 
         EXPECT_EQ(RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER, debugSurfaceState->getSurfaceType());
         if constexpr (FamilyType::gfxCoreFamily <= IGFX_XE_HPC_CORE) {
-            EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, debugSurfaceState->getCoherencyType());
+            EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(false), static_cast<uint32_t>(debugSurfaceState->getCoherencyType()));
         }
     }
 }
@@ -289,7 +290,7 @@ HWTEST_P(L0DebuggerParameterizedTests, givenDebuggerWhenAppendingKernelToCommand
     auto bindlessHeapsHelper = device->getNEODevice()->getExecutionEnvironment()->rootDeviceEnvironments[device->getNEODevice()->getRootDeviceIndex()]->bindlessHeapsHelper.get();
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     ze_result_t returnValue;
     std::unique_ptr<L0::CommandList> commandList(L0::CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
@@ -531,7 +532,7 @@ HWTEST2_PRODUCT_F(L0DebuggerTest, givenDebuggerEnabledAndL1CachePolicyWBWhenAppe
     raii.mockProductHelper->returnedL1CachePolicyIfDebugger = RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP;
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     ze_result_t returnValue;
     std::unique_ptr<L0::CommandList> commandList(L0::CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
@@ -555,7 +556,7 @@ HWTEST2_PRODUCT_F(L0DebuggerTest, givenDebuggerEnabledAndL1CachePolicyWBWhenAppe
     ASSERT_NE(debugSurface, nullptr);
     ASSERT_EQ(debugSurface->getGpuAddress(), debugSurfaceState->getSurfaceBaseAddress());
     if constexpr (supportsLegacyRenderSurfaceState<FamilyType>()) {
-        EXPECT_EQ(debugSurfaceState->getL1CacheControlCachePolicy(), RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP);
+        EXPECT_EQ(debugSurfaceState->getL1CacheControl(), RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP);
     }
 }
 
@@ -602,10 +603,10 @@ HWTEST_F(L0DebuggerTest, givenFlushTaskSubmissionAndSharedHeapsEnabledWhenAppend
 
     kernelImmData->kernelInfo = kernelInfo.get();
     kernelImmData->kernelDescriptor = kernelDescriptor.get();
-    kernelImmData->isaGraphicsAllocation.reset(new MockGraphicsAllocation());
+    kernelImmData->isaGraphicsAllocation = std::make_unique<MockGraphicsAllocation>(neoDevice->getGmmHelper(), AllocationType::unknown, nullptr, 0u, 0u, MemoryPool::memoryNull);
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     kernel.sharedState->kernelImmData = kernelImmData.get();
 
@@ -663,10 +664,10 @@ HWTEST2_F(L0DebuggerTest, givenImmediateFlushTaskWhenAppendingKernelUsingNewHeap
 
     kernelImmData->kernelInfo = kernelInfo.get();
     kernelImmData->kernelDescriptor = kernelDescriptor.get();
-    kernelImmData->isaGraphicsAllocation.reset(new MockGraphicsAllocation());
+    kernelImmData->isaGraphicsAllocation = std::make_unique<MockGraphicsAllocation>(neoDevice->getGmmHelper(), AllocationType::unknown, nullptr, 0u, 0u, MemoryPool::memoryNull);
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     kernel.sharedState->kernelImmData = kernelImmData.get();
 
@@ -789,7 +790,7 @@ HWTEST_F(DebuggerWithGlobalBindlessTest, GivenGlobalBindlessHeapWhenAppendingKer
     debugManager.flags.SelectCmdListHeapAddressModel.set(0);
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     kernel.descriptor.kernelAttributes.bufferAddressingMode = NEO::KernelDescriptor::BindlessAndStateless;
     kernel.descriptor.kernelAttributes.imageAddressingMode = NEO::KernelDescriptor::Bindless;
@@ -824,7 +825,7 @@ HWTEST_F(DebuggerWithGlobalBindlessTest, GivenGlobalBindlessHeapWhenExecutingCmd
     ze_group_count_t groupCount{1, 1, 1};
     CmdListKernelLaunchParams launchParams = {};
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
 
     auto result = commandList->appendLaunchKernel(kernel.toHandle(), groupCount, nullptr, 0, nullptr, launchParams);
@@ -859,7 +860,7 @@ HWTEST_F(DebuggerWithGlobalBindlessTest, GivenGlobalBindlessHeapWhenAppendingToI
     ze_group_count_t groupCount{1, 1, 1};
     CmdListKernelLaunchParams launchParams = {};
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
 
     memoryOperationsHandler->captureGfxAllocationsForMakeResident = true;
@@ -892,7 +893,7 @@ HWTEST2_F(L0DebuggerGlobalStatelessTest,
     ze_group_count_t groupCount{1, 1, 1};
     CmdListKernelLaunchParams launchParams = {};
     Mock<Module> module(device, nullptr, ModuleType::user);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = &module;
 
     auto statelessSurfaceHeap = csr->getGlobalStatelessHeap();

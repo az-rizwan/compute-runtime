@@ -10,6 +10,8 @@
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/test/common/test_macros/mock_method_macros.h"
 
+#include <atomic>
+
 namespace NEO {
 struct SurfaceFormatInfo;
 
@@ -23,7 +25,7 @@ class MockGmmResourceInfo : public GmmResourceInfo {
 
     size_t getSizeAllocation() override { return size; }
 
-    size_t getBaseWidth() override { return static_cast<size_t>(mockResourceCreateParams.BaseWidth); }
+    size_t getBaseWidth() override { return std::max(static_cast<size_t>(mockResourceCreateParams.BaseWidth), size_t{1}); }
 
     size_t getBaseHeight() override { return static_cast<size_t>(mockResourceCreateParams.BaseHeight); }
 
@@ -68,6 +70,10 @@ class MockGmmResourceInfo : public GmmResourceInfo {
     ImageTilingMode getTilingMode() override;
 
     GmmCompressionType getCompressionType() override;
+
+    uint8_t getSurfaceStateCompressionFormat() override;
+
+    uint8_t getMediaSurfaceStateCompressionFormat() override;
 
     bool isCacheable() override { return mockResourceCreateParams.Flags.Info.Cacheable; }
 
@@ -128,6 +134,7 @@ class MockGmmResourceInfo : public GmmResourceInfo {
     using GmmResourceInfo::gmmResourceHandle;
 
     uint64_t driverProtectionBits = 0;
+    uint64_t renderOffset = 0;
     uint32_t getOffsetCalled = 0u;
     uint32_t arrayIndexPassedToGetOffset = 0;
     SurfaceFormatInfo tempSurface{};
@@ -138,8 +145,10 @@ class MockGmmResourceInfo : public GmmResourceInfo {
     uint8_t cpuBltResult = 1u;
     static constexpr uint32_t getHAlignSurfaceStateResult = 2u;
     static constexpr uint32_t yMajorTileModeValue = 3u;
+    static std::atomic<uint32_t> createdFromParamsCount;
     uint32_t refreshHandleCalled = 0u;
     GMM_RESOURCE_USAGE_TYPE usageType = GMM_RESOURCE_USAGE_OCL_BUFFER;
+    GmmClientContext *compressionFormatClientContext = nullptr;
 
   protected:
     MockGmmResourceInfo();

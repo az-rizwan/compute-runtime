@@ -7,7 +7,10 @@
 
 #include "shared/source/command_container/encode_surface_state.h"
 #include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
+#include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/memory_manager/surface.h"
@@ -17,6 +20,7 @@
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/hw_test.h"
+#include "shared/test/common/utilities/base_object_utils.h"
 
 #include "opencl/source/helpers/surface_formats.h"
 #include "opencl/source/kernel/kernel.h"
@@ -168,6 +172,30 @@ HWTEST_F(ImageSetArgTest, GivenNormalImageWhenSettingImageArgThenCorrectValueIsS
     EXPECT_EQ(0u, surfaceState.getMIPCountLOD());
 }
 
+HWTEST_F(ImageSetArgTest, givenSurfaceStateMemoryWithStaleContentWhenSettingImageArgThenSurfaceStateIsTheSameAsForZeroedMemory) {
+    using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
+    const auto rootDeviceIndex = pClDevice->getRootDeviceIndex();
+    const auto surfaceStateSize = pKernel->getGfxCoreHelper().getRenderSurfaceStateSize(pClDevice->getDevice().getRootDeviceEnvironment());
+
+    RENDER_SURFACE_STATE zeroedSurfaceState{};
+    RENDER_SURFACE_STATE staleSurfaceState;
+    memset(&staleSurfaceState, 0xFF, sizeof(staleSurfaceState));
+
+    srcImage->setImageArg(&zeroedSurfaceState, false, 0, rootDeviceIndex);
+    srcImage->setImageArg(&staleSurfaceState, false, 0, rootDeviceIndex);
+
+    EXPECT_EQ(0, memcmp(&zeroedSurfaceState, &staleSurfaceState, surfaceStateSize));
+}
+
+HWTEST2_F(ImageSetArgTest, givenZeroedSurfaceStateMemoryWhenSettingImageArgThenSamplerRouteToLscIsDisabled, IsXe2HpgCore) {
+    using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
+    RENDER_SURFACE_STATE surfaceState{};
+
+    srcImage->setImageArg(&surfaceState, false, 0, pClDevice->getRootDeviceIndex());
+
+    EXPECT_FALSE(surfaceState.getEnableSamplerRouteToLsc());
+}
+
 HWTEST_F(ImageSetArgTest, givenMippedImageWhenSettingMipTailStartLodThenProgramValueFromGmmResourceinfo) {
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
 
@@ -183,13 +211,6 @@ HWTEST_F(ImageSetArgTest, givenMippedImageWhenSettingMipTailStartLodThenProgramV
 
     srcImage->setImageArg(&surfaceState, false, 0, pClDevice->getRootDeviceIndex());
     EXPECT_EQ(mipTailStartLod, surfaceState.getMipTailStartLOD());
-
-    // default value
-    delete gmm;
-    srcAllocation->setDefaultGmm(nullptr);
-
-    srcImage->setImageArg(&surfaceState, false, 0, pClDevice->getRootDeviceIndex());
-    EXPECT_EQ(0u, surfaceState.getMipTailStartLOD());
 }
 
 HWTEST_F(ImageSetArgTest, givenCubeMapIndexWhenSetKernelArgImageIsCalledThenModifySurfaceState) {
@@ -272,7 +293,7 @@ HWTEST_F(ImageSetArgTest, givenImageArraySizeGreaterThanOneButTypeIsNotImageArra
     ImageInfo imageInfo = {};
 
     ClSurfaceFormatInfo surfaceFormatInfo{};
-    surfaceFormatInfo.surfaceFormat.gmmSurfaceFormat = GMM_FORMAT_B8G8R8A8_UNORM;
+    surfaceFormatInfo.surfaceFormat.gmmSurfaceFormat = GmmFormat::b8g8r8a8Unorm;
     surfaceFormatInfo.surfaceFormat.imageElementSizeInBytes = 4u;
     imageInfo.surfaceFormat = &surfaceFormatInfo.surfaceFormat;
     cl_image_desc imageDesc = Image2dDefaults::imageDesc;
@@ -281,8 +302,7 @@ HWTEST_F(ImageSetArgTest, givenImageArraySizeGreaterThanOneButTypeIsNotImageArra
     imageInfo.imgDesc = Image::convertDescriptor(imageDesc);
     imageInfo.plane = ImagePlane::noPlane;
 
-    auto gmm = MockGmm::queryImgParams(context->getDevice(0)->getGmmHelper(), imageInfo, false);
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(MockGmm::queryImgParams(context->getDevice(0)->getGmmHelper(), imageInfo, false));
 
     auto image = std::unique_ptr<Image>{Image::createSharedImage(
         context,
@@ -355,7 +375,7 @@ HWTEST_F(ImageSetArgTest, givenOffsetBufferWhenSetKernelArgImageIscalledThenFull
 
 HWTEST2_PRODUCT_F(ImageSetArgTest, WhenSettingKernelArgThenPropertiesAreSetCorrectly, MatchAny) {
     auto gmmHelper = pDevice->getGmmHelper();
-    auto imageMocs = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_IMAGE);
+    auto imageMocs = gmmHelper->getMOCS(*srcAllocation->getDefaultGmm(), GMM_RESOURCE_USAGE_OCL_IMAGE);
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
     cl_mem memObj = srcImage;
 
@@ -428,9 +448,9 @@ HWTEST_F(ImageSetArgTest, givenImage2DWithMipMapsWhenSetKernelArgIsCalledThenMip
 HWTEST_F(ImageSetArgTest, Given2dArrayWhenSettingKernelArgThenPropertiesAreSetCorrectly) {
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
 
-    Image *image2Darray = Image2dArrayHelperUlt<>::create(context);
+    std::unique_ptr<Image> image2Darray(Image2dArrayHelperUlt<>::create(context));
     auto graphicsAllocation = image2Darray->getGraphicsAllocation(pClDevice->getRootDeviceIndex());
-    cl_mem memObj = image2Darray;
+    cl_mem memObj = image2Darray.get();
 
     retVal = clSetKernelArg(
         pMultiDeviceKernel,
@@ -469,15 +489,14 @@ HWTEST_F(ImageSetArgTest, Given2dArrayWhenSettingKernelArgThenPropertiesAreSetCo
     for (auto &surface : surfaces) {
         delete surface;
     }
-    delete image2Darray;
 }
 
 HWTEST_F(ImageSetArgTest, Given1dArrayWhenSettingKernelArgThenPropertiesAreSetCorrectly) {
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
 
-    Image *image1Darray = Image1dArrayHelperUlt<>::create(context);
+    std::unique_ptr<Image> image1Darray(Image1dArrayHelperUlt<>::create(context));
     auto graphicsAllocation = image1Darray->getGraphicsAllocation(pClDevice->getRootDeviceIndex());
-    cl_mem memObj = image1Darray;
+    cl_mem memObj = image1Darray.get();
 
     retVal = clSetKernelArg(
         pMultiDeviceKernel,
@@ -516,7 +535,6 @@ HWTEST_F(ImageSetArgTest, Given1dArrayWhenSettingKernelArgThenPropertiesAreSetCo
     for (auto &surface : surfaces) {
         delete surface;
     }
-    delete image1Darray;
 }
 
 HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithoutUnifiedAuxCapabilityThenProgramAuxFieldsForMultisamples, IsAtMostXeCore) {
@@ -526,14 +544,14 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithoutUnifiedAux
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    mcsAlloc->setDefaultGmm(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    mcsAlloc->setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     cl_image_desc imgDesc = Image2dDefaults::imageDesc;
     imgDesc.num_samples = 8;
 
-    auto image = Image2dHelperUlt<>::create(context, &imgDesc);
+    std::unique_ptr<Image> image(Image2dHelperUlt<>::create(context, &imgDesc));
     image->setMcsSurfaceInfo(msi);
     image->setMcsAllocation(mcsAlloc);
-    cl_mem memObj = image;
+    cl_mem memObj = image.get();
 
     EXPECT_FALSE(mcsAlloc->getDefaultGmm()->unifiedAuxTranslationCapable());
 
@@ -556,8 +574,6 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithoutUnifiedAux
     EXPECT_EQ(msi.qPitch, surfaceState->getAuxiliarySurfaceQPitch());
     EXPECT_EQ(msi.multisampleCount, static_cast<uint32_t>(surfaceState->getNumberOfMultisamples()));
     EXPECT_EQ(mcsAlloc->getGpuAddress(), surfaceState->getAuxiliarySurfaceBaseAddress());
-
-    delete image;
 }
 
 HWTEST2_F(ImageSetArgTest, givenDepthFormatWhenSetArgIsCalledThenProgramAuxFields, IsAtMostXeCore) {
@@ -569,9 +585,9 @@ HWTEST2_F(ImageSetArgTest, givenDepthFormatWhenSetArgIsCalledThenProgramAuxField
     imgDesc.num_samples = 8;
     cl_image_format imgFormat = {CL_DEPTH, CL_FLOAT};
 
-    auto image = Image2dHelperUlt<>::create(context, &imgDesc, &imgFormat);
+    std::unique_ptr<Image> image(Image2dHelperUlt<>::create(context, &imgDesc, &imgFormat));
     image->setMcsSurfaceInfo(msi);
-    cl_mem memObj = image;
+    cl_mem memObj = image.get();
 
     retVal = clSetKernelArg(
         pMultiDeviceKernel,
@@ -592,8 +608,6 @@ HWTEST2_F(ImageSetArgTest, givenDepthFormatWhenSetArgIsCalledThenProgramAuxField
     EXPECT_EQ(0u, surfaceState->getAuxiliarySurfaceQPitch());
     EXPECT_EQ(msi.multisampleCount, static_cast<uint32_t>(surfaceState->getNumberOfMultisamples()));
     EXPECT_EQ(0u, surfaceState->getAuxiliarySurfaceBaseAddress());
-
-    delete image;
 }
 
 HWTEST_F(ImageSetArgTest, givenMultisampledR32Floatx8x24DepthStencilFormatWhenSetArgIsCalledThenSetMssSurfaceStateStorageParam) {
@@ -630,7 +644,7 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationAndCompressionWhenSetArgOnMultisamp
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    mcsAlloc->setDefaultGmm(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    mcsAlloc->setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     cl_image_desc imgDesc = Image2dDefaults::imageDesc;
     imgDesc.num_samples = 8;
 
@@ -695,7 +709,7 @@ HWTEST_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithUnifiedAuxCapa
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    mcsAlloc->setDefaultGmm(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    mcsAlloc->setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     cl_image_desc imgDesc = Image2dDefaults::imageDesc;
     imgDesc.num_samples = 8;
 
@@ -729,7 +743,7 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithUnifiedAuxCap
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    mcsAlloc->setDefaultGmm(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    mcsAlloc->setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     cl_image_desc imgDesc = Image2dDefaults::imageDesc;
     imgDesc.num_samples = 8;
 
@@ -760,7 +774,7 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithUnifiedAuxCap
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    mcsAlloc->setDefaultGmm(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    mcsAlloc->setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     cl_image_desc imgDesc = Image2dDefaults::imageDesc;
     imgDesc.num_samples = 8;
 
@@ -793,11 +807,11 @@ HWTEST2_F(ImageSetArgTest, givenMcsAllocationWhenSetArgIsCalledWithUnifiedAuxCap
 HWTEST_F(ImageSetArgTest, GivenImageFrom1dBufferWhenSettingKernelArgThenPropertiesAreSetCorrectly) {
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
 
-    auto buffer = clCreateBuffer(context, 0, 4096 * 10, nullptr, nullptr);
+    auto buffer = clUniquePtr(castToObject<Buffer>(clCreateBuffer(context, 0, 4096 * 10, nullptr, nullptr)));
     ASSERT_NE(nullptr, buffer);
 
     cl_image_desc imageDesc = {0};
-    imageDesc.buffer = buffer;
+    imageDesc.buffer = buffer.get();
     imageDesc.image_width = 6400;
     // 2 * (1 << 21) + 5 * (1 << 7) + 0;
     imageDesc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
@@ -806,9 +820,10 @@ HWTEST_F(ImageSetArgTest, GivenImageFrom1dBufferWhenSettingKernelArgThenProperti
     imageFormat.image_channel_data_type = CL_FLOAT;
     imageFormat.image_channel_order = CL_RGBA;
     cl_int retVal;
-    auto imageFromBuffer = Image::validateAndCreateImage(context, nullptr, 0, 0, &imageFormat, &imageDesc, nullptr, retVal);
+    auto image = clUniquePtr(castToObject<Image>(Image::validateAndCreateImage(context, nullptr, 0, 0, &imageFormat, &imageDesc, nullptr, retVal)));
     ASSERT_EQ(CL_SUCCESS, retVal);
-    ASSERT_NE(nullptr, imageFromBuffer);
+    ASSERT_NE(nullptr, image);
+    cl_mem imageFromBuffer = image.get();
 
     retVal = clSetKernelArg(
         pMultiDeviceKernel,
@@ -821,7 +836,6 @@ HWTEST_F(ImageSetArgTest, GivenImageFrom1dBufferWhenSettingKernelArgThenProperti
         ptrOffset(pKernel->getSurfaceStateHeap(),
                   pKernelInfo->argAsImg(0).bindful));
     auto surfaceAddress = surfaceState->getSurfaceBaseAddress();
-    auto image = castToObject<Image>(imageFromBuffer);
 
     EXPECT_EQ(image->getGraphicsAllocation(pClDevice->getRootDeviceIndex())->getGpuAddress(), surfaceAddress);
     if constexpr (supportsLegacyRenderSurfaceState<FamilyType>()) {
@@ -844,17 +858,14 @@ HWTEST_F(ImageSetArgTest, GivenImageFrom1dBufferWhenSettingKernelArgThenProperti
     using LEGACY_RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
     expectShaderChannelSelects<FamilyType>(surfaceState, LEGACY_RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_RED, LEGACY_RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_GREEN,
                                            LEGACY_RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_BLUE, LEGACY_RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ALPHA);
-
-    clReleaseMemObject(imageFromBuffer);
-    clReleaseMemObject(buffer);
 }
 
 HWTEST_F(ImageSetArgTest, GivenImageWithClLuminanceFormatWhenSettingKernelArgThenPropertiesAreSetCorrectly) {
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
     using LEGACY_RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
 
-    Image *luminanceImage = Image3dHelperUlt<LuminanceImage>::create(context);
-    cl_mem memObj = luminanceImage;
+    std::unique_ptr<Image> luminanceImage(Image3dHelperUlt<LuminanceImage>::create(context));
+    cl_mem memObj = luminanceImage.get();
 
     retVal = clSetKernelArg(
         pMultiDeviceKernel,
@@ -876,7 +887,6 @@ HWTEST_F(ImageSetArgTest, GivenImageWithClLuminanceFormatWhenSettingKernelArgThe
     for (auto &surface : surfaces) {
         delete surface;
     }
-    delete luminanceImage;
 }
 
 HWTEST_F(ImageSetArgTest, WhenSettingArgThenImageIsReturned) {
@@ -968,7 +978,7 @@ class ImageMediaBlockSetArgTest : public ImageSetArgTest {
 
 HWTEST_F(ImageMediaBlockSetArgTest, WhenSettingKernelArgImageThenPropertiesAreCorrect) {
     auto gmmHelper = pDevice->getGmmHelper();
-    auto imageMocs = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_IMAGE);
+    auto imageMocs = gmmHelper->getMOCS(*srcAllocation->getDefaultGmm(), GMM_RESOURCE_USAGE_OCL_IMAGE);
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
     cl_mem memObj = srcImage;
 

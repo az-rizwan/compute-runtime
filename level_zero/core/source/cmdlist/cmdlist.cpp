@@ -12,19 +12,23 @@
 #include "shared/source/debugger/debugger_l0.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/api_specific_config.h"
+#include "shared/source/helpers/common_types.h"
 #include "shared/source/helpers/cpu_copy_helper.h"
 #include "shared/source/helpers/engine_control.h"
 #include "shared/source/helpers/engine_node_helper.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/indirect_heap/indirect_heap.h"
+#include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/memory_manager/internal_allocation_storage.h"
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/memory_manager/prefetch_manager.h"
 #include "shared/source/os_interface/os_context.h"
+#include "shared/source/os_interface/os_interface.h"
 #include "shared/source/os_interface/os_time.h"
 #include "shared/source/page_fault_manager/cpu_page_fault_manager.h"
+#include "shared/source/utilities/pool_allocators.h"
 #include "shared/source/utilities/tag_allocator.h"
 
 #include "level_zero/core/source/cmdlist/cmdlist_launch_params.h"
@@ -38,10 +42,43 @@
 #include "level_zero/core/source/kernel/kernel.h"
 #include "level_zero/core/source/kernel/kernel_imp.h"
 #include "level_zero/core/source/module/module_imp.h"
+#include "level_zero/core/source/semaphore/external_semaphore_imp.h"
 #include "level_zero/experimental/source/graph/graph.h"
 #include "level_zero/tools/source/metrics/metric.h"
 
+#include <algorithm>
+
 namespace L0 {
+
+void NEO_HOST_FUNCTION_CALLBACK CommandList::semaphoreWaitHostFunction(void *data) {
+    DEBUG_BREAK_IF(data == nullptr);
+    auto extSemaphoreHostFnData = static_cast<ExternalSemaphoreHostFunctionData *>(data);
+    auto &cmdList = extSemaphoreHostFnData->cmdList;
+    auto osInterface = cmdList.device->getOsInterface();
+    DEBUG_BREAK_IF(osInterface == nullptr);
+
+    ExternalSemaphoreImp::semaphoreWait(*osInterface->getDriverModel(), extSemaphoreHostFnData->operationData);
+
+    if (cmdList.isImmediateType()) {
+        std::lock_guard<std::mutex> lock(cmdList.externalSemaphoreHostFunctionDataMutex);
+        cmdList.externalSemaphoreHostFunctionData.erase(extSemaphoreHostFnData->self);
+    }
+}
+
+void NEO_HOST_FUNCTION_CALLBACK CommandList::semaphoreSignalHostFunction(void *data) {
+    DEBUG_BREAK_IF(data == nullptr);
+    auto extSemaphoreHostFnData = static_cast<ExternalSemaphoreHostFunctionData *>(data);
+    auto &cmdList = extSemaphoreHostFnData->cmdList;
+    auto osInterface = cmdList.device->getOsInterface();
+    DEBUG_BREAK_IF(osInterface == nullptr);
+
+    ExternalSemaphoreImp::semaphoreSignal(*osInterface->getDriverModel(), extSemaphoreHostFnData->operationData);
+
+    if (cmdList.isImmediateType()) {
+        std::lock_guard<std::mutex> lock(cmdList.externalSemaphoreHostFunctionDataMutex);
+        cmdList.externalSemaphoreHostFunctionData.erase(extSemaphoreHostFnData->self);
+    }
+}
 
 CmdListNonUniformLaunch::CmdListNonUniformLaunch(const CmdListNonUniformLaunchArgs &launchArgs) : args(launchArgs) {
     struct DimensionSegment {
@@ -124,11 +161,15 @@ CommandList::~CommandList() {
     if (cmdQImmediate) {
         cmdQImmediate->destroy();
     }
-    if (cmdQImmediateCopyOffload) {
-        cmdQImmediateCopyOffload->destroy();
+    for (auto copyOffloadQueue : cmdQImmediateCopyOffload) {
+        if (copyOffloadQueue) {
+            copyOffloadQueue->destroy();
+        }
     }
-    if (copyOffloadSubCmdList) {
-        copyOffloadSubCmdList->destroy();
+    for (auto copyOffloadStreamCmdList : copyOffloadSubCmdLists) {
+        if (copyOffloadStreamCmdList) {
+            copyOffloadStreamCmdList->destroy();
+        }
     }
     removeDeallocationContainerData();
     if (!isImmediateType()) {
@@ -199,7 +240,7 @@ void CommandList::removeMemoryPrefetchAllocations() {
     }
 }
 
-void CommandList::storeFillPatternResourcesForReuse() {
+void CommandList::storeAppendResourcesForReuse() {
     for (auto &patternAlloc : this->patternAllocations) {
         device->storeReusableAllocation(*patternAlloc);
     }
@@ -208,6 +249,71 @@ void CommandList::storeFillPatternResourcesForReuse() {
         patternTag->returnTag();
     }
     this->patternTags.clear();
+    for (auto &timestampsDataAllocation : this->queryKernelTimestampsDataAllocations) {
+        if (timestampsDataAllocation->isView()) {
+            device->getNEODevice()->getDeviceTimestampViewPoolAllocator().free(timestampsDataAllocation);
+        } else {
+            device->storeReusableAllocation(*timestampsDataAllocation);
+        }
+    }
+    this->queryKernelTimestampsDataAllocations.clear();
+    this->queryKernelTimestampsDataUsedSize = 0;
+}
+
+NEO::GraphicsAllocation *CommandList::reserveQueryKernelTimestampsData(size_t size, size_t &offsetInAllocation) {
+    auto &allocations = this->queryKernelTimestampsDataAllocations;
+    if (allocations.empty() || this->queryKernelTimestampsDataUsedSize + size > allocations.back()->getUnderlyingBufferSize()) {
+        auto neoDevice = device->getNEODevice();
+        auto &timestampViewPoolAllocator = neoDevice->getDeviceTimestampViewPoolAllocator();
+        auto immediateCsr = isImmediateType() ? getCsr(false) : nullptr;
+        constexpr auto allocationType = NEO::AllocationType::gpuTimestampDeviceBuffer;
+
+        if (immediateCsr != nullptr && !allocations.empty()) {
+            auto retiredAllocation = allocations.back();
+            allocations.pop_back();
+            const auto taskCount = immediateCsr->peekTaskCount() + 1;
+            if (retiredAllocation->isView()) {
+                timestampViewPoolAllocator.free(retiredAllocation, {{immediateCsr, taskCount}});
+            } else {
+                immediateCsr->getInternalAllocationStorage()->storeAllocationWithTaskCount(std::unique_ptr<NEO::GraphicsAllocation>(retiredAllocation), NEO::AllocationUsage::REUSABLE_ALLOCATION, taskCount);
+            }
+        }
+
+        const size_t alignedSize = alignUp<size_t>(size, MemoryConstants::pageSize64k);
+        NEO::GraphicsAllocation *allocation = nullptr;
+        if (NEO::TimestampViewPoolAllocator::isEnabled(neoDevice->getProductHelper())) {
+            allocation = timestampViewPoolAllocator.allocate(alignedSize);
+        }
+        if (allocation == nullptr && immediateCsr != nullptr) {
+            allocation = immediateCsr->getInternalAllocationStorage()->obtainReusableAllocation(alignedSize, allocationType).release();
+        }
+        if (allocation == nullptr) {
+            allocation = device->obtainReusableAllocation(alignedSize, allocationType);
+        }
+        if (allocation == nullptr) {
+            const auto devices = neoDevice->getDeviceBitfield();
+            NEO::AllocationProperties allocationProperties{device->getRootDeviceIndex(),
+                                                           true,
+                                                           alignedSize,
+                                                           allocationType,
+                                                           devices.count() > 1,
+                                                           false,
+                                                           devices};
+            allocation = device->getDriverHandle()->getMemoryManager()->allocateGraphicsMemoryWithProperties(allocationProperties);
+            UNRECOVERABLE_IF(allocation == nullptr);
+        }
+        allocations.push_back(allocation);
+        this->queryKernelTimestampsDataUsedSize = 0;
+    }
+
+    auto allocation = allocations.back();
+    offsetInAllocation = this->queryKernelTimestampsDataUsedSize;
+    this->queryKernelTimestampsDataUsedSize += size;
+    if (allocation->isView()) {
+        offsetInAllocation += allocation->getOffsetInParent();
+        return allocation->getParentAllocation();
+    }
+    return allocation;
 }
 
 NEO::GraphicsAllocation *CommandList::getAllocationFromHostPtrMap(const void *buffer, uint64_t bufferSize, bool copyOffload, bool *nonUsmHostPtrPartialOverlapFound) {
@@ -362,9 +468,15 @@ NEO::CommandStreamReceiver *CommandList::getCsr(bool copyOffload, ze_result_t &r
 }
 
 NEO::CommandStreamReceiver *CommandList::getCsr(bool copyOffload) const {
-    auto queue = isDualStreamCopyOffloadOperation(copyOffload) ? this->cmdQImmediateCopyOffload : this->cmdQImmediate;
+    return this->getImmediateQueue(copyOffload)->getCsr();
+}
 
-    return queue->getCsr();
+TaskCountType CommandList::getTaskCount(bool copyOffload) const {
+    return this->getImmediateQueue(copyOffload)->getTaskCount();
+}
+
+CommandQueue *CommandList::getImmediateQueue(bool copyOffload) const {
+    return this->isDualStreamCopyOffloadOperation(copyOffload) ? this->cmdQImmediateCopyOffload[this->activeCopyOffloadQueueIndex] : this->cmdQImmediate;
 }
 
 void CommandList::registerWalkerWithProfilingEnqueued(Event *event) {
@@ -419,6 +531,33 @@ ze_result_t CommandList::setKernelState(Kernel *kernel, const ze_group_size_t gr
     return ZE_RESULT_SUCCESS;
 }
 
+bool CommandList::isKernelStateArgumentSizeValid(const NEO::ArgDescriptor &argDescriptor, size_t argSize) {
+    if (false == argDescriptor.is<NEO::ArgDescriptor::argTValue>()) {
+        return true;
+    }
+    const auto &elements = argDescriptor.as<NEO::ArgDescValue>().elements;
+    return std::none_of(elements.begin(), elements.end(), [argSize](const auto &element) {
+        return element.sourceOffset >= argSize;
+    });
+}
+
+ze_result_t CommandList::setKernelStateArgument(const NEO::ArgDescriptor &argDescriptor, void *argument, size_t argSize, const void *argValue) {
+    const size_t argumentSize = argDescriptor.getTraits().argByValSize;
+    if (argDescriptor.is<NEO::ArgDescriptor::argTPointer>() && (argDescriptor.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrLocal)) {
+        memcpy_s(argument, argumentSize, &argSize, sizeof(argSize));
+        return ZE_RESULT_SUCCESS;
+    }
+    if (false == isKernelStateArgumentSizeValid(argDescriptor, argSize)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    if (nullptr == argValue) {
+        memset(argument, 0, argumentSize);
+        return ZE_RESULT_SUCCESS;
+    }
+    memcpy_s(argument, argumentSize, argValue, std::min(argSize, argumentSize));
+    return ZE_RESULT_SUCCESS;
+}
+
 void CommandList::executeCleanupCallbacks() {
     std::vector<CleanupCallbackT> callbacksToExecute;
     callbacksToExecute.swap(this->cleanupCallbacks);
@@ -461,7 +600,7 @@ CommandListAllocatorFn commandListFactoryImmediate[NEO::maxCoreEnumValue] = {};
 ze_result_t CommandList::destroy() {
     if (this->isBcsSplitEnabled()) {
         destroyRecordedBcsSplitResources();
-        this->device->bcsSplit->releaseResources();
+        this->device->bcsSplit->releaseResources(false);
     }
     if (isImmediateType() && !this->cmdQImmediate) {
         if (NEO::Debugger::isDebugEnabled(internalUsage) && device->getL0Debugger() && this->debuggerQueueNotified) {
@@ -833,6 +972,7 @@ ze_result_t CommandList::initializeImmediateResources() {
         return returnValue;
     }
 
+    commandQueue->setQueueThrottle(this->queueThrottle);
     this->cmdQImmediate = commandQueue;
     returnValue = initialize(device, this->engineGroupType, this->flags);
     if (returnValue != ZE_RESULT_SUCCESS) {
@@ -859,12 +999,17 @@ ze_result_t CommandList::initializeImmediateResources() {
 
 void CommandList::enableBcsSplit() {
     if (device->getNEODevice()->isBcsSplitSupported() && !internalUsage && !isBcsSplitEnabled()) {
+        const bool copyOffloadOnly = NEO::debugManager.flags.SplitBcsCopyOffloadOnly.getIfNotDefault(device->getProductHelper().getBcsSplitSettings(device->getHwInfo()).copyOffloadOnly);
+        if (copyOffloadOnly && !isCopyOffloadEnabled()) {
+            return;
+        }
+        auto isAggregatedModeEnabled = NEO::debugManager.flags.SplitBcsAggregatedEventsMode.getIfNotDefault(device->getHwInfo().caps.bcsSplitAggregatedModeEnabled);
         if (isImmediateType()) {
-            this->bcsSplitMode = getDevice()->bcsSplit->setupDevice(getCsr(false), isCopyOffloadEnabled()) ? BcsSplitParams::BcsSplitMode::immediate : BcsSplitParams::BcsSplitMode::disabled;
-        } else if (isInOrderExecutionEnabled() && device->getProductHelper().useAdditionalBlitProperties() && (NEO::debugManager.flags.SplitBcsForRegularCmdList.get() != 0)) {
+            this->bcsSplitMode = getDevice()->bcsSplit->setupDevice(getCsr(false), isCopyOffloadEnabled(), this->immediateQueuePriority == ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH) ? BcsSplitParams::BcsSplitMode::immediate : BcsSplitParams::BcsSplitMode::disabled;
+        } else if (isInOrderExecutionEnabled() && isAggregatedModeEnabled && (NEO::debugManager.flags.SplitBcsForRegularCmdList.get() != 0)) {
             auto csr = getDevice()->getNEODevice()->getDefaultEngine().commandStreamReceiver;
             auto isCopyEnabled = isCopyOnly(true);
-            bcsSplitMode = getDevice()->bcsSplit->setupDevice(csr, isCopyEnabled) ? BcsSplitParams::BcsSplitMode::recorded : BcsSplitParams::BcsSplitMode::disabled;
+            bcsSplitMode = getDevice()->bcsSplit->setupDevice(csr, isCopyEnabled, false) ? BcsSplitParams::BcsSplitMode::recorded : BcsSplitParams::BcsSplitMode::disabled;
         }
     }
 }
@@ -881,6 +1026,7 @@ void CommandList::enableCopyOperationOffload() {
         if (!isInOrderExecutionEnabled()) {
             this->copyOffloadMode = CopyOffloadModes::disabled;
         }
+        this->copyOffloadWriteStreamAllowed = isCopyOffloadWriteEngineAllowed(device->getCopyEngineOrdinal());
         return;
     }
 
@@ -888,8 +1034,6 @@ void CommandList::enableCopyOperationOffload() {
         // No need to create internal bcs queue
         return;
     }
-
-    ze_command_queue_mode_t immediateQueueMode = this->isSyncModeQueue ? ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS : ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
 
     NEO::CommandStreamReceiver *copyCsr = nullptr;
     uint32_t ordinal = device->getCopyEngineOrdinal();
@@ -914,23 +1058,53 @@ void CommandList::enableCopyOperationOffload() {
         return;
     }
 
+    this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = createCopyOffloadCmdQImmediate(copyCsr, ordinal, queueOwnershipTaken);
+
+    if (isCopyOffloadWriteEngineAllowed(ordinal)) {
+        NEO::CommandStreamReceiver *writeCopyCsr = nullptr;
+        bool writeQueueOwnershipTaken = false;
+        device->getCsrForOrdinalAndIndex(&writeCopyCsr, ordinal, DualStreamCopyOffload::copyOffloadWriteIndex, immediateQueuePriority, std::nullopt, this->powerHint, &writeQueueOwnershipTaken);
+        UNRECOVERABLE_IF(!writeCopyCsr);
+
+        if (writeCopyCsr->getOsContext().getEngineType() != copyCsr->getOsContext().getEngineType()) {
+            this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadWriteIndex] = createCopyOffloadCmdQImmediate(writeCopyCsr, ordinal, writeQueueOwnershipTaken);
+        } else if (writeQueueOwnershipTaken) {
+            writeCopyCsr->releaseQueueOwnership();
+        }
+    }
+}
+
+bool CommandList::isCopyOffloadCmdQImmediate(const CommandQueue *cmdQ) const {
+    return (cmdQ != nullptr) && (std::find(this->cmdQImmediateCopyOffload.begin(), this->cmdQImmediateCopyOffload.end(), cmdQ) != this->cmdQImmediateCopyOffload.end());
+}
+
+bool CommandList::isCopyOffloadWriteEngineAllowed(uint32_t copyEngineOrdinal) const {
+    if (!this->copyOffloadWriteEngineSupported || !isInOrderExecutionEnabled()) {
+        return false;
+    }
+
+    return device->isQueueGroupOrdinalAndIndexValid(copyEngineOrdinal, DualStreamCopyOffload::copyOffloadWriteIndex);
+}
+
+CommandQueue *CommandList::createCopyOffloadCmdQImmediate(NEO::CommandStreamReceiver *copyCsr, uint32_t ordinal, bool queueOwnershipTaken) {
     ze_command_queue_desc_t copyQueueDesc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
     copyQueueDesc.ordinal = ordinal;
-    copyQueueDesc.mode = immediateQueueMode;
+    copyQueueDesc.mode = this->isSyncModeQueue ? ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS : ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
     copyQueueDesc.priority = immediateQueuePriority;
 
     ze_result_t returnValue = ZE_RESULT_SUCCESS;
     auto offloadCommandQueue = CommandQueue::create(device, copyCsr, &copyQueueDesc, true, false, true, returnValue);
     UNRECOVERABLE_IF(!offloadCommandQueue);
+    offloadCommandQueue->setQueueThrottle(this->queueThrottle);
     if (queueOwnershipTaken) {
         offloadCommandQueue->takeCsrQueueOwnership(std::nullopt, this->powerHint);
     }
 
-    this->cmdQImmediateCopyOffload = offloadCommandQueue;
-
     if (NEO::Debugger::isDebugEnabled(internalUsage) && device->getL0Debugger()) {
         device->getL0Debugger()->notifyCommandQueueCreated(device->getNEODevice());
     }
+
+    return offloadCommandQueue;
 }
 
 void CommandList::setStreamPropertiesDefaultSettings(NEO::StreamProperties &streamProperties) {
@@ -1009,7 +1183,7 @@ uint64_t CommandList::getInOrderExecDeviceGpuAddress() const {
     return gpuAddress;
 }
 
-size_t CommandList::getInOrderExecHostRequiredSize() const {
+size_t CommandList::getInOrderExecHostSlotRequiredSize() const {
     size_t size = 0;
     if (isInOrderExecutionEnabled()) {
         size = inOrderExecInfo->getHostNodeWriteSize();
@@ -1017,13 +1191,41 @@ size_t CommandList::getInOrderExecHostRequiredSize() const {
     return size;
 }
 
-uint64_t CommandList::getInOrderExecHostGpuAddress() const {
+size_t CommandList::getInOrderExecHostRequiredSize() const {
+    size_t size = 0;
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        if (getInOrderExecHostGpuAddress(hostCounterSlot) != 0) {
+            size += getInOrderExecHostSlotRequiredSize();
+        }
+    }
+    return size;
+}
+
+uint64_t CommandList::getInOrderExecHostGpuAddress(uint32_t hostCounterSlot) const {
     uint64_t gpuAddress = 0;
     if (isInOrderExecutionEnabled()) {
-        gpuAddress = inOrderExecInfo->getHostNodeGpuAddress();
+        gpuAddress = inOrderExecInfo->getHostNodeGpuAddress(hostCounterSlot);
         UNRECOVERABLE_IF(!isAligned(gpuAddress, sizeof(uint64_t)));
     }
     return gpuAddress;
+}
+
+static_assert(DualStreamCopyOffload::getHostCounterSlot(DualStreamCopyOffload::numCopyOffloadQueues - 1) < NEO::InOrderExecInfo::maxHostCounterSlots);
+
+uint32_t CommandList::getCopyOffloadHostCounterSlot() {
+    const auto hostCounterSlot = DualStreamCopyOffload::getHostCounterSlot(this->activeCopyOffloadQueueIndex);
+    if (!inOrderExecInfo->hasHostCounterSlot(hostCounterSlot)) {
+        inOrderExecInfo->addHostCounterSlot(hostCounterSlot, this->device->getHostInOrderCounterAllocator()->getTag());
+    }
+    return hostCounterSlot;
+}
+
+void CommandList::addInOrderHostCountersToResidency(NEO::CommandContainer &container) const {
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        if (auto hostCounterAllocation = inOrderExecInfo->getHostCounterAllocation(hostCounterSlot)) {
+            container.addToResidencyContainer(hostCounterAllocation);
+        }
+    }
 }
 
 void CommandList::enableSynchronizedDispatch(NEO::SynchronizedDispatchMode mode) {
@@ -1050,24 +1252,6 @@ void CommandList::setInterruptEventsCsr(NEO::CommandStreamReceiver &csr) {
 void CommandList::setForSubCopyBcsSplit() {
     copyOffloadMode = CopyOffloadModes::disabled;
     bcsSplitMode = BcsSplitParams::BcsSplitMode::disabled;
-}
-
-void CommandList::resetBcsSplitEvents(bool release) {
-    device->bcsSplit->events.resetAggregatedEventsStateForRecordedSubmission(this->eventsForRecordedBcsSplit, !release);
-
-    if (release) {
-        this->eventsForRecordedBcsSplit.clear();
-    }
-}
-
-void CommandList::dispatchRecordedBcsSplit() {
-    if (this->bcsSplitMode != BcsSplitParams::BcsSplitMode::recorded) {
-        return;
-    }
-
-    resetBcsSplitEvents(false);
-
-    device->bcsSplit->dispatchRecordedCmdLists(this->subCmdListsForRecordedBcsSplit);
 }
 
 BcsSplitParams::CmdListsForSplitContainer CommandList::getRegularCmdListsForSplit(size_t totalTransferSize, size_t perEngineMaxSize, size_t splitQueuesCount) {
@@ -1101,13 +1285,17 @@ void CommandList::ensureSubCmdLists(size_t count) {
     }
 }
 
-void CommandList::ensureCopyOffloadSubCmdList() {
-    if (this->copyOffloadSubCmdList == nullptr) {
+bool CommandList::isCopyOffloadStreamUsed() const {
+    return std::any_of(this->copyOffloadStreamUsed.begin(), this->copyOffloadStreamUsed.end(), [](bool streamUsed) { return streamUsed; });
+}
+
+void CommandList::ensureCopyOffloadSubCmdList(size_t queueIndex) {
+    if (this->copyOffloadSubCmdLists[queueIndex] == nullptr) {
         ze_result_t returnValue = ZE_RESULT_SUCCESS;
-        this->copyOffloadSubCmdList = CommandList::create(device, NEO::EngineGroupType::copy, 0, returnValue, true);
+        this->copyOffloadSubCmdLists[queueIndex] = CommandList::create(device, NEO::EngineGroupType::copy, 0, returnValue, true);
         UNRECOVERABLE_IF(returnValue != ZE_RESULT_SUCCESS);
     }
-    this->copyOffloadStreamUsed = true;
+    this->copyOffloadStreamUsed[queueIndex] = true;
 }
 
 void CommandList::storeEventsForBcsSplit(BcsSplitParams::SplitEventPackage *package) {
@@ -1119,7 +1307,8 @@ void CommandList::destroyRecordedBcsSplitResources() {
         subCmdList->destroy();
     }
     this->subCmdListsForRecordedBcsSplit.clear();
-    resetBcsSplitEvents(true);
+    device->bcsSplit->events.resetAggregatedEventsStateForRecordedSubmission(this->eventsForRecordedBcsSplit, false, true);
+    this->eventsForRecordedBcsSplit.clear();
 }
 
 void CommandList::getPatchPreambleFullData(uint64_t &outCounterValue,

@@ -18,10 +18,11 @@ class WddmTemperatureImp : public OsTemperature, NEO::NonCopyableAndNonMovableCl
   public:
     ze_result_t getProperties(zes_temp_properties_t *pProperties) override;
     ze_result_t getSensorTemperature(double *pTemperature) override;
+    ze_result_t getCriticalTemperature(double *pCriticalTemperature) override { return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE; }
     bool isTempModuleSupported() override;
     void reInit() override {}
     void setSensorType(zes_temp_sensors_t sensorType);
-    WddmTemperatureImp(OsSysman *pOsSysman);
+    WddmTemperatureImp(OsSysman *pOsSysman, ze_bool_t onSubdevice, uint32_t subdeviceId, uint32_t sensorIndex);
     WddmTemperatureImp() = default;
     ~WddmTemperatureImp() override = default;
 
@@ -29,6 +30,7 @@ class WddmTemperatureImp : public OsTemperature, NEO::NonCopyableAndNonMovableCl
     WddmSysmanImp *pWddmSysmanImp = nullptr;
     KmdSysManager *pKmdSysManager = nullptr;
     zes_temp_sensors_t type = ZES_TEMP_SENSORS_GLOBAL;
+    uint32_t sensorIndex = 0;
 };
 
 } // namespace Sysman

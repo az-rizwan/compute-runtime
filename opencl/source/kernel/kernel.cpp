@@ -174,6 +174,9 @@ void Kernel::patchWithImplicitSurface(uint64_t ptrToPatchInCrossThreadData, Grap
             if (surfaceState) {
                 Buffer::setSurfaceState(&clDevice.getDevice(), surfaceState, false, false, sizeToPatch, addressToPatch, 0, &allocation, 0, 0,
                                         areMultipleSubDevicesInContext());
+                if (auto bindlessHeapsHelper = clDevice.getDevice().getBindlessHeapsHelper()) {
+                    bindlessHeapsHelper->markStateDirtyAfterReusedSlotWrite(allocation);
+                }
             }
         }
     }
@@ -225,18 +228,14 @@ cl_int Kernel::initialize() {
     }
 
     // allocate our own SSH, if necessary
-    sshLocalSize = heapInfo.surfaceStateHeapSize;
-    if (sshLocalSize) {
+    sshLocalSize = static_cast<uint32_t>(kernelInfo.getSurfaceStateHeapSize(gfxCoreHelper.getRenderSurfaceStateSize(rootDeviceEnvironment)));
+    if (heapInfo.surfaceStateHeapSize) {
         pSshLocal = std::make_unique_for_overwrite<char[]>(sshLocalSize);
 
         // copy the ssh into our local copy
         memcpy_s(pSshLocal.get(), sshLocalSize,
                  heapInfo.pSsh, heapInfo.surfaceStateHeapSize);
     } else if (NEO::KernelDescriptor::isBindlessAddressingKernel(kernelDescriptor)) {
-        auto surfaceStateSize = static_cast<uint32_t>(gfxCoreHelper.getRenderSurfaceStateSize(rootDeviceEnvironment));
-        sshLocalSize = (kernelDescriptor.kernelAttributes.numArgsStateful +
-                        +kernelDescriptor.kernelAttributes.numBindlessImages) *
-                       surfaceStateSize;
         DEBUG_BREAK_IF(kernelDescriptor.kernelAttributes.numArgsStateful != kernelDescriptor.getBindlessOffsetToSurfaceState().size());
         pSshLocal = std::make_unique<char[]>(sshLocalSize);
     }
@@ -425,6 +424,8 @@ cl_int Kernel::cloneKernel(Kernel *pSourceKernel) {
                            pSourceKernel->getKernelArgInfo(i).allocId);
             break;
         case BUFFER_OBJ:
+        case IMAGE_OBJ:
+        case SAMPLER_OBJ:
             setArg(i, pSourceKernel->getKernelArgInfo(i).size, &pSourceKernel->getKernelArgInfo(i).object);
             break;
         default:
@@ -1912,6 +1913,9 @@ cl_int Kernel::checkCorrectImageAccessQualifier(cl_uint argIndex,
         MemObj *pMemObj = nullptr;
         withCastToInternal(mem, &pMemObj);
         if (pMemObj) {
+            if (!castToObject<Image>(mem)) {
+                return CL_INVALID_MEM_OBJECT;
+            }
             auto accessQualifier = arg.getTraits().accessQualifier;
             cl_mem_flags flags = pMemObj->getFlags();
             if ((accessQualifier == KernelArgMetadata::AccessReadOnly && ((flags | CL_MEM_WRITE_ONLY) == flags)) ||

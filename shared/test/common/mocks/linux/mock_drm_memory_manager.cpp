@@ -54,7 +54,7 @@ TestedDrmMemoryManager::TestedDrmMemoryManager(bool enableLocalMemory,
 BufferObject *TestedDrmMemoryManager::findAndReferenceSharedBufferObject(int boHandle, uint32_t rootDeviceIndex) {
     if (failOnfindAndReferenceSharedBufferObject) {
         auto drmMock = DrmMockCustom::create(*executionEnvironment->rootDeviceEnvironments[rootDeviceIndex]);
-        auto patIndex = drmMock->getPatIndex(nullptr, AllocationType::buffer, CacheRegion::defaultRegion, CachePolicy::writeBack, false, false, false);
+        auto patIndex = drmMock->getPatIndex(nullptr, AllocationType::buffer, CachePolicy::writeBack, false, false);
         return new (std::nothrow) BufferObject(rootDeviceIndex, drmMock.release(), patIndex, boHandle, 4096u, 2u);
     }
     return MemoryManagerCreate<DrmMemoryManager>::findAndReferenceSharedBufferObject(boHandle, rootDeviceIndex);
@@ -68,9 +68,9 @@ void TestedDrmMemoryManager::injectPinBB(BufferObject *newPinBB, uint32_t rootDe
 }
 
 DrmGemCloseWorker *TestedDrmMemoryManager::getgemCloseWorker() { return this->gemCloseWorker.get(); }
-void TestedDrmMemoryManager::forceLimitedRangeAllocator(uint64_t range) {
+void TestedDrmMemoryManager::reinitGfxPartition(uint64_t gpuAddressSpace) {
     for (auto &gfxPartition : gfxPartitions) {
-        gfxPartition->init(range, getSizeToReserve(), 0, 1, false, 0u, range + 1, nullptr);
+        gfxPartition->init(gpuAddressSpace, getSizeToReserve(), 0, 1, false, 0u, gpuAddressSpace + 1, nullptr);
     }
 }
 void TestedDrmMemoryManager::overrideGfxPartition(GfxPartition *newGfxPartition) { gfxPartitions[0].reset(newGfxPartition); }

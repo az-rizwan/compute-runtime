@@ -19,27 +19,12 @@ class MockWddmAllocation : public WddmAllocation {
                                                                                 nullptr, 0, 0, nullptr, MemoryPool::memoryNull, 0u, 3u),
                                                                  gpuPtr(gpuAddress), handle(handles[0]) {
         for (uint32_t i = 0; i < numGmms; i++) {
-            setGmm(new MockGmm(gmmHelper), i);
+            setGmm(std::make_unique<MockGmm>(gmmHelper), i);
             setHandle(ALLOCATION_HANDLE, i);
         }
     }
-    void clearGmms() {
-        for (uint32_t i = 0; i < getNumGmms(); i++) {
-            delete getGmm(i);
-        }
-        gmms.clear();
-    }
-    ~MockWddmAllocation() override {
-        clearGmms();
-    }
-    void resizeGmms(size_t newSize) {
-        clearGmms();
-        gmms.resize(newSize);
-        handles.resize(newSize);
-    }
     using GraphicsAllocation::parentAllocation;
     using WddmAllocation::cpuPtr;
-    using WddmAllocation::gmms;
     using WddmAllocation::handles;
     using WddmAllocation::memoryPool;
     using WddmAllocation::ntSecureHandle;

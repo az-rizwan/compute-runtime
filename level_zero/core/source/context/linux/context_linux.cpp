@@ -15,6 +15,7 @@
 #include "level_zero/core/source/context/context.h"
 #include "level_zero/core/source/driver/driver_handle.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -47,32 +48,30 @@ uint8_t Context::isDrmOpaqueHandleSupported(IpcHandleType *handleType) {
                      "Forcing IPC socket fallback instead of pidfd\n");
         return OpaqueHandlingType::sockets;
     }
-    if (NEO::SysCalls::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY) == -1) {
-        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "prctl Syscall for PR_SET_PTRACER, PR_SET_PTRACER_ANY failed: %s\n", strerror(errno));
+    auto pidfdUnavailable = [](const char *reason) -> uint8_t {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "%s: %s\n", reason, strerror(errno));
         if (NEO::debugManager.flags.EnableIpcSocketFallback.get()) {
             PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
                          "pidfd unavailable, but socket fallback is enabled - opaque handles still supported\n");
             return OpaqueHandlingType::sockets;
         }
         return OpaqueHandlingType::none;
-    } else {
-        // Verify pidfdopen and pidfdgetfd syscalls are available
-        int testPidfd = NEO::SysCalls::pidfdopen(-1, 0);
-        if (testPidfd == -1 && errno == ENOSYS) {
-            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                         "pidfd_open syscall not available: %s\n", strerror(errno));
-            if (NEO::debugManager.flags.EnableIpcSocketFallback.get()) {
-                PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                             "pidfd unavailable, but socket fallback is enabled - opaque handles still supported\n");
-                return OpaqueHandlingType::sockets;
-            }
-            return OpaqueHandlingType::none;
-        }
-        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                     "pidfd approach for IPC handles is supported\n");
-        initOpaqueHandleResources();
-        return OpaqueHandlingType::pidfd;
+    };
+    if (NEO::SysCalls::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY) == -1) {
+        return pidfdUnavailable("prctl Syscall for PR_SET_PTRACER, PR_SET_PTRACER_ANY failed");
     }
+    int testPidfd = NEO::SysCalls::pidfdopen(-1, 0);
+    if (testPidfd == -1 && errno == ENOSYS) {
+        return pidfdUnavailable("pidfd_open syscall not available");
+    }
+    // A reachable pidfd_getfd rejects pidfd -1 with EBADF; seccomp filters (e.g. Docker's default profile) fail it first.
+    if (NEO::SysCalls::pidfdgetfd(-1, -1, 0) != -1 || errno != EBADF) {
+        return pidfdUnavailable("pidfd_getfd syscall not usable");
+    }
+    PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                 "pidfd approach for IPC handles is supported\n");
+    initOpaqueHandleResources();
+    return OpaqueHandlingType::pidfd;
 }
 
 Context::OpaqueHandleImportResult Context::importOpaqueHandleWithFallback(uint64_t handle,
@@ -154,7 +153,7 @@ Context::OpaqueHandleImportResult Context::importOpaqueHandleWithFallback(uint64
     return {importHandle, handleRetrieved || socketFallbackSuccess, opaqueHandlesAttempted};
 }
 
-std::pair<NEO::GraphicsAllocation *, void *> Context::importOpaqueFdHandle(NEO::Device *neoDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, uint64_t physicalOffset) {
+std::pair<NEO::GraphicsAllocation *, void *> Context::importOpaqueFdHandle(NEO::Device *neoDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData) {
     const auto imported = importOpaqueHandleWithFallback(handle, processId, std::nullopt, reservedHandleData, neoDevice);
     if (!imported.success) {
         return {nullptr, nullptr};
@@ -175,8 +174,7 @@ std::pair<NEO::GraphicsAllocation *, void *> Context::importOpaqueFdHandle(NEO::
         static_assert(NEO::NonCopyableAndNonMovable<ScopedImportFd>);
 
         NEO::GraphicsAllocation *alloc = nullptr;
-        NEO::SvmAllocationData allocData(neoDevice->getRootDeviceIndex());
-        auto ptr = driverHandle->importFdHandle(neoDevice, flags, fd, allocationType, isHostIpcAllocation, nullptr, &alloc, allocData, compressedMemory, physicalOffset);
+        auto ptr = driverHandle->importFdHandle(neoDevice, flags, fd, allocationType, isHostIpcAllocation, nullptr, &alloc, importedAllocData, compressedMemory, physicalOffset);
         if (alloc && scopedFd.owned) {
             alloc->setSharedHandle(NEO::Sharing::nonSharedResource);
         }

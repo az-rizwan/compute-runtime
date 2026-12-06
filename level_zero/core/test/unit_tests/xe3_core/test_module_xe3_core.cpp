@@ -5,13 +5,17 @@
  *
  */
 
+#include "shared/source/helpers/hw_info.h"
+#include "shared/source/xe3_core/hw_cmds_base.h"
+#include "shared/source/xe3_core/hw_info_xe3_core.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_device.h"
-#include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/core/test/unit_tests/mocks/mock_device.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_kernel.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_module.h"
+
+#include "per_product_test_definitions.h"
 
 namespace NEO {
 class Device;
@@ -30,7 +34,7 @@ XE3_CORETEST_F(Xe3KernelSetupTests, givenParamsWhenSetupGroupSizeThenNumThreadsP
         NEO::Device *mockNeoDevice(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
         MockDeviceImp l0Device(mockNeoDevice);
 
-        Mock<KernelImp> kernel;
+        Mock<KernelImp> kernel(mockNeoDevice->getGmmHelper());
         kernel.descriptor.kernelAttributes.numGrfRequired = 128u;
         kernel.enableForcingOfGenerateLocalIdByHw = true;
         Mock<Module> module(&l0Device, nullptr);
@@ -54,7 +58,7 @@ XE3_CORETEST_F(Xe3KernelSetupTests, givenParamsWhenSetupGroupSizeThenNumThreadsP
         NEO::Device *mockNeoDevice(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
         MockDeviceImp l0Device(mockNeoDevice);
 
-        Mock<KernelImp> kernel;
+        Mock<KernelImp> kernel(mockNeoDevice->getGmmHelper());
         kernel.descriptor.kernelAttributes.numGrfRequired = 160u;
         kernel.enableForcingOfGenerateLocalIdByHw = true;
         Mock<Module> module(&l0Device, nullptr);
@@ -77,7 +81,7 @@ XE3_CORETEST_F(Xe3KernelSetupTests, givenParamsWhenSetupGroupSizeThenNumThreadsP
         NEO::Device *mockNeoDevice(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
         MockDeviceImp l0Device(mockNeoDevice);
 
-        Mock<KernelImp> kernel;
+        Mock<KernelImp> kernel(mockNeoDevice->getGmmHelper());
         kernel.descriptor.kernelAttributes.numGrfRequired = 192u;
         kernel.enableForcingOfGenerateLocalIdByHw = true;
         Mock<Module> module(&l0Device, nullptr);
@@ -100,7 +104,7 @@ XE3_CORETEST_F(Xe3KernelSetupTests, givenParamsWhenSetupGroupSizeThenNumThreadsP
         NEO::Device *mockNeoDevice(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
         MockDeviceImp l0Device(mockNeoDevice);
 
-        Mock<KernelImp> kernel;
+        Mock<KernelImp> kernel(mockNeoDevice->getGmmHelper());
         kernel.descriptor.kernelAttributes.numGrfRequired = 256u;
         kernel.enableForcingOfGenerateLocalIdByHw = true;
         Mock<Module> module(&l0Device, nullptr);
@@ -123,7 +127,7 @@ XE3_CORETEST_F(Xe3KernelSetupTests, givenParamsWhenSetupGroupSizeThenNumThreadsP
         NEO::Device *mockNeoDevice(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
         MockDeviceImp l0Device(mockNeoDevice);
 
-        Mock<KernelImp> kernel;
+        Mock<KernelImp> kernel(mockNeoDevice->getGmmHelper());
         kernel.descriptor.kernelAttributes.numGrfRequired = 512u;
         kernel.enableForcingOfGenerateLocalIdByHw = true;
         Mock<Module> module(&l0Device, nullptr);

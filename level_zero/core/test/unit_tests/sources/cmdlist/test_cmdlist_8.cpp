@@ -14,7 +14,9 @@
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
+#include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/mocks/mock_ostime.h"
+#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test_checks_shared.h"
 
@@ -116,12 +118,12 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
     for (size_t i = 0; i < sizes.size(); i++) {
 
         CpuMemCopyInfo copyInfoDeviceUsmToHostUsm(hostPtr, devicePtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoDeviceUsmToHostUsm, false);
+        cmdList.obtainAllocData(copyInfoDeviceUsmToHostUsm, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoDeviceUsmToHostUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoDeviceUsmToHostUsm.dstAllocInfo.svmAlloc);
 
         CpuMemCopyInfo copyInfoDeviceUsmToHostImported(importedPtr, devicePtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoDeviceUsmToHostImported, false);
+        cmdList.obtainAllocData(copyInfoDeviceUsmToHostImported, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoDeviceUsmToHostImported.srcAllocInfo.svmAlloc);
         EXPECT_EQ(nullptr, copyInfoDeviceUsmToHostImported.dstAllocInfo.svmAlloc);
 
@@ -129,12 +131,12 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoDeviceUsmToHostImported.dstIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoHostUsmToDeviceUsm(devicePtr, hostPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostUsmToDeviceUsm, false);
+        cmdList.obtainAllocData(copyInfoHostUsmToDeviceUsm, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoHostUsmToDeviceUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostUsmToDeviceUsm.dstAllocInfo.svmAlloc);
 
         CpuMemCopyInfo copyInfoHostImportedToDeviceUsm(devicePtr, importedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostImportedToDeviceUsm, false);
+        cmdList.obtainAllocData(copyInfoHostImportedToDeviceUsm, false, std::nullopt);
         EXPECT_EQ(nullptr, copyInfoHostImportedToDeviceUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostImportedToDeviceUsm.dstAllocInfo.svmAlloc);
 
@@ -142,12 +144,12 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoHostImportedToDeviceUsm.srcIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoSharedUsmToHostUsm(hostPtr, sharedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoSharedUsmToHostUsm, false);
+        cmdList.obtainAllocData(copyInfoSharedUsmToHostUsm, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoSharedUsmToHostUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoSharedUsmToHostUsm.dstAllocInfo.svmAlloc);
 
         CpuMemCopyInfo copyInfoSharedUsmToHostImported(importedPtr, sharedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoSharedUsmToHostImported, false);
+        cmdList.obtainAllocData(copyInfoSharedUsmToHostImported, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoSharedUsmToHostImported.srcAllocInfo.svmAlloc);
         EXPECT_FALSE(device->getDriverHandle()->findAllocationDataForRange(importedPtr, sizes[i], copyInfoSharedUsmToHostImported.dstAllocInfo.svmAlloc));
         EXPECT_NE(nullptr, copyInfoSharedUsmToHostImported.srcAllocInfo.svmAlloc);
@@ -157,12 +159,12 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoSharedUsmToHostImported.dstIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoHostUsmToSharedUsm(sharedPtr, hostPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostUsmToSharedUsm, false);
+        cmdList.obtainAllocData(copyInfoHostUsmToSharedUsm, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoHostUsmToSharedUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostUsmToSharedUsm.dstAllocInfo.svmAlloc);
 
         CpuMemCopyInfo copyInfoHostImportedToSharedUsm(sharedPtr, importedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostImportedToSharedUsm, false);
+        cmdList.obtainAllocData(copyInfoHostImportedToSharedUsm, false, std::nullopt);
         EXPECT_EQ(nullptr, copyInfoHostImportedToSharedUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostImportedToSharedUsm.dstAllocInfo.svmAlloc);
 
@@ -170,14 +172,14 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoHostImportedToSharedUsm.srcIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoHostUsmToHostUsm(hostPtr, hostPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostUsmToHostUsm, false);
+        cmdList.obtainAllocData(copyInfoHostUsmToHostUsm, false, std::nullopt);
         EXPECT_TRUE(device->getDriverHandle()->findAllocationDataForRange(hostPtr, sizes[i], copyInfoHostUsmToHostUsm.srcAllocInfo.svmAlloc));
         EXPECT_TRUE(device->getDriverHandle()->findAllocationDataForRange(hostPtr, sizes[i], copyInfoHostUsmToHostUsm.dstAllocInfo.svmAlloc));
         EXPECT_NE(nullptr, copyInfoHostUsmToHostUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostUsmToHostUsm.dstAllocInfo.svmAlloc);
 
         CpuMemCopyInfo copyInfoHostUsmToHostImported(importedPtr, hostPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostUsmToHostImported, false);
+        cmdList.obtainAllocData(copyInfoHostUsmToHostImported, false, std::nullopt);
         EXPECT_NE(nullptr, copyInfoHostUsmToHostImported.srcAllocInfo.svmAlloc);
         EXPECT_EQ(nullptr, copyInfoHostUsmToHostImported.dstAllocInfo.svmAlloc);
 
@@ -185,7 +187,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoHostUsmToHostImported.dstIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoHostImportedToHostUsm(hostPtr, importedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostImportedToHostUsm, false);
+        cmdList.obtainAllocData(copyInfoHostImportedToHostUsm, false, std::nullopt);
         EXPECT_EQ(nullptr, copyInfoHostImportedToHostUsm.srcAllocInfo.svmAlloc);
         EXPECT_NE(nullptr, copyInfoHostImportedToHostUsm.dstAllocInfo.svmAlloc);
 
@@ -193,7 +195,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
         EXPECT_TRUE(copyInfoHostImportedToHostUsm.srcIsImportedHostPtr);
 
         CpuMemCopyInfo copyInfoHostImportedToHostImported(importedPtr, importedPtr, sizes[i]);
-        cmdList.obtainAllocData(copyInfoHostImportedToHostImported, false);
+        cmdList.obtainAllocData(copyInfoHostImportedToHostImported, false, std::nullopt);
         EXPECT_EQ(nullptr, copyInfoHostImportedToHostImported.srcAllocInfo.svmAlloc);
         EXPECT_EQ(nullptr, copyInfoHostImportedToHostImported.dstAllocInfo.svmAlloc);
 
@@ -202,6 +204,29 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndImportedHostPtr
     }
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, device->getDriverHandle()->releaseImportedPointer(importedPtr));
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenDstSvmAllocProvidedWhenObtainingAllocDataThenProvidedDstSvmAllocIsUsed) {
+    allocateHostBuffer();
+    allocateDeviceBuffer();
+    ze_command_queue_desc_t queueDesc = {};
+    auto queue = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getDefaultEngine().commandStreamReceiver, &queueDesc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    auto svmAllocsManager = device->getDriverHandle()->getSvmAllocsManager();
+    auto hostAllocData = svmAllocsManager->getSVMAlloc(hostPtr);
+    auto deviceAllocData = svmAllocsManager->getSVMAlloc(devicePtr);
+
+    CpuMemCopyInfo copyInfoWithProvidedDstSvmAlloc(devicePtr, hostPtr, storageSize);
+    cmdList.obtainAllocData(copyInfoWithProvidedDstSvmAlloc, false, hostAllocData);
+    EXPECT_EQ(hostAllocData, copyInfoWithProvidedDstSvmAlloc.dstAllocInfo.svmAlloc);
+
+    CpuMemCopyInfo copyInfoWithoutProvidedDstSvmAlloc(devicePtr, hostPtr, storageSize);
+    cmdList.obtainAllocData(copyInfoWithoutProvidedDstSvmAlloc, false, std::nullopt);
+    EXPECT_EQ(deviceAllocData, copyInfoWithoutProvidedDstSvmAlloc.dstAllocInfo.svmAlloc);
 }
 
 HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmHostPtrWhenPreferCopyThroughLockedPtrCalledForH2DThenReturnTrue) {
@@ -230,7 +255,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmHostPtrWh
     cmdList.cmdQImmediate = queue.get();
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
     debugManager.flags.ExperimentalD2HCpuCopyThreshold.set(static_cast<int32_t>(cpuCopyThresholdOverride));
-    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm);
+    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm, true);
     CpuMemCopyInfo cpuMemCopyInfo(nonUsmHostPtr, devicePtr, copySize);
     auto srcFound = device->getDriverHandle()->findAllocationDataForRange(devicePtr, copySize, cpuMemCopyInfo.srcAllocInfo.svmAlloc);
     ASSERT_TRUE(srcFound);
@@ -378,7 +403,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenInOrderImmediateCommandListAndUsmHostP
     ASSERT_TRUE(device->getDriverHandle()->findAllocationDataForRange(devicePtr, 1024, cpuMemCopyInfo.dstAllocInfo.svmAlloc));
 
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
-    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset());
+    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset());
 
     inOrderExecInfo->addCounterValue(1);
     *hostCounter = 0;
@@ -417,7 +442,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenInOrderImmediateCommandListAndUsmHostP
     ASSERT_GE(device->getProductHelper().getCpuCopyThreshold(TransferType::deviceUsmToHostUsm), copySize);
 
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
-    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset());
+    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset());
 
     inOrderExecInfo->addCounterValue(1);
     *hostCounter = 0;
@@ -446,7 +471,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenSyncModeInOrderImmediateCommandListWhe
     ASSERT_GE(device->getProductHelper().getCpuCopyThreshold(TransferType::deviceUsmToHostUsm), copySize);
 
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
-    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset());
+    auto hostCounter = ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset());
 
     inOrderExecInfo->addCounterValue(1);
     *hostCounter = 0;
@@ -478,7 +503,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenMultiPartitionInOrderImmediateCommandL
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
     ASSERT_EQ(2u, inOrderExecInfo->getNumHostPartitionsToWait());
 
-    auto firstPartition = ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset());
+    auto firstPartition = ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset());
     auto secondPartition = ptrOffset(firstPartition, device->getL0GfxCoreHelper().getImmediateWritePostSyncOffset());
 
     inOrderExecInfo->addCounterValue(1);
@@ -516,7 +541,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenInOrderImmediateCommandListWhenCopySiz
 
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
     inOrderExecInfo->addCounterValue(1);
-    *ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset()) = 0;
+    *ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset()) = 0;
 
     auto pauseCountBefore = CpuIntrinsicsTests::pauseCounter.load();
 
@@ -539,7 +564,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenInOrderImmediateCommandListAndNonUsmHo
 
     auto inOrderExecInfo = cmdList.inOrderExecInfo.get();
     inOrderExecInfo->addCounterValue(1);
-    *ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset()) = 0;
+    *ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset()) = 0;
 
     EXPECT_TRUE(cmdList.hasPendingInOrderWork());
     EXPECT_TRUE(cmdList.preferCopyThroughLockedPtr(cpuMemCopyInfo, nullptr, 0, nullptr));
@@ -887,7 +912,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenDeviceUsmAllocationWhenPreferCopyThrou
         GmmRequirements gmmRequirements{};
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
-        deviceAllocation->setDefaultGmm(new Gmm(device->getNEODevice()->getRootDeviceEnvironment().getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, {}, gmmRequirements));
+        deviceAllocation->setDefaultGmm(std::make_unique<Gmm>(device->getNEODevice()->getRootDeviceEnvironment().getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, StorageInfo{}, gmmRequirements));
     }
 
     deviceAllocation->getDefaultGmm()->setCompressionEnabled(false);
@@ -919,7 +944,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenCompressedSourceUsmAllocationWhenPrefe
         GmmRequirements gmmRequirements{};
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
-        deviceAllocation->setDefaultGmm(new Gmm(device->getNEODevice()->getRootDeviceEnvironment().getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, {}, gmmRequirements));
+        deviceAllocation->setDefaultGmm(std::make_unique<Gmm>(device->getNEODevice()->getRootDeviceEnvironment().getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, StorageInfo{}, gmmRequirements));
     }
 
     deviceAllocation->getDefaultGmm()->setCompressionEnabled(true);
@@ -1019,6 +1044,45 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenAggregatedSignalEventWhenPerformCpuMem
     ASSERT_TRUE(Event::isAggregatedEvent(eventObject.get()));
 
     EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.performCpuMemcpy(cpuMemCopyInfo, eventHandle, 0, nullptr));
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenAggregatedWaitEventWhenPreferCopyThroughLockPointerCalledThenReturnTrueOnlyWhenEventIsCompleted) {
+    allocateDeviceBuffer();
+    ze_command_queue_desc_t queueDesc = {};
+    auto queue = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getDefaultEngine().commandStreamReceiver, &queueDesc);
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.copyThroughLockedPtrEnabled = true;
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    constexpr size_t copySize = 4;
+    CpuMemCopyInfo hostToDeviceCopyInfo(devicePtr, nonUsmHostPtr, copySize);
+    CpuMemCopyInfo deviceToHostCopyInfo(nonUsmHostPtr, devicePtr, copySize);
+    cmdList.obtainAllocData(hostToDeviceCopyInfo, false, std::nullopt);
+    cmdList.obtainAllocData(deviceToHostCopyInfo, false, std::nullopt);
+
+    ze_event_counter_based_external_aggregate_storage_desc_t externalStorageDesc = {ZE_STRUCTURE_TYPE_EVENT_COUNTER_BASED_EXTERNAL_AGGREGATE_STORAGE_DESC};
+    externalStorageDesc.deviceAddress = reinterpret_cast<uint64_t *>(ptrOffset(devicePtr, cpuCopyThresholdOverride));
+    externalStorageDesc.incrementValue = 1;
+    externalStorageDesc.completionValue = 3;
+    ze_event_counter_based_desc_t eventDesc = {ZE_STRUCTURE_TYPE_EVENT_COUNTER_BASED_DESC};
+    eventDesc.flags = ZE_EVENT_COUNTER_BASED_FLAG_IMMEDIATE;
+    eventDesc.pNext = &externalStorageDesc;
+    ze_event_handle_t eventHandle = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, Event::counterBasedCreate(context->toHandle(), device->toHandle(), &eventDesc, &eventHandle));
+    std::unique_ptr<L0::Event> eventObject(L0::Event::fromHandle(eventHandle));
+    ASSERT_TRUE(Event::isAggregatedEvent(eventObject.get()));
+
+    auto aggregatedCounter = eventObject->getInOrderExecEventHelper().getBaseHostCpuAddress();
+    ASSERT_NE(nullptr, aggregatedCounter);
+
+    *aggregatedCounter = externalStorageDesc.completionValue - externalStorageDesc.incrementValue;
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(hostToDeviceCopyInfo, nullptr, 1, &eventHandle));
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(deviceToHostCopyInfo, nullptr, 1, &eventHandle));
+
+    *aggregatedCounter = externalStorageDesc.completionValue;
+    EXPECT_TRUE(cmdList.preferCopyThroughLockedPtr(hostToDeviceCopyInfo, nullptr, 1, &eventHandle));
+    EXPECT_TRUE(cmdList.preferCopyThroughLockedPtr(deviceToHostCopyInfo, nullptr, 1, &eventHandle));
 }
 
 HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenGetTransferTypeThenReturnCorrectValue) {
@@ -1228,7 +1292,8 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenGetCpuCopyThre
         TransferType::sharedUsmToSharedUsm};
 
     for (auto transferType : transferTypes) {
-        EXPECT_EQ(productHelper.getCpuCopyThreshold(transferType), cmdList.getCpuCopyThreshold(transferType));
+        EXPECT_EQ(productHelper.getCpuCopyThreshold(transferType), cmdList.getCpuCopyThreshold(transferType, true));
+        EXPECT_EQ(productHelper.getCpuCopyThresholdForNonStagedHostPtr(transferType), cmdList.getCpuCopyThreshold(transferType, false));
     }
 }
 
@@ -1241,10 +1306,61 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndThresholdDebugF
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
     debugManager.flags.ExperimentalH2DCpuCopyThreshold.set(5 * MemoryConstants::megaByte);
-    EXPECT_EQ(5 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm));
+    EXPECT_EQ(5 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm, false));
+    EXPECT_EQ(5 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm, true));
 
     debugManager.flags.ExperimentalD2HCpuCopyThreshold.set(6 * MemoryConstants::megaByte);
-    EXPECT_EQ(6 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm));
+    EXPECT_EQ(6 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm, false));
+    EXPECT_EQ(6 * MemoryConstants::megaByte, cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm, true));
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmHostPtrThatIsNotStagedWhenCheckingCpuCopyThenThresholdForNonStagedHostPtrIsUsed) {
+    debugManager.flags.EnableCopyWithStagingBuffers.set(1);
+    allocateDeviceBuffer();
+    ze_command_queue_desc_t queueDesc = {};
+    auto queue = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getDefaultEngine().commandStreamReceiver, &queueDesc);
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.copyThroughLockedPtrEnabled = true;
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    auto mockProductHelper = new MockProductHelper;
+    mockProductHelper->getCpuCopyThresholdForNonStagedHostPtrCallBase = false;
+    mockProductHelper->getCpuCopyThresholdForNonStagedHostPtrResult = 0u;
+    mockProductHelper->isStagingFor2MBAlignedHostPtrAllowedResult = false;
+    device->getNEODevice()->getRootDeviceEnvironmentRef().productHelper.reset(mockProductHelper);
+
+    constexpr size_t copySize = 64u;
+    ASSERT_LE(copySize, mockProductHelper->getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm));
+    ASSERT_LE(copySize, mockProductHelper->getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm));
+
+    auto alignedHostPtr = alignedMalloc(2 * copySize, MemoryConstants::pageSize2M);
+    auto misalignedHostPtr = ptrOffset(alignedHostPtr, copySize);
+
+    CpuMemCopyInfo d2hAligned(alignedHostPtr, devicePtr, copySize);
+    CpuMemCopyInfo d2hMisaligned(misalignedHostPtr, devicePtr, copySize);
+    CpuMemCopyInfo h2dAligned(devicePtr, alignedHostPtr, copySize);
+    CpuMemCopyInfo h2dMisaligned(devicePtr, misalignedHostPtr, copySize);
+    for (auto copyInfo : {&d2hAligned, &d2hMisaligned, &h2dAligned, &h2dMisaligned}) {
+        cmdList.obtainAllocData(*copyInfo, false, std::nullopt);
+    }
+
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(d2hAligned, nullptr, 0, nullptr));
+    EXPECT_TRUE(cmdList.preferCopyThroughLockedPtr(d2hMisaligned, nullptr, 0, nullptr));
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(h2dAligned, nullptr, 0, nullptr));
+    EXPECT_TRUE(cmdList.preferCopyThroughLockedPtr(h2dMisaligned, nullptr, 0, nullptr));
+    EXPECT_EQ(2u, mockProductHelper->getCpuCopyThresholdForNonStagedHostPtrCalled);
+
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(d2hMisaligned, nullptr, 1, nullptr));
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(h2dMisaligned, nullptr, 1, nullptr));
+    EXPECT_EQ(4u, mockProductHelper->getCpuCopyThresholdForNonStagedHostPtrCalled);
+
+    debugManager.flags.EnableCopyWithStagingBuffers.set(0);
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(d2hMisaligned, nullptr, 0, nullptr));
+    EXPECT_FALSE(cmdList.preferCopyThroughLockedPtr(h2dMisaligned, nullptr, 0, nullptr));
+    EXPECT_EQ(6u, mockProductHelper->getCpuCopyThresholdForNonStagedHostPtrCalled);
+
+    alignedFree(alignedHostPtr);
 }
 
 HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmHostPtrWhenCopyH2DThenLockPtr) {
@@ -1280,7 +1396,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmHostPtrWh
 
     NEO::SvmAllocationData *allocData;
     debugManager.flags.ExperimentalD2HCpuCopyThreshold.set(static_cast<int32_t>(cpuCopyThresholdOverride));
-    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm);
+    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm, true);
     device->getDriverHandle()->findAllocationDataForRange(devicePtr, copySize, allocData);
     auto dstAlloc = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
 
@@ -1413,7 +1529,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenLockedDeviceDestinationWhenPerformCpuM
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
     CpuMemCopyInfo cpuMemCopyInfo(devicePtr, nonUsmHostPtr, 1024);
-    cmdList.obtainAllocData(cpuMemCopyInfo, false);
+    cmdList.obtainAllocData(cpuMemCopyInfo, false, std::nullopt);
 
     CpuIntrinsicsTests::sfenceCounter.store(0u);
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.performCpuMemcpy(cpuMemCopyInfo, nullptr, 0, nullptr));
@@ -1431,14 +1547,14 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenHostDestinationWhenPerformCpuMemcpyThe
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
     CpuMemCopyInfo cpuMemCopyInfoToHostNonUsm(nonUsmHostPtr, devicePtr, 1024);
-    cmdList.obtainAllocData(cpuMemCopyInfoToHostNonUsm, false);
+    cmdList.obtainAllocData(cpuMemCopyInfoToHostNonUsm, false, std::nullopt);
 
     CpuIntrinsicsTests::sfenceCounter.store(0u);
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.performCpuMemcpy(cpuMemCopyInfoToHostNonUsm, nullptr, 0, nullptr));
     EXPECT_EQ(0u, CpuIntrinsicsTests::sfenceCounter.load());
 
     CpuMemCopyInfo cpuMemCopyInfoToHostUsm(hostPtr, nonUsmHostPtr, 1024);
-    cmdList.obtainAllocData(cpuMemCopyInfoToHostUsm, false);
+    cmdList.obtainAllocData(cpuMemCopyInfoToHostUsm, false, std::nullopt);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.performCpuMemcpy(cpuMemCopyInfoToHostUsm, nullptr, 0, nullptr));
     EXPECT_EQ(0u, CpuIntrinsicsTests::sfenceCounter.load());
@@ -1650,6 +1766,117 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenAppendBarrierT
     EXPECT_FALSE(cmdList.dependenciesPresent);
 }
 
+HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenAppendBarrierWithoutRelaxedOrderingThenAvailableSpaceIsCheckedOnce) {
+    ze_command_queue_desc_t desc = {};
+    auto mockCmdQ = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getInternalEngine().commandStreamReceiver, &desc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = mockCmdQ.get();
+    mockCmdQ->setTaskCount(1);
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    CmdListWaitEventParameters waitEventsParameters = {
+        .outWaitCmds = nullptr,
+        .relaxedOrderingAllowed = false,
+        .trackDependencies = true,
+        .waitForImplicitInOrderDependency = true,
+        .skipAddingWaitEventsToResidency = false,
+        .dualStreamCopyOffloadOperation = false,
+    };
+    CmdListSignalEventParameters signalEventParameters = {
+        .relaxedOrderingDispatch = false,
+    };
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendBarrier(nullptr, 0, nullptr, waitEventsParameters, signalEventParameters));
+
+    EXPECT_EQ(1u, cmdList.checkAvailableSpaceCalledCount);
+    EXPECT_EQ(0u, cmdList.checkAvailableSpaceWithRelaxedOrderingCalledCount);
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenAppendBarrierWithRelaxedOrderingThenAvailableSpaceIsCheckedAgainForRelaxedOrdering) {
+    ze_command_queue_desc_t desc = {};
+    auto mockCmdQ = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getInternalEngine().commandStreamReceiver, &desc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = mockCmdQ.get();
+    mockCmdQ->setTaskCount(1);
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    CmdListWaitEventParameters waitEventsParameters = {
+        .outWaitCmds = nullptr,
+        .relaxedOrderingAllowed = true,
+        .trackDependencies = true,
+        .waitForImplicitInOrderDependency = true,
+        .skipAddingWaitEventsToResidency = false,
+        .dualStreamCopyOffloadOperation = false,
+    };
+    CmdListSignalEventParameters signalEventParameters = {
+        .relaxedOrderingDispatch = false,
+    };
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendBarrier(nullptr, 0, nullptr, waitEventsParameters, signalEventParameters));
+
+    EXPECT_EQ(2u, cmdList.checkAvailableSpaceCalledCount);
+    EXPECT_EQ(1u, cmdList.checkAvailableSpaceWithRelaxedOrderingCalledCount);
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenRelaxedOrderingSpaceCheckFailsInAppendBarrierThenErrorIsReturned) {
+    ze_command_queue_desc_t desc = {};
+    auto mockCmdQ = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getInternalEngine().commandStreamReceiver, &desc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = mockCmdQ.get();
+    mockCmdQ->setTaskCount(1);
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    cmdList.checkAvailableSpaceFailFromCall = 2u;
+
+    CmdListWaitEventParameters waitEventsParameters = {
+        .outWaitCmds = nullptr,
+        .relaxedOrderingAllowed = true,
+        .trackDependencies = true,
+        .waitForImplicitInOrderDependency = true,
+        .skipAddingWaitEventsToResidency = false,
+        .dualStreamCopyOffloadOperation = false,
+    };
+    CmdListSignalEventParameters signalEventParameters = {
+        .relaxedOrderingDispatch = false,
+    };
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, cmdList.appendBarrier(nullptr, 0, nullptr, waitEventsParameters, signalEventParameters));
+
+    EXPECT_EQ(2u, cmdList.checkAvailableSpaceCalledCount);
+    EXPECT_EQ(1u, cmdList.checkAvailableSpaceWithRelaxedOrderingCalledCount);
+}
+
+HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWithDualStreamCopyOffloadWhenAppendBarrierThenAvailableSpaceIsCheckedOncePerSubmission) {
+    ze_command_queue_desc_t desc = {};
+    auto mockCmdQ = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getInternalEngine().commandStreamReceiver, &desc);
+    auto mockCopyOffloadCmdQ = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getDefaultEngine().commandStreamReceiver, &desc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = mockCmdQ.get();
+    mockCmdQ->setTaskCount(1);
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = mockCopyOffloadCmdQ.get();
+    cmdList.copyOffloadMode = CopyOffloadModes::dualStream;
+
+    CmdListWaitEventParameters waitEventsParameters = {
+        .outWaitCmds = nullptr,
+        .relaxedOrderingAllowed = false,
+        .trackDependencies = true,
+        .waitForImplicitInOrderDependency = true,
+        .skipAddingWaitEventsToResidency = false,
+        .dualStreamCopyOffloadOperation = false,
+    };
+    CmdListSignalEventParameters signalEventParameters = {
+        .relaxedOrderingDispatch = false,
+    };
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendBarrier(nullptr, 0, nullptr, waitEventsParameters, signalEventParameters));
+
+    EXPECT_EQ(2u, cmdList.checkAvailableSpaceCalledCount);
+    EXPECT_EQ(2u, cmdList.executeCommandListImmediateWithFlushTaskCalledCount);
+
+    cmdList.copyOffloadMode = CopyOffloadModes::disabled;
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
+}
+
 HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListWhenAppendWaitOnEventsThenSetDependenciesPresent) {
     allocateDeviceBuffer();
     ze_command_queue_desc_t desc = {};
@@ -1796,7 +2023,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmDstHostPt
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
     debugManager.flags.ExperimentalD2HCpuCopyThreshold.set(static_cast<int32_t>(cpuCopyThresholdOverride));
-    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm) * 2;
+    const size_t copySize = cmdList.getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm, true) * 2;
 
     cmdList.appendMemoryCopy(nonUsmHostPtr, devicePtr, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_GE(cmdList.appendMemoryCopyKernelWithGACalled, 1u);
@@ -2107,7 +2334,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmPtrWhenOb
     ASSERT_NE(nullptr, dstAllocation);
 
     CpuMemCopyInfo memCopyInfo(dstBuffer, srcBuffer, requestedSize);
-    cmdList.obtainAllocData(memCopyInfo, false);
+    cmdList.obtainAllocData(memCopyInfo, false, std::nullopt);
 
     EXPECT_TRUE(memCopyInfo.srcIsPartialOverlapNonUsmHostPtr);
     EXPECT_TRUE(memCopyInfo.dstIsPartialOverlapNonUsmHostPtr);
@@ -2133,7 +2360,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmPtrWhenOb
     ASSERT_NE(nullptr, dstAllocation);
 
     CpuMemCopyInfo memCopyInfo(dstBuffer, srcBuffer, requestedSize);
-    cmdList.obtainAllocData(memCopyInfo, false);
+    cmdList.obtainAllocData(memCopyInfo, false, std::nullopt);
 
     EXPECT_TRUE(memCopyInfo.srcIsPartialOverlapNonUsmHostPtr);
     EXPECT_TRUE(memCopyInfo.dstIsPartialOverlapNonUsmHostPtr);
@@ -2161,7 +2388,7 @@ HWTEST_F(AppendMemoryLockedCopyTest, givenImmediateCommandListAndNonUsmPtrWhenOb
     void *srcBufferOutsideRange = reinterpret_cast<void *>(0x7890);
     void *dstBufferOutsideRange = reinterpret_cast<void *>(0x8900);
     CpuMemCopyInfo memCopyInfo(dstBufferOutsideRange, srcBufferOutsideRange, requestedSize);
-    cmdList.obtainAllocData(memCopyInfo, false);
+    cmdList.obtainAllocData(memCopyInfo, false, std::nullopt);
 
     EXPECT_FALSE(memCopyInfo.srcIsPartialOverlapNonUsmHostPtr);
     EXPECT_FALSE(memCopyInfo.dstIsPartialOverlapNonUsmHostPtr);
@@ -2644,9 +2871,9 @@ HWTEST_F(CommandListMappedTimestampTest, givenEventIsAddedToMappedEventListWhenS
 template <GFXCORE_FAMILY gfxCoreFamily, typename BaseMock>
 class MockCommandListCoreFamilyIfPrivateNeeded : public BaseMock {
   public:
-    void allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, PrivateAllocsToReuseContainer &privateAllocsToReuse) override {
+    ze_result_t allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, PrivateAllocsToReuseContainer &privateAllocsToReuse) override {
         passedContainer = &privateAllocsToReuse;
-        BaseMock::allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, privateAllocsToReuse);
+        return BaseMock::allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, privateAllocsToReuse);
     }
     PrivateAllocsToReuseContainer *passedContainer;
 };
@@ -2655,7 +2882,7 @@ HWTEST_F(CommandListCreate, givenPrivatePerDispatchDisabledWhenAllocatingPrivate
     auto commandList = std::make_unique<MockCommandListCoreFamilyIfPrivateNeeded<FamilyType::gfxCoreFamily, MockCommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = false;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2666,7 +2893,7 @@ HWTEST_F(CommandListCreate, givenPrivatePerDispatchEnabledWhenAllocatingPrivateM
     auto commandList = std::make_unique<MockCommandListCoreFamilyIfPrivateNeeded<FamilyType::gfxCoreFamily, MockCommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = true;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2677,7 +2904,7 @@ HWTEST_F(CommandListCreate, givenPrivatePerDispatchEnabledWhenAllocatingPrivateM
     auto commandList = std::make_unique<MockCommandListCoreFamilyIfPrivateNeeded<FamilyType::gfxCoreFamily, MockCommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = true;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2688,7 +2915,7 @@ HWTEST_F(CommandListCreate, givenImmediateListAndPrivatePerDispatchDisabledWhenA
     auto commandList = std::make_unique<MockCommandListCoreFamilyIfPrivateNeeded<FamilyType::gfxCoreFamily, MockCommandListImmediateHw<FamilyType::gfxCoreFamily>>>();
     commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = false;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2706,7 +2933,7 @@ HWTEST_F(CommandListCreate, givenImmediateListAndPrivatePerDispatchEnabledWhenAl
     commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
 
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = true;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2724,7 +2951,7 @@ HWTEST_F(CommandListCreate, givenImmediateListAndPrivatePerDispatchEnabledWhenAl
     commandList->cmdQImmediate = queue.get();
 
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     mockKernel.module = &mockModule;
     mockModule.allocatePrivateMemoryPerDispatch = true;
     commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, 0x1000);
@@ -2738,7 +2965,7 @@ HWTEST_F(CommandListCreate, givenCmdListWhenAllocateOrReuseCalledForSizeThatIsSt
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = 0x1000;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), 2 * sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch);
@@ -2756,7 +2983,7 @@ HWTEST_F(CommandListCreate, givenNewSizeDifferentThanSizesInMapWhenAllocatingPri
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch / 2);
@@ -2775,7 +3002,7 @@ HWTEST_F(CommandListCreate, givenNewSizeDifferentThanSizesInMapWhenAllocatingPri
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch / 2);
@@ -2804,7 +3031,7 @@ HWTEST_F(CommandListCreate, givenAllocationFoundInReuseContainerWhenAllocatingPr
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), 2 * sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch);
@@ -2827,7 +3054,7 @@ HWTEST_F(CommandListCreate, givenReusedPrivateAllocationWhenResidencyContainerWa
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), 2 * sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch);
@@ -2855,7 +3082,7 @@ HWTEST_F(CommandListCreate, givenReusedPrivateAllocationWhenAllocatingPrivateMem
     uint32_t sizePerHwThread = 0x1000;
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
     MockGraphicsAllocation mockGA(mockMem.get(), 2 * sizePerHwThread * this->neoDevice->getDeviceInfo().computeUnitsUsedForScratch);
@@ -2885,7 +3112,7 @@ HWTEST_F(CommandListCreate, givenImmediateCmdListWhenPrivateAllocationIsReusedAf
     auto mockMem = std::make_unique<uint8_t[]>(0x1000);
     Mock<Module> mockModule(this->device, nullptr);
     mockModule.allocatePrivateMemoryPerDispatch = true;
-    Mock<KernelImp> mockKernel;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
     const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
     mockKernel.module = &mockModule;
 
@@ -2905,6 +3132,68 @@ HWTEST_F(CommandListCreate, givenImmediateCmdListWhenPrivateAllocationIsReusedAf
     EXPECT_EQ(1u, csrOwnedPrivateAllocs.size());
     EXPECT_EQ(1u, getResidencyOccurrences(residencyContainer, &mockGA));
 
+    csrOwnedPrivateAllocs.clear();
+}
+
+HWTEST_F(CommandListCreate, givenPrivatePerDispatchEnabledAndPrivateSurfaceAllocationFailsWhenAllocatingPrivateMemoryThenOutOfDeviceMemoryIsReturnedAndFailureIsNotCached) {
+    auto commandList = std::make_unique<MockCommandListCoreFamily<FamilyType::gfxCoreFamily>>();
+    commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
+    commandList->allocateOrReuseKernelPrivateMemoryCallBase = true;
+    commandList->device = this->device;
+
+    uint32_t sizePerHwThread = 0x1000;
+    Mock<Module> mockModule(this->device, nullptr);
+    mockModule.allocatePrivateMemoryPerDispatch = true;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
+    const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
+    mockKernel.module = &mockModule;
+
+    std::unique_ptr<NEO::MemoryManager> failMemoryManager = std::make_unique<NEO::FailMemoryManager>(0, *neoDevice->getExecutionEnvironment());
+    neoDevice->getExecutionEnvironment()->memoryManager.swap(failMemoryManager);
+    auto result = commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, sizePerHwThread);
+    neoDevice->getExecutionEnvironment()->memoryManager.swap(failMemoryManager);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, result);
+    EXPECT_EQ(0u, commandList->ownedPrivateAllocations.size());
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, sizePerHwThread));
+    ASSERT_EQ(1u, commandList->ownedPrivateAllocations.size());
+    EXPECT_NE(nullptr, commandList->ownedPrivateAllocations[0].second);
+}
+
+HWTEST_F(CommandListCreate, givenImmediateListAndPrivatePerDispatchEnabledAndPrivateSurfaceAllocationFailsWhenAllocatingPrivateMemoryThenOutOfDeviceMemoryIsReturnedAndFailureIsNotCached) {
+    MockCommandStreamReceiver mockCommandStreamReceiver(*neoDevice->executionEnvironment, neoDevice->getRootDeviceIndex(), neoDevice->getDeviceBitfield());
+
+    ze_command_queue_desc_t queueDesc = {};
+    auto queue = std::make_unique<Mock<CommandQueue>>(device, &mockCommandStreamReceiver, &queueDesc);
+
+    auto commandList = std::make_unique<MockCommandListImmediateHw<FamilyType::gfxCoreFamily>>();
+    commandList->cmdQImmediate = queue.get();
+    commandList->allocateOrReuseKernelPrivateMemoryIfNeededCallBase = true;
+    commandList->allocateOrReuseKernelPrivateMemoryCallBase = true;
+
+    uint32_t sizePerHwThread = 0x1000;
+    Mock<Module> mockModule(this->device, nullptr);
+    mockModule.allocatePrivateMemoryPerDispatch = true;
+    Mock<KernelImp> mockKernel(device->getNEODevice()->getGmmHelper());
+    const_cast<uint32_t &>(mockKernel.sharedState->kernelImmData->getDescriptor().kernelAttributes.perHwThreadPrivateMemorySize) = sizePerHwThread;
+    mockKernel.module = &mockModule;
+
+    auto &csrOwnedPrivateAllocs = mockCommandStreamReceiver.getOwnedPrivateAllocations();
+
+    std::unique_ptr<NEO::MemoryManager> failMemoryManager = std::make_unique<NEO::FailMemoryManager>(0, *neoDevice->getExecutionEnvironment());
+    neoDevice->getExecutionEnvironment()->memoryManager.swap(failMemoryManager);
+    auto result = commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, sizePerHwThread);
+    neoDevice->getExecutionEnvironment()->memoryManager.swap(failMemoryManager);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, result);
+    EXPECT_EQ(0u, csrOwnedPrivateAllocs.size());
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->allocateOrReuseKernelPrivateMemoryIfNeeded(&mockKernel, sizePerHwThread));
+    ASSERT_EQ(1u, csrOwnedPrivateAllocs.size());
+    EXPECT_NE(nullptr, csrOwnedPrivateAllocs[0].second);
+
+    neoDevice->getMemoryManager()->freeGraphicsMemory(csrOwnedPrivateAllocs[0].second);
     csrOwnedPrivateAllocs.clear();
 }
 

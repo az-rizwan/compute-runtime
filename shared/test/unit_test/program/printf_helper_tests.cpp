@@ -8,10 +8,12 @@
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/string.h"
 #include "shared/source/program/print_formatter.h"
+#include "shared/test/common/helpers/crt_assert_report_suppression.h"
 #include "shared/test/common/helpers/stream_capture.h"
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 
@@ -597,6 +599,71 @@ TEST_F(PrintFormatterTest, GivenTooLongStringWhenPrintedThenOutputIsTruncated) {
     EXPECT_GT(testedLength, actualLength);
 }
 
+class PrintFormatterOutputBoundsTest : public PrintFormatterTest {
+  public:
+    struct MockPrintFormatter : public PrintFormatter {
+        using PrintFormatter::output;
+        using PrintFormatter::PrintFormatter;
+    };
+
+    static constexpr size_t guardedOutputSize = 2 * PrintFormatter::maxSinglePrintStringLength;
+    static constexpr char guardByte = 0x5a;
+
+    void SetUp() override {
+        guardedFormatter.output = std::make_unique_for_overwrite<char[]>(guardedOutputSize);
+        memset(guardedFormatter.output.get(), guardByte, guardedOutputSize);
+    }
+
+    std::string printKernelOutput() {
+        std::string actualOutput;
+        guardedFormatter.printKernelOutput([&actualOutput](char *str) { actualOutput = str; });
+        return actualOutput;
+    }
+
+    size_t countBytesWrittenPastOutputBuffer() const {
+        return static_cast<size_t>(std::count_if(guardedFormatter.output.get() + PrintFormatter::maxSinglePrintStringLength,
+                                                 guardedFormatter.output.get() + guardedOutputSize,
+                                                 [](char c) { return c != guardByte; }));
+    }
+
+    MockPrintFormatter guardedFormatter{underlyingBuffer, printfBufferSize};
+    CrtAssertReportSuppression crtAssertReportSuppression;
+};
+
+TEST_F(PrintFormatterOutputBoundsTest, GivenConversionFillingOutputBufferWhenPrintingTrailingCharactersThenNothingIsWrittenPastOutputBuffer) {
+    storeData(injectFormatString("%16383d\n"));
+    injectValue(1);
+
+    auto actualOutput = printKernelOutput();
+
+    EXPECT_EQ(std::string(PrintFormatter::maxSinglePrintStringLength - 2, ' ') + "1", actualOutput);
+    EXPECT_EQ(0u, countBytesWrittenPastOutputBuffer());
+}
+
+TEST_F(PrintFormatterOutputBoundsTest, GivenConversionWiderThanOutputBufferWhenPrintingThenNothingIsWrittenPastOutputBuffer) {
+    storeData(injectFormatString("%20000d%%%%"));
+    injectValue(1);
+
+    printKernelOutput();
+
+    EXPECT_EQ(0u, countBytesWrittenPastOutputBuffer());
+}
+
+TEST_F(PrintFormatterOutputBoundsTest, GivenVectorConversionWiderThanOutputBufferWhenPrintingThenNothingIsWrittenPastOutputBuffer) {
+    int channelCount = 16;
+
+    storeData(injectFormatString("%2000v16d"));
+    storeData(PrintfDataType::vectorIntType);
+    storeData(channelCount);
+    for (int i = 0; i < channelCount; i++) {
+        storeData(i + 1);
+    }
+
+    printKernelOutput();
+
+    EXPECT_EQ(0u, countBytesWrittenPastOutputBuffer());
+}
+
 TEST_F(PrintFormatterTest, GivenNullTokenWhenPrintingThenNullIsInserted) {
     auto formatString = injectFormatString("%s");
     storeData(formatString);
@@ -857,6 +924,28 @@ TEST_F(PrintFormatterTest, GivenVector16WhenPrintingThenAllValuesAreInserted) {
     printFormatter.printKernelOutput([&actualOutput](char *str) { strncpy_s(actualOutput, maxPrintfOutputLength, str, maxPrintfOutputLength - 1); });
 
     EXPECT_STREQ("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16", actualOutput);
+}
+
+TEST_F(PrintFormatterTest, GivenVectorConversionLongerThan1024CharactersWhenPrintingThenAllValuesAreInserted) {
+    int channelCount = 4;
+
+    auto formatString = injectFormatString("%" + std::string(2000, '-') + "v4d");
+    storeData(formatString);
+
+    storeData(PrintfDataType::vectorIntType);
+    // channel count
+    storeData(channelCount);
+
+    // channel values
+    for (int i = 0; i < channelCount; i++) {
+        storeData(i + 1);
+    }
+
+    char actualOutput[maxPrintfOutputLength];
+
+    printFormatter.printKernelOutput([&actualOutput](char *str) { strncpy_s(actualOutput, maxPrintfOutputLength, str, maxPrintfOutputLength - 1); });
+
+    EXPECT_STREQ("1,2,3,4", actualOutput);
 }
 
 // ------------------- vector types ----------------------------

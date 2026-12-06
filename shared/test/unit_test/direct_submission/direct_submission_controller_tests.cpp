@@ -16,7 +16,6 @@
 #include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_ostime.h"
-#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/test_macros/test.h"
 #include "shared/test/unit_test/direct_submission/direct_submission_controller_mock.h"
 
@@ -60,11 +59,6 @@ TEST(DirectSubmissionControllerTests, givenDirectSubmissionControllerWhenRegiste
     EXPECT_EQ(controller.directSubmissions[&csr].taskCount, 6u);
 
     controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
-    EXPECT_EQ(controller.directSubmissions[&csr].taskCount, 6u);
-
-    controller.cpuTimestamp += controller.timeout;
-    controller.checkNewSubmissions();
     EXPECT_TRUE(controller.directSubmissions[&csr].isStopped);
     EXPECT_EQ(controller.directSubmissions[&csr].taskCount, 6u);
 
@@ -77,147 +71,6 @@ TEST(DirectSubmissionControllerTests, givenDirectSubmissionControllerWhenRegiste
     controller.checkNewSubmissions();
     EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
     EXPECT_EQ(controller.directSubmissions[&csr].taskCount, 8u);
-
-    controller.unregisterDirectSubmission(&csr);
-}
-
-TEST(DirectSubmissionControllerTests, givenGpuIdleForLessThanTimeoutWhenCheckingNewSubmissionsThenDirectSubmissionIsNotStopped) {
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    executionEnvironment.rootDeviceEnvironments[0]->initOsTime();
-
-    DeviceBitfield deviceBitfield(1);
-    MockCommandStreamReceiver csr(executionEnvironment, 0, deviceBitfield);
-    std::unique_ptr<OsContext> osContext(OsContext::create(nullptr, 0, 0,
-                                                           EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::regular},
-                                                                                                        PreemptionMode::ThreadGroup, deviceBitfield)));
-    csr.setupContext(*osContext.get());
-    csr.taskCount.store(5u);
-
-    DirectSubmissionControllerMock controller;
-    controller.timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
-    controller.registerDirectSubmission(&csr);
-    controller.notifyNewSubmission(&csr);
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&csr].idleSince.has_value());
-
-    controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
-    EXPECT_TRUE(controller.directSubmissions[&csr].idleSince.has_value());
-
-    controller.cpuTimestamp += controller.timeout - std::chrono::microseconds(1);
-    controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
-
-    controller.unregisterDirectSubmission(&csr);
-}
-
-TEST(DirectSubmissionControllerTests, givenGpuIdleForTimeoutWhenCheckingNewSubmissionsThenDirectSubmissionIsStopped) {
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    executionEnvironment.rootDeviceEnvironments[0]->initOsTime();
-
-    DeviceBitfield deviceBitfield(1);
-    MockCommandStreamReceiver csr(executionEnvironment, 0, deviceBitfield);
-    std::unique_ptr<OsContext> osContext(OsContext::create(nullptr, 0, 0,
-                                                           EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::regular},
-                                                                                                        PreemptionMode::ThreadGroup, deviceBitfield)));
-    csr.setupContext(*osContext.get());
-    csr.taskCount.store(5u);
-
-    DirectSubmissionControllerMock controller;
-    controller.timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
-    controller.registerDirectSubmission(&csr);
-    controller.notifyNewSubmission(&csr);
-    controller.checkNewSubmissions();
-    controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
-
-    controller.cpuTimestamp += controller.timeout;
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&csr].isStopped);
-    EXPECT_FALSE(controller.directSubmissions[&csr].idleSince.has_value());
-
-    controller.unregisterDirectSubmission(&csr);
-}
-
-TEST(DirectSubmissionControllerTests, givenBcsTimeoutDivisorWhenGpuIdleForBcsTimeoutThenOnlyBcsDirectSubmissionIsStopped) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.DirectSubmissionControllerBcsTimeoutDivisor.set(4);
-
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    executionEnvironment.rootDeviceEnvironments[0]->initOsTime();
-
-    DeviceBitfield deviceBitfield(1);
-    MockCommandStreamReceiver bcsCsr(executionEnvironment, 0, deviceBitfield);
-    MockCommandStreamReceiver ccsCsr(executionEnvironment, 0, deviceBitfield);
-    std::unique_ptr<OsContext> bcsOsContext(OsContext::create(nullptr, 0, 0, EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_BCS, EngineUsage::regular}, PreemptionMode::ThreadGroup, deviceBitfield)));
-    std::unique_ptr<OsContext> ccsOsContext(OsContext::create(nullptr, 0, 0, EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::regular}, PreemptionMode::ThreadGroup, deviceBitfield)));
-    bcsCsr.setupContext(*bcsOsContext.get());
-    ccsCsr.setupContext(*ccsOsContext.get());
-    bcsCsr.taskCount.store(5u);
-    ccsCsr.taskCount.store(5u);
-
-    DirectSubmissionControllerMock controller;
-    controller.timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
-    controller.registerDirectSubmission(&bcsCsr);
-    controller.registerDirectSubmission(&ccsCsr);
-    controller.notifyNewSubmission(&bcsCsr);
-    controller.notifyNewSubmission(&ccsCsr);
-    controller.checkNewSubmissions();
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&bcsCsr].idleSince.has_value());
-    EXPECT_TRUE(controller.directSubmissions[&ccsCsr].idleSince.has_value());
-
-    controller.cpuTimestamp += controller.timeout / controller.bcsTimeoutDivisor;
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&bcsCsr].isStopped);
-    EXPECT_FALSE(controller.directSubmissions[&ccsCsr].isStopped);
-
-    controller.unregisterDirectSubmission(&bcsCsr);
-    controller.unregisterDirectSubmission(&ccsCsr);
-}
-
-TEST(DirectSubmissionControllerTests, givenNewSubmissionDuringIdleDwellWhenCheckingNewSubmissionsThenDwellStartsOver) {
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    executionEnvironment.rootDeviceEnvironments[0]->initOsTime();
-
-    DeviceBitfield deviceBitfield(1);
-    MockCommandStreamReceiver csr(executionEnvironment, 0, deviceBitfield);
-    std::unique_ptr<OsContext> osContext(OsContext::create(nullptr, 0, 0,
-                                                           EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::regular},
-                                                                                                        PreemptionMode::ThreadGroup, deviceBitfield)));
-    csr.setupContext(*osContext.get());
-    csr.taskCount.store(5u);
-
-    DirectSubmissionControllerMock controller;
-    controller.timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
-    controller.registerDirectSubmission(&csr);
-    controller.notifyNewSubmission(&csr);
-    controller.checkNewSubmissions();
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&csr].idleSince.has_value());
-
-    controller.cpuTimestamp += controller.timeout - std::chrono::microseconds(1);
-    csr.taskCount.store(6u);
-    controller.notifyNewSubmission(&csr);
-    controller.checkNewSubmissions();
-    ASSERT_TRUE(controller.directSubmissions[&csr].idleSince.has_value());
-    EXPECT_EQ(controller.cpuTimestamp, controller.directSubmissions[&csr].idleSince.value());
-
-    controller.cpuTimestamp += std::chrono::microseconds(1);
-    controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&csr].isStopped);
-
-    controller.cpuTimestamp += controller.timeout;
-    controller.checkNewSubmissions();
-    EXPECT_TRUE(controller.directSubmissions[&csr].isStopped);
 
     controller.unregisterDirectSubmission(&csr);
 }
@@ -304,10 +157,6 @@ TEST(DirectSubmissionControllerTests, givenDebugFlagSetWhenCheckingNewSubmission
     EXPECT_FALSE(controller.directSubmissions[&ccsCsr].isStopped);
     EXPECT_EQ(controller.directSubmissions[&ccsCsr].taskCount, 5u);
 
-    controller.checkNewSubmissions();
-    EXPECT_FALSE(controller.directSubmissions[&bcsCsr].isStopped);
-
-    controller.cpuTimestamp += controller.timeout;
     controller.checkNewSubmissions();
     EXPECT_TRUE(controller.directSubmissions[&bcsCsr].isStopped);
     EXPECT_FALSE(controller.directSubmissions[&ccsCsr].isStopped);
@@ -483,8 +332,6 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenLatestFlushedTaskSameAsTaskCount
     csr->isGpuHangDetectedReturnValue = true;
 
     controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
     EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
     EXPECT_EQ(controller->directSubmissions[csr.get()].taskCount, 10u);
     EXPECT_EQ(1u, csr->stopDirectSubmissionCalledTimes);
@@ -495,8 +342,6 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenLatestFlushedTaskSameAsTaskCount
     csr->setLatestFlushedTaskCount(10u);
     csr->isBusyReturnValue = false;
 
-    controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
     EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
     EXPECT_EQ(controller->directSubmissions[csr.get()].taskCount, 10u);
@@ -517,9 +362,6 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenLatestFlushedTaskLowerThanTaskCo
 TEST_F(DirectSubmissionIdleDetectionTests, givenLatestFlushedTaskLowerThanTaskCountAndGpuIdleThenFlushTagAndTerminateDirectSubmission) {
     csr->isBusyReturnValue = false;
 
-    controller->checkNewSubmissions();
-    csr->setLatestFlushedTaskCount(10u);
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
     EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
     EXPECT_EQ(controller->directSubmissions[csr.get()].taskCount, 10u);
@@ -542,8 +384,6 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenDebugFlagSetWhenTaskCountNotUpda
     csr->isBusyReturnValue = true;
 
     controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
     EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
     EXPECT_EQ(controller->directSubmissions[csr.get()].taskCount, 10u);
     EXPECT_EQ(1u, csr->stopDirectSubmissionCalledTimes);
@@ -558,41 +398,6 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenGpuIdleAtFirstCheckAfterSubmissi
     controller->checkNewSubmissions();
     EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
     EXPECT_EQ(1u, csr->stopDirectSubmissionCalledTimes);
-}
-
-TEST_F(DirectSubmissionIdleDetectionTests, givenGpuBusyAtFirstCheckAfterSubmissionWhenGpuBecomesIdleThenStopWaitsForFullTimeout) {
-    csr->setLatestFlushedTaskCount(10u);
-    csr->isBusyReturnValue = true;
-
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
-    EXPECT_FALSE(controller->directSubmissions[csr.get()].isStopped);
-    EXPECT_FALSE(controller->directSubmissions[csr.get()].idleSince.has_value());
-
-    csr->isBusyReturnValue = false;
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
-    EXPECT_FALSE(controller->directSubmissions[csr.get()].isStopped);
-
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
-    EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
-    EXPECT_EQ(1u, csr->stopDirectSubmissionCalledTimes);
-}
-
-TEST_F(DirectSubmissionIdleDetectionTests, givenTimeSpentDetectingIdleWhenArmingDwellThenIdleSinceIsStampedAfterTheIdleCheck) {
-    csr->setLatestFlushedTaskCount(10u);
-    csr->isBusyReturnValue = true;
-    controller->checkNewSubmissions();
-    ASSERT_FALSE(controller->directSubmissions[csr.get()].idleSince.has_value());
-
-    csr->isBusyReturnValue = false;
-    controller->cpuTimestampIncrementPerCall = std::chrono::microseconds(10);
-    const auto beforeIdleCheck = controller->cpuTimestamp;
-    controller->checkNewSubmissions();
-
-    ASSERT_TRUE(controller->directSubmissions[csr.get()].idleSince.has_value());
-    EXPECT_GT(controller->directSubmissions[csr.get()].idleSince.value(), beforeIdleCheck);
 }
 
 TEST_F(DirectSubmissionIdleDetectionTests, givenPeerContentionThenIsDirectSubmissionIdleReflectsTryLockResult) {
@@ -727,6 +532,37 @@ TEST_F(DirectSubmissionIdleDetectionTests, givenTryLockContentionThenIsCopyEngin
     controller->unregisterDirectSubmission(contCsr.get());
 }
 
+TEST_F(DirectSubmissionIdleDetectionTests, givenIdleCsrWithContendedOwnershipWhenCheckingNewSubmissionsThenDirectSubmissionIsStoppedOnlyAfterOwnershipIsAvailable) {
+    csr->setLatestFlushedTaskCount(10u);
+    csr->isBusyReturnValue = false;
+    csr->tryObtainUniqueOwnershipFails = true;
+
+    controller->checkNewSubmissions();
+    EXPECT_FALSE(controller->directSubmissions[csr.get()].isStopped);
+    EXPECT_EQ(0u, csr->stopDirectSubmissionCalledTimes);
+
+    csr->tryObtainUniqueOwnershipFails = false;
+
+    controller->checkNewSubmissions();
+    EXPECT_TRUE(controller->directSubmissions[csr.get()].isStopped);
+    EXPECT_EQ(1u, csr->stopDirectSubmissionCalledTimes);
+}
+
+TEST_F(DirectSubmissionIdleDetectionTests, givenCsrOwnershipNotRegainedAfterTagPollWhenCheckingIfDirectSubmissionIsIdleThenFalseIsReturned) {
+    csr->setLatestFlushedTaskCount(9u);
+    csr->isBusyReturnValue = false;
+
+    auto csrLock = csr->obtainUniqueOwnership();
+    csr->tryObtainUniqueOwnershipFails = true;
+    const bool isIdle = controller->isDirectSubmissionIdle(csr.get(), csrLock);
+    const bool ownsCsrLock = csrLock.owns_lock();
+    csr->tryObtainUniqueOwnershipFails = false;
+
+    EXPECT_FALSE(isIdle);
+    EXPECT_FALSE(ownsCsrLock);
+    EXPECT_EQ(1u, csr->flushTagUpdateCalledTimes);
+}
+
 struct DirectSubmissionCheckForCopyEngineIdleTests : public ::testing::Test {
     void SetUp() override {
         controller = std::make_unique<DirectSubmissionControllerMock>();
@@ -779,8 +615,6 @@ TEST_F(DirectSubmissionCheckForCopyEngineIdleTests, givenCheckBcsForDirectSubmis
     controller->notifyNewSubmission(ccsCsr.get());
     controller->notifyNewSubmission(bcsCsr.get());
     controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
     EXPECT_EQ(controller->directSubmissions[ccsCsr.get()].taskCount, 10u);
 
     if (ccsCsr->getProductHelper().checkBcsForDirectSubmissionStop()) {
@@ -801,8 +635,6 @@ TEST_F(DirectSubmissionCheckForCopyEngineIdleTests, givenCheckBcsForDirectSubmis
     controller->directSubmissions[bcsCsr.get()].isStopped = false;
     bcsCsr->taskCount.store(20u);
 
-    controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
     EXPECT_EQ(controller->directSubmissions[ccsCsr.get()].taskCount, 10u);
 
@@ -833,8 +665,6 @@ TEST_F(DirectSubmissionCheckForCopyEngineIdleTests, givenCheckBcsForDirectSubmis
     controller->directSubmissions[bcsCsr.get()].isStopped = false;
     controller->notifyNewSubmission(&secondDeviceCsr);
     controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
     EXPECT_EQ(controller->directSubmissions[&secondDeviceCsr].taskCount, 10u);
     EXPECT_TRUE(controller->directSubmissions[&secondDeviceCsr].isStopped);
     EXPECT_EQ(1u, secondDeviceCsr.stopDirectSubmissionCalledTimes);
@@ -848,8 +678,6 @@ TEST_F(DirectSubmissionCheckForCopyEngineIdleTests, givenCheckBcsForDirectSubmis
     bcsCsr->isBusyReturnValue = true;
     controller->directSubmissions[bcsCsr.get()].isStopped = true;
 
-    controller->checkNewSubmissions();
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
     EXPECT_EQ(controller->directSubmissions[ccsCsr.get()].taskCount, 10u);
     EXPECT_TRUE(controller->directSubmissions[ccsCsr.get()].isStopped);
@@ -915,40 +743,6 @@ TEST(DirectSubmissionIdleDetectionWithContextGroupTest, givenDirectSubmissionCon
             EXPECT_TRUE(controller.isCsrsContextGroupIdleDetectionEnabled);
         }
     }
-}
-
-TEST(DirectSubmissionIdleDetectionWithContextGroupTest, givenProductHelperDisablingContextGroupIdleDetectionWhenRegisteringCsrThenDebugFlagOverridesProductDefault) {
-    DebugManagerStateRestore restorer;
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    auto productHelper = new MockProductHelper();
-    productHelper->isDirectSubmissionContextGroupIdleDetectionEnabledResult = false;
-    executionEnvironment.rootDeviceEnvironments[0]->productHelper.reset(productHelper);
-    MockCommandStreamReceiver csr(executionEnvironment, 0, DeviceBitfield(1));
-
-    for (auto contextGroupIdleDetectionState : {-1, 0, 1}) {
-        debugManager.flags.DirectSubmissionControllerContextGroupIdleDetection.set(contextGroupIdleDetectionState);
-
-        DirectSubmissionControllerMock controller;
-        controller.registerDirectSubmission(&csr);
-        EXPECT_EQ(1 == contextGroupIdleDetectionState, controller.isCsrsContextGroupIdleDetectionEnabled);
-        controller.unregisterDirectSubmission(&csr);
-    }
-}
-
-TEST(DirectSubmissionIdleDetectionWithContextGroupTest, givenProductHelperEnablingContextGroupIdleDetectionWhenRegisteringCsrThenContextGroupIdleDetectionStaysEnabled) {
-    DebugManagerStateRestore restorer;
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.prepareRootDeviceEnvironments(1);
-    executionEnvironment.initializeMemoryManager();
-    executionEnvironment.rootDeviceEnvironments[0]->productHelper.reset(new MockProductHelper());
-    MockCommandStreamReceiver csr(executionEnvironment, 0, DeviceBitfield(1));
-
-    DirectSubmissionControllerMock controller;
-    controller.registerDirectSubmission(&csr);
-    EXPECT_TRUE(controller.isCsrsContextGroupIdleDetectionEnabled);
-    controller.unregisterDirectSubmission(&csr);
 }
 
 class MockContextGroupIdleDetectionCsr : public MockCommandStreamReceiver {
@@ -1069,6 +863,25 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, whenAllCsrsInContextG
 
     std::unique_lock<std::recursive_mutex> lock(csr1->getMutex());
     EXPECT_TRUE(controller->isDirectSubmissionIdle(csr1.get(), lock));
+}
+
+TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenCsrOwnershipNotRegainedAfterContextGroupCheckWhenCheckingIfDirectSubmissionIsIdleThenFalseIsReturned) {
+    auto csr1 = createAndRegisterCsr(42, false);
+    auto csr2 = createAndRegisterCsr(42, false);
+
+    csr1->latestFlushedTaskCount = 1;
+    csr1->taskCount = 1;
+    csr2->latestFlushedTaskCount = 1;
+    csr2->taskCount = 1;
+
+    controller->notifyNewSubmission(csr1.get());
+    controller->notifyNewSubmission(csr2.get());
+
+    auto lock = csr1->obtainUniqueOwnership();
+    csr1->tryObtainUniqueOwnershipFails = true;
+    EXPECT_FALSE(controller->isDirectSubmissionIdle(csr1.get(), lock));
+    EXPECT_FALSE(lock.owns_lock());
+    EXPECT_EQ(1u, csr2->tryObtainUniqueOwnershipCalled);
 }
 
 TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, whenAnyCsrInContextGroupIsBusyThenIsDirectSubmissionIdleReturnsFalse) {
@@ -1409,6 +1222,7 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenTaskCountAdvance
 
     controller->cpuTimestamp += controller->contextGroupTimeout - std::chrono::microseconds{1};
     csr2->taskCount.store(2u);
+    controller->directSubmissions[csr2.get()].taskCount.store(2u);
     controller->checkNewSubmissions();
 
     EXPECT_EQ(controller->cpuTimestamp, controller->groupLastActivityTime.at(123u));
@@ -1419,6 +1233,44 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenTaskCountAdvance
     EXPECT_FALSE(controller->directSubmissions[csr1.get()].isStopped);
     EXPECT_FALSE(controller->directSubmissions[csr2.get()].isStopped);
     EXPECT_EQ(0u, csr1->stopDirectSubmissionCalledTimes);
+    EXPECT_EQ(0u, csr2->stopDirectSubmissionCalledTimes);
+}
+
+TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenContextGroupProgressObservedOnlyByEarlierBcsOnlyCheckWhenFullCheckRunsAfterContextGroupTimeoutThenGroupActivityTimeIsNotRefreshedAndIdleGroupMemberIsStopped) {
+    auto csr1 = createAndRegisterCsr(123, false);
+    auto csr2 = createAndRegisterCsr(123, false);
+    csr1->taskCount.store(1u);
+    csr1->latestFlushedTaskCount.store(1u);
+    csr2->taskCount.store(1u);
+    csr2->latestFlushedTaskCount.store(1u);
+
+    controller->contextGroupTimeout = std::chrono::microseconds{1'000};
+    controller->cpuTimestamp = SteadyClock::time_point{};
+    controller->notifyNewSubmission(csr1.get());
+    controller->notifyNewSubmission(csr2.get());
+    controller->timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
+    controller->checkNewSubmissions();
+
+    controller->timeoutElapsedReturnValue.store(TimeoutElapsedMode::bcsOnly);
+    controller->cpuTimestamp += std::chrono::seconds{6};
+    csr2->taskCount.store(2u);
+    csr2->latestFlushedTaskCount.store(2u);
+    controller->checkNewSubmissions();
+    const auto groupActivityTime = controller->groupLastActivityTime.at(123u);
+    EXPECT_EQ(controller->cpuTimestamp, groupActivityTime);
+
+    controller->cpuTimestamp += std::chrono::seconds{6};
+    controller->checkNewSubmissions();
+    EXPECT_EQ(groupActivityTime, controller->groupLastActivityTime.at(123u));
+
+    controller->timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
+    controller->cpuTimestamp += std::chrono::seconds{48};
+    controller->checkNewSubmissions();
+
+    EXPECT_EQ(groupActivityTime, controller->groupLastActivityTime.at(123u));
+    EXPECT_TRUE(controller->directSubmissions[csr1.get()].isStopped);
+    EXPECT_EQ(1u, csr1->stopDirectSubmissionCalledTimes);
+    EXPECT_FALSE(controller->directSubmissions[csr2.get()].isStopped);
     EXPECT_EQ(0u, csr2->stopDirectSubmissionCalledTimes);
 }
 
@@ -1438,9 +1290,6 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenIdleContextGroup
     controller->checkNewSubmissions();
 
     controller->cpuTimestamp += controller->contextGroupTimeout;
-    controller->checkNewSubmissions();
-
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
 
     EXPECT_TRUE(controller->directSubmissions[csr1.get()].isStopped);
@@ -1471,7 +1320,6 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenAdvancingTaskCou
         controller->checkNewSubmissions();
 
         EXPECT_FALSE(controller->directSubmissions[csr1.get()].isStopped);
-        EXPECT_FALSE(controller->directSubmissions[csr1.get()].idleSince.has_value());
         EXPECT_EQ(0u, csr1->obtainUniqueOwnershipCalledTimes);
         EXPECT_EQ(0u, csr2->obtainUniqueOwnershipCalledTimes);
         EXPECT_EQ(0u, csr1->tryObtainUniqueOwnershipCalled);
@@ -1481,14 +1329,9 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenAdvancingTaskCou
     controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
 
-    EXPECT_FALSE(controller->directSubmissions[csr1.get()].isStopped);
-    EXPECT_TRUE(controller->directSubmissions[csr1.get()].idleSince.has_value());
-    EXPECT_EQ(1u, csr1->obtainUniqueOwnershipCalledTimes);
-    EXPECT_EQ(1u, csr2->obtainUniqueOwnershipCalledTimes);
-
-    controller->cpuTimestamp += controller->timeout;
-    controller->checkNewSubmissions();
-
+    EXPECT_EQ(0u, csr1->obtainUniqueOwnershipCalledTimes);
+    EXPECT_EQ(0u, csr2->obtainUniqueOwnershipCalledTimes);
+    EXPECT_EQ(5u, csr1->tryObtainUniqueOwnershipCalled + csr2->tryObtainUniqueOwnershipCalled);
     EXPECT_TRUE(controller->directSubmissions[csr1.get()].isStopped);
     EXPECT_TRUE(controller->directSubmissions[csr2.get()].isStopped);
     EXPECT_EQ(1u, csr1->stopDirectSubmissionCalledTimes);
@@ -1539,9 +1382,33 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenTaskCountAdvance
 
     EXPECT_EQ(groupActivityTime, controller->groupLastActivityTime.at(5u));
     EXPECT_FALSE(controller->directSubmissions[activeCsr.get()].isStopped);
-    EXPECT_FALSE(controller->directSubmissions[activeCsr.get()].idleSince.has_value());
     EXPECT_EQ(0u, activeCsr->obtainUniqueOwnershipCalledTimes);
     EXPECT_FALSE(controller->directSubmissions[inactiveCsr.get()].isActive);
+}
+
+TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenTaskCountAdvancedWhileContextGroupMemberWasInactiveWhenItsRingStartsWithoutFurtherAdvanceThenGroupActivityTimeIsRefreshedAndIdlePeerIsNotStopped) {
+    auto activeCsr = createAndRegisterCsr(5, false);
+    auto batchedCsr = createAndRegisterCsr(5, false);
+    activeCsr->taskCount.store(1u);
+    activeCsr->latestFlushedTaskCount.store(1u);
+
+    controller->timeoutElapsedReturnValue.store(TimeoutElapsedMode::fullyElapsed);
+    controller->contextGroupTimeout = std::chrono::microseconds{20'000};
+    controller->cpuTimestamp = SteadyClock::time_point{};
+    controller->notifyNewSubmission(activeCsr.get());
+    controller->checkNewSubmissions();
+
+    controller->cpuTimestamp += std::chrono::microseconds{1'000};
+    batchedCsr->taskCount.store(1u);
+    controller->checkNewSubmissions();
+
+    controller->notifyNewSubmission(batchedCsr.get());
+    controller->cpuTimestamp += std::chrono::microseconds{24'000};
+    controller->checkNewSubmissions();
+
+    EXPECT_EQ(controller->cpuTimestamp, controller->groupLastActivityTime.at(5u));
+    EXPECT_FALSE(controller->directSubmissions[activeCsr.get()].isStopped);
+    EXPECT_EQ(0u, activeCsr->stopDirectSubmissionCalledTimes);
 }
 
 TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenNonContextGroupCsrWhenGlobalTimeoutExpiresThenDirectSubmissionIsStoppedWithoutWaitingForContextGroupTimeout) {
@@ -1563,9 +1430,6 @@ TEST_F(DirectSubmissionIdleDetectionWithContextGroupTests, givenNonContextGroupC
     controller->timeSinceLastCheck = controller->cpuTimestamp - controller->timeout;
 
     controller->notifyNewSubmission(&csr);
-    controller->checkNewSubmissions();
-
-    controller->cpuTimestamp += controller->timeout;
     controller->checkNewSubmissions();
 
     controller->cpuTimestamp += controller->timeout;

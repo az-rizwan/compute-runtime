@@ -81,6 +81,11 @@ void RootDevice::initializeRootCommandStreamReceiver() {
     EngineTypeUsage engineTypeUsage = {defaultEngineType, EngineUsage::regular};
 
     createRootDeviceEngine(engineTypeUsage, getDeviceBitfield());
+
+    if (getRootDeviceEnvironment().isRootLowPriorityContextGroupSupported(getDeviceBitfield())) {
+        EngineTypeUsage lowPriorityEngineTypeUsage = {defaultEngineType, EngineUsage::lowPriority};
+        createRootDeviceEngine(lowPriorityEngineTypeUsage, getDeviceBitfield());
+    }
 }
 
 bool RootDevice::createRootDeviceEngine(EngineTypeUsage engineTypeUsage, DeviceBitfield deviceBitfield) {
@@ -96,7 +101,8 @@ bool RootDevice::createRootDeviceEngine(EngineTypeUsage engineTypeUsage, DeviceB
     bool isPrimaryEngine = EngineHelpers::isCcs(engineType);
     DEBUG_BREAK_IF(EngineHelpers::isBcs(engineType));
 
-    isPrimaryEngine &= engineTypeUsage.second == EngineUsage::regular;
+    const bool isLowPriorityPrimaryEngine = engineTypeUsage.second == EngineUsage::lowPriority && getRootDeviceEnvironment().isLowPriorityContextGroupSupported();
+    isPrimaryEngine &= (engineTypeUsage.second == EngineUsage::regular || isLowPriorityPrimaryEngine);
 
     if (debugManager.flags.SecondaryContextEngineTypeMask.get() != -1) {
         isPrimaryEngine &= (static_cast<uint32_t>(debugManager.flags.SecondaryContextEngineTypeMask.get()) & (1 << static_cast<uint32_t>(engineType))) != 0;
@@ -126,6 +132,10 @@ bool RootDevice::createRootDeviceEngine(EngineTypeUsage engineTypeUsage, DeviceB
     EngineControl engine{commandStreamReceivers.back().get(), osContext};
     allEngines.push_back(engine);
     addEngineToEngineGroup(engine);
+
+    if (useContextGroup && osContext->isLowPriority()) {
+        return this->createLowPrioritySecondaryContexts(engine);
+    }
 
     if (useContextGroup) {
         bool hpEngineAvailable = engineTypeUsage.second == EngineUsage::highPriority;

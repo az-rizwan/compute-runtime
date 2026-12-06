@@ -5,7 +5,9 @@
  *
  */
 
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/gmm_helper/resource_info.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
@@ -111,15 +113,13 @@ TEST_F(CreateTiledImageTest, GivenSharedTiledImageWhenCheckingIsTiledThenTrueRet
         ImageInfo info = {};
         McsSurfaceInfo msi = {};
         ClSurfaceFormatInfo surfaceFormat;
-        surfaceFormat.surfaceFormat.gmmSurfaceFormat = GMM_FORMAT_B8G8R8A8_UNORM;
+        surfaceFormat.surfaceFormat.gmmSurfaceFormat = GmmFormat::b8g8r8a8Unorm;
         info.surfaceFormat = &surfaceFormat.surfaceFormat;
 
         info.imgDesc = Image::convertDescriptor(imageDesc);
         info.plane = ImagePlane::noPlane;
 
-        auto gmm = MockGmm::queryImgParams(context.getDevice(0)->getGmmHelper(), info, false);
-
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(MockGmm::queryImgParams(context.getDevice(0)->getGmmHelper(), info, false));
 
         auto image = Image::createSharedImage(
             &context,
@@ -151,16 +151,14 @@ TEST_F(CreateNonTiledImageTest, GivenSharedNonTiledImageWhenCheckingIsTiledThenF
         McsSurfaceInfo msi = {};
         ClSurfaceFormatInfo surfaceFormat;
 
-        surfaceFormat.surfaceFormat.gmmSurfaceFormat = GMM_FORMAT_B8G8R8A8_UNORM;
+        surfaceFormat.surfaceFormat.gmmSurfaceFormat = GmmFormat::b8g8r8a8Unorm;
         info.surfaceFormat = &surfaceFormat.surfaceFormat;
 
         info.imgDesc = Image::convertDescriptor(imageDesc);
         info.plane = ImagePlane::noPlane;
         info.linearStorage = true;
 
-        auto gmm = MockGmm::queryImgParams(context.getDevice(0)->getGmmHelper(), info, false);
-
-        alloc->setDefaultGmm(gmm.release());
+        alloc->setDefaultGmm(MockGmm::queryImgParams(context.getDevice(0)->getGmmHelper(), info, false));
 
         auto image = Image::createSharedImage(
             &context,

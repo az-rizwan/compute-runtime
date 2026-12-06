@@ -144,7 +144,15 @@ XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pWhenGettingCmdlistUpdateCapabi
 
 XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pWhenGettingRecordReplayGraphCapabilityThenReturnCorrectValue) {
     const auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
-    EXPECT_EQ(1u, l0GfxCoreHelper.getPlatformRecordReplayGraphCapabilities());
+    constexpr ze_record_replay_graph_ext_flags_t expectedFlags = ZE_RECORD_REPLAY_GRAPH_EXT_FLAG_IMMUTABLE_GRAPH | ZE_RECORD_REPLAY_GRAPH_EXT_FLAG_MUTABLE_GRAPH;
+    EXPECT_EQ(expectedFlags, l0GfxCoreHelper.getPlatformRecordReplayGraphCapabilities());
+}
+
+XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pWhenGettingMutableGraphCapabilityThenReturnCorrectValue) {
+    const auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    constexpr ze_mutable_graph_node_exp_flags_t expectedFlags = ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT |
+                                                                ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET;
+    EXPECT_EQ(expectedFlags, l0GfxCoreHelper.getPlatformMutableGraphCapabilities());
 }
 
 XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pWhenCallingThreadResumeRequiresUnlockThenReturnTrue) {
@@ -210,6 +218,11 @@ XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenCheckingL0HelperForGet
     EXPECT_EQ(0x1fffffffffffffffull, l0GfxCoreHelper.getIpSamplingIpMask());
 }
 
+XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenCheckingL0HelperForGetIpSamplingIpBitShiftThenCorrectValueIsReturned) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(3u, l0GfxCoreHelper.getIpSamplingIpBitShift());
+}
+
 XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenCheckingL0HelperForDeletingIpSamplingMapWithNullValuesThenMapRemainstheSameSize) {
     auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
     std::map<uint64_t, void *> stallSumIpDataMap;
@@ -265,13 +278,33 @@ XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenL0HelperCanAddIPsFromD
         0x0000000000000008};
     uint8_t *data = reinterpret_cast<uint8_t *>(ipData.data());
     // Call for new IP
-    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap);
+    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap, false);
     // Call for repeated IP
-    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap);
+    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap, false);
 
     // Delete the sumData
     l0GfxCoreHelper.stallIpDataMapDeleteSumData(stallSumIpDataMap);
     stallSumIpDataMap.clear();
+}
+
+XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenUpdatingStallIpDataMapFromDataThenMaskedIpIsShiftedOnlyWhenRequested) {
+    constexpr uint64_t rawIp = 0xf000000000000001ull;
+    constexpr uint64_t maskedIp = 0x1000000000000001ull;
+    constexpr uint64_t maskedAndShiftedIp = 0x8000000000000008ull;
+
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    std::map<uint64_t, void *> stallSumIpDataMap;
+    std::array<uint64_t, 8> ipData = {rawIp, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(ipData.data());
+
+    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap, false);
+    l0GfxCoreHelper.stallIpDataMapUpdateFromData(data, stallSumIpDataMap, true);
+
+    EXPECT_EQ(2u, stallSumIpDataMap.size());
+    EXPECT_TRUE(stallSumIpDataMap.contains(maskedIp));
+    EXPECT_TRUE(stallSumIpDataMap.contains(maskedAndShiftedIp));
+
+    l0GfxCoreHelper.stallIpDataMapDeleteSumData(stallSumIpDataMap);
 }
 
 XE3P_CORETEST_F(L0GfxCoreHelperTestXe3p, GivenXe3pCoreWhenL0HelperCanAddIPsFromMapThenSuccess) {

@@ -121,7 +121,8 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isCsrReassignmentSafe() cons
     if (!this->cmdQImmediate->isSubmittedWorkCompleted()) {
         return false;
     }
-    return (this->cmdQImmediateCopyOffload == nullptr) || this->cmdQImmediateCopyOffload->isSubmittedWorkCompleted();
+    return std::all_of(this->cmdQImmediateCopyOffload.begin(), this->cmdQImmediateCopyOffload.end(),
+                       [](CommandQueue *copyOffloadQueue) { return (copyOffloadQueue == nullptr) || copyOffloadQueue->isSubmittedWorkCompleted(); });
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -169,10 +170,12 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::checkAvailableSpace(u
     if (this->commandContainer.getCommandStream()->getAvailableSpace() < requiredSize) {
         bool requireSystemMemoryCommandBuffer = !hasRelaxedOrderingDependencies && !requestCommandBufferInLocalMem;
 
-        if (this->cmdQImmediateCopyOffload) {
-            const auto copyOffloadCsr = this->cmdQImmediateCopyOffload->getCsr();
-            const auto copyOffloadTaskCount = this->commandContainer.getCommandStream()->getGraphicsAllocation()->getTaskCount(copyOffloadCsr->getOsContext().getContextId());
-            this->copyOffloadTagUpdateRequired |= (copyOffloadTaskCount != NEO::GraphicsAllocation::objectNotUsed) && (copyOffloadTaskCount > copyOffloadCsr->peekLatestFlushedTaskCount());
+        for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size(); queueIndex++) {
+            if (const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[queueIndex]) {
+                const auto copyOffloadCsr = copyOffloadQueue->getCsr();
+                const auto copyOffloadTaskCount = this->commandContainer.getCommandStream()->getGraphicsAllocation()->getTaskCount(copyOffloadCsr->getOsContext().getContextId());
+                this->copyOffloadTagUpdateRequired[queueIndex] |= (copyOffloadTaskCount != NEO::GraphicsAllocation::objectNotUsed) && (copyOffloadTaskCount > copyOffloadCsr->peekLatestFlushedTaskCount());
+            }
         }
 
         auto alloc = this->commandContainer.reuseExistingCmdBuffer(requireSystemMemoryCommandBuffer, requiredSize);
@@ -201,19 +204,28 @@ template <GFXCORE_FAMILY gfxCoreFamily>
 size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::estimateCommandSizeForImageCopyBlit(ze_image_handle_t hImage, const ze_image_region_t *pRegion) const {
     auto estimatedSize = commonImmediateCommandSize;
     if (isCopyOnly(true)) {
-        auto image = L0::Image::fromHandle(hImage);
-        auto depth = pRegion ? std::max(pRegion->depth, 1u) : std::max(image->getImageDesc().depth, 1u);
-        auto nBlits = static_cast<size_t>(std::max(depth, 1u));
+        const auto image = L0::Image::fromHandle(hImage);
+        const auto region = pRegion ? *pRegion : getRegionFromImageDesc(image->getImageDesc());
+        auto nBlits = static_cast<size_t>(std::max(region.depth, 1u));
+        if (image->getImageInfo().imgDesc.imageType == NEO::ImageType::image1DArray) {
+            nBlits *= std::max(region.height, 1u);
+        }
         estimatedSize += estimateCopyBlitCommandsSize(nBlits, sizeof(typename GfxFamily::XY_BLOCK_COPY_BLT), false);
     }
     return estimatedSize;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::estimateCopyBlitCommandsSize(size_t nBlits, size_t sizePerBlit, bool isDstSystemOrRemoteMemory) const {
+size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::estimateCommandSizeForImageToImageCopyBlit(ze_image_handle_t hDstImage, ze_image_handle_t hSrcImage,
+                                                                                                 const ze_image_region_t *pDstRegion, const ze_image_region_t *pSrcRegion) const {
+    return std::max(estimateCommandSizeForImageCopyBlit(hSrcImage, pSrcRegion), estimateCommandSizeForImageCopyBlit(hDstImage, pDstRegion));
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::estimateCopyBlitCommandsSize(size_t nBlits, size_t sizePerBlit, bool isDstRemoteMemory) const {
     auto &rootDeviceEnvironment = this->device->getNEODevice()->getRootDeviceEnvironment();
-    auto nBlitsWithFlush = NEO::BlitCommandsHelper<GfxFamily>::isFlushBetweenBlitsRequired(rootDeviceEnvironment, isDstSystemOrRemoteMemory) ? nBlits : std::min<size_t>(nBlits, 1u);
-    auto estimatedSize = sizePerBlit * nBlits + NEO::BlitCommandsHelper<GfxFamily>::estimatePostBlitsCommandsSize(nBlitsWithFlush, nBlits - nBlitsWithFlush);
+    auto nBlitsWithFlush = NEO::BlitCommandsHelper<GfxFamily>::isFlushBetweenBlitsRequired(rootDeviceEnvironment, isDstRemoteMemory) ? nBlits : std::min<size_t>(nBlits, 1u);
+    auto estimatedSize = sizePerBlit * nBlits + NEO::BlitCommandsHelper<GfxFamily>::estimatePostBlitsCommandsSize(nBlitsWithFlush, nBlits - nBlitsWithFlush, rootDeviceEnvironment);
     if (this->arePostBlitWACmdsRequired()) {
         estimatedSize += NEO::BlitCommandsHelper<GfxFamily>::estimatePostBlitWaCommandsSize();
     }
@@ -248,12 +260,19 @@ void CommandListCoreFamilyImmediate<gfxCoreFamily>::updateDispatchFlagsWithRequi
 
 template <GFXCORE_FAMILY gfxCoreFamily>
 NEO::CompletionStamp CommandListCoreFamilyImmediate<gfxCoreFamily>::flushBcsTask(NEO::LinearStream &cmdStreamTask, size_t taskStartOffset, bool hasStallingCmds, bool hasRelaxedOrderingDependencies, bool requireTaskCountUpdate, NEO::AppendOperations appendOperation, NEO::CommandStreamReceiver *csr) {
+    bool copyOffloadTagUpdateRequired = false;
+    for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size(); queueIndex++) {
+        if (this->cmdQImmediateCopyOffload[queueIndex] && (this->cmdQImmediateCopyOffload[queueIndex]->getCsr() == csr)) {
+            copyOffloadTagUpdateRequired = this->copyOffloadTagUpdateRequired[queueIndex];
+            this->copyOffloadTagUpdateRequired[queueIndex] = false;
+        }
+    }
+
     NEO::DispatchBcsFlags dispatchBcsFlags(
-        this->isSyncModeQueue || requireTaskCountUpdate || this->copyOffloadTagUpdateRequired, // flushTaskCount
-        hasStallingCmds,                                                                       // hasStallingCmds
-        hasRelaxedOrderingDependencies                                                         // hasRelaxedOrderingDependencies
+        this->isSyncModeQueue || requireTaskCountUpdate || copyOffloadTagUpdateRequired, // flushTaskCount
+        hasStallingCmds,                                                                 // hasStallingCmds
+        hasRelaxedOrderingDependencies                                                   // hasRelaxedOrderingDependencies
     );
-    this->copyOffloadTagUpdateRequired = false;
     dispatchBcsFlags.optionalEpilogueCmdStream = getOptionalEpilogueCmdStream(&cmdStreamTask, appendOperation);
     dispatchBcsFlags.optionalEpilogueCmdStreamStartOffset = this->cmdListCurrentStartOffset;
     dispatchBcsFlags.dispatchOperation = appendOperation;
@@ -621,11 +640,9 @@ inline ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::executeCommand
             }
         }
 
-        if (this->isInOrderExecutionEnabled() && this->inOrderExecInfo.get() && (cmdQ == this->cmdQImmediateCopyOffload)) {
+        if (this->isInOrderExecutionEnabled() && this->inOrderExecInfo.get() && this->isCopyOffloadCmdQImmediate(cmdQ)) {
             this->commandContainer.addToResidencyContainer(this->getDeviceCounterAllocForResidency(this->inOrderExecInfo->getDeviceCounterAllocation()));
-            if (auto *hostCounterAllocation = this->inOrderExecInfo->getHostCounterAllocation()) {
-                this->commandContainer.addToResidencyContainer(hostCounterAllocation);
-            }
+            this->addInOrderHostCountersToResidency(this->commandContainer);
         }
 
         cmdQ->makeResidentAndMigrate(performMigration, this->commandContainer.getResidencyContainer());
@@ -660,7 +677,7 @@ inline ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::executeCommand
     const auto epilogueCommandStreamUsedBeforeFlush = epilogueCommandStream->getUsed();
     const auto csrPendingSubmissionRequests = csr->peekPendingSubmissionRequests();
     const bool walkerWithProfilingEnqueued = this->isWalkerWithProfilingEnqueued;
-    const bool copyOffloadTagUpdateRequired = this->copyOffloadTagUpdateRequired;
+    const auto copyOffloadTagUpdateRequired = this->copyOffloadTagUpdateRequired;
 
     NEO::CompletionStamp completionStamp;
     if (cmdQ->peekIsCopyOnlyCommandQueue()) {
@@ -674,6 +691,10 @@ inline ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::executeCommand
     }
 
     if (completionStamp.taskCount > NEO::CompletionStamp::notReady) {
+        if (csr->isGpuHangDetected()) {
+            this->handlePostSubmissionState();
+            return ZE_RESULT_ERROR_DEVICE_LOST;
+        }
         // unless direct submission already copied them into its ring, commands stay pending for the next flush,
         // which must not run the epilogue of the failed one; it must still program what the failed one requested
         if (epilogueCommandStream->getUsed() > epilogueCommandStreamUsedBeforeFlush) {
@@ -681,7 +702,9 @@ inline ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::executeCommand
         }
         csr->restorePendingSubmissionRequests(csrPendingSubmissionRequests);
         this->isWalkerWithProfilingEnqueued |= walkerWithProfilingEnqueued;
-        this->copyOffloadTagUpdateRequired |= copyOffloadTagUpdateRequired;
+        for (size_t queueIndex = 0; queueIndex < copyOffloadTagUpdateRequired.size(); queueIndex++) {
+            this->copyOffloadTagUpdateRequired[queueIndex] |= copyOffloadTagUpdateRequired[queueIndex];
+        }
         if (completionStamp.taskCount == NEO::CompletionStamp::outOfHostMemory) {
             return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -711,7 +734,7 @@ inline ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::executeCommand
     cmdQ->setTaskCount(completionStamp.taskCount);
     cmdQ->setFlushStamp(completionStamp.flushStamp);
 
-    if (cmdQ == this->cmdQImmediate || cmdQ == this->cmdQImmediateCopyOffload) {
+    if (cmdQ == this->cmdQImmediate || this->isCopyOffloadCmdQImmediate(cmdQ)) {
         if (this->isSyncModeQueue) {
             status = hostSynchronize(std::numeric_limits<uint64_t>::max(), true);
         }
@@ -788,9 +811,18 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::reserveScratchSpaceFo
     if (scratchCsr == nullptr) {
         return initializationResult;
     }
+    if (scratchCsr != this->scratchReservationCsr) {
+        this->scratchReservationCsr = scratchCsr;
+        this->reservedPerThreadScratchSize = {};
+    }
+    if (requiredScratchSlot0Size <= this->reservedPerThreadScratchSize[0] && requiredScratchSlot1Size <= this->reservedPerThreadScratchSize[1]) {
+        return ZE_RESULT_SUCCESS;
+    }
     if (!scratchCsr->reserveScratchSpace(requiredScratchSlot0Size, requiredScratchSlot1Size)) {
         return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    this->reservedPerThreadScratchSize[0] = std::max(this->reservedPerThreadScratchSize[0], requiredScratchSlot0Size);
+    this->reservedPerThreadScratchSize[1] = std::max(this->reservedPerThreadScratchSize[1], requiredScratchSlot1Size);
     return ZE_RESULT_SUCCESS;
 }
 
@@ -893,7 +925,8 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendBarrier(ze_even
         return ret;
     }
 
-    const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(true) && this->cmdQImmediateCopyOffload != nullptr;
+    const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex];
+    const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(true) && copyOffloadQueue != nullptr;
 
     bool isStallingOperation = true;
     bool copyOffloadSynchronizationRequired = dualStreamCopyOffload;
@@ -908,30 +941,37 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendBarrier(ze_even
         isStallingOperation = hasStallingCmdsForRelaxedOrdering(numWaitEvents, waitEventsParameters.relaxedOrderingAllowed);
     } else {
         const auto mainTaskCount = this->cmdQImmediate->getTaskCount();
-        const auto copyOffloadTaskCount = dualStreamCopyOffload ? this->cmdQImmediateCopyOffload->getTaskCount() : 0;
+        const auto copyOffloadTaskCount = dualStreamCopyOffload ? copyOffloadQueue->getTaskCount() : 0;
         const bool pendingCommands = this->commandContainer.getCommandStream()->getUsed() != this->cmdListCurrentStartOffset;
-        const bool redundantBarrier = !pendingCommands && this->lastBarrierTaskCounts.matches(mainTaskCount, copyOffloadTaskCount) && numWaitEvents == 0 &&
-                                      !this->isCopyOnly(false) && this->synchronizedDispatchMode == NEO::SynchronizedDispatchMode::disabled;
-        if (redundantBarrier) {
+        const bool barrierWithoutDependencies = !pendingCommands && numWaitEvents == 0 && !this->isCopyOnly(false) &&
+                                                this->synchronizedDispatchMode == NEO::SynchronizedDispatchMode::disabled;
+        if (barrierWithoutDependencies) {
+            const bool redundantBarrier = this->lastBarrierTaskCounts.matches(mainTaskCount, copyOffloadTaskCount);
+            const auto copyOffloadTaskCountNotSynchronizedWithMainQueue = redundantBarrier ? 0 : copyOffloadTaskCount;
             auto signalEvent = Event::fromHandle(hSignalEvent);
-            if (!signalEvent) {
-                return ZE_RESULT_SUCCESS;
-            }
-            auto mainCsr = getCsr(false);
-            const bool trackedWorkCompleted = this->lastHostSynchronizeTaskCounts.matches(mainTaskCount, copyOffloadTaskCount) ||
-                                              mainCsr->testTaskCountReady(mainCsr->getTagAddress(), mainTaskCount);
-            if (trackedWorkCompleted && !signalEvent->isEventTimestampFlagSet() && !signalEvent->isSignalWithUserInterrupt() &&
-                !signalEvent->isCounterBased() && !Event::isAggregatedEvent(signalEvent)) {
+            if (signalEvent && (redundantBarrier || !this->dcFlushSupport || this->getCsr(false)->peekHostObservedCompletedTaskCount() >= mainTaskCount) && !signalEvent->isEventTimestampFlagSet() &&
+                !signalEvent->isSignalWithUserInterrupt() && !signalEvent->isCounterBased() && !Event::isAggregatedEvent(signalEvent) &&
+                (this->lastHostSynchronizeTaskCounts.matches(mainTaskCount, copyOffloadTaskCount) || this->areTaskCountsReady(mainTaskCount, copyOffloadTaskCountNotSynchronizedWithMainQueue))) {
                 return signalEvent->hostSignal(false);
             }
-            copyOffloadSynchronizationRequired = false;
+            if (redundantBarrier) {
+                if (!signalEvent) {
+                    return ZE_RESULT_SUCCESS;
+                }
+                copyOffloadSynchronizationRequired = false;
+            }
         }
     }
 
     if (!isInOrderExecutionEnabled() && copyOffloadSynchronizationRequired) {
         ret = appendBarrierWithCopyOffloadSynchronization(hSignalEvent, numWaitEvents, phWaitEvents, waitEventsParameters, isStallingOperation);
     } else {
-        checkAvailableSpace(numWaitEvents, waitEventsParameters.relaxedOrderingAllowed, commonImmediateCommandSize, false);
+        if (waitEventsParameters.relaxedOrderingAllowed) {
+            ret = checkAvailableSpace(numWaitEvents, true, commonImmediateCommandSize, false);
+            if (ret != ZE_RESULT_SUCCESS) {
+                return ret;
+            }
+        }
 
         ret = CommandListCoreFamily<gfxCoreFamily>::appendBarrier(hSignalEvent, numWaitEvents, phWaitEvents, waitEventsParameters, signalEventParameters);
 
@@ -940,7 +980,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendBarrier(ze_even
     }
     if (ret == ZE_RESULT_SUCCESS && !isInOrderExecutionEnabled()) {
         this->lastBarrierTaskCounts.store(this->cmdQImmediate->getTaskCount(),
-                                          dualStreamCopyOffload ? this->cmdQImmediateCopyOffload->getTaskCount() : 0);
+                                          dualStreamCopyOffload ? copyOffloadQueue->getTaskCount() : 0);
     }
     return ret;
 }
@@ -964,13 +1004,9 @@ void CommandListCoreFamilyImmediate<gfxCoreFamily>::programCrossEngineTaskCountW
 template <GFXCORE_FAMILY gfxCoreFamily>
 ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendBarrierWithCopyOffloadSynchronization(ze_event_handle_t hSignalEvent, uint32_t numWaitEvents,
                                                                                                        ze_event_handle_t *phWaitEvents, CmdListWaitEventParameters &waitEventsParameters, bool isStallingOperation) {
-    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, false, commonImmediateCommandSize, false);
-    if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
-        return spaceCheckStatus;
-    }
-
-    auto copyOffloadCsr = getCsr(true);
-    const auto copyOffloadTaskCount = this->cmdQImmediateCopyOffload->getTaskCount();
+    auto copyOffloadQueue = this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex];
+    auto copyOffloadCsr = copyOffloadQueue->getCsr();
+    const auto copyOffloadTaskCount = copyOffloadQueue->getTaskCount();
 
     if (copyOffloadTaskCount > 0) {
         programCrossEngineTaskCountWait(copyOffloadCsr, copyOffloadTaskCount);
@@ -984,7 +1020,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendBarrierWithCopy
     ret = flushImmediate(ret, true, isStallingOperation, waitEventsParameters.relaxedOrderingAllowed, NEO::AppendOperations::nonKernel, false, nullptr, true, nullptr, nullptr);
 
     this->csrReassignmentSuspended = true;
-    spaceCheckStatus = checkAvailableSpace(numWaitEvents, false, commonImmediateCommandSize, false);
+    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, false, commonImmediateCommandSize, false);
     this->csrReassignmentSuspended = false;
     if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
         return spaceCheckStatus;
@@ -1009,6 +1045,13 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMemoryCopy(
     ze_event_handle_t hSignalEvent,
     uint32_t numWaitEvents,
     ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
+    auto immediateInitStatus = this->ensureImmediateResourcesInitialized();
+    if (immediateInitStatus != ZE_RESULT_SUCCESS) {
+        return immediateInitStatus;
+    }
+
+    CopyOffloadQueueSelectionScope copyOffloadQueueSelectionScope(*this, dstptr, size, memoryCopyParams.dstAllocInfo.explicitAlloc);
+
     memoryCopyParams.relaxedOrderingDispatch |= isRelaxedOrderingDispatchAllowed(numWaitEvents, isCopyOffloadEnabled());
     bool copyOffloadFlush = false;
 
@@ -1016,7 +1059,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMemoryCopy(
     if (isCopyOnly(true)) {
         auto &rootDeviceEnvironment = this->device->getNEODevice()->getRootDeviceEnvironment();
         auto maxBlitWidth = NEO::BlitCommandsHelper<GfxFamily>::getMaxBlitWidth(rootDeviceEnvironment);
-        auto nBlits = size / (maxBlitWidth * NEO::BlitCommandsHelper<GfxFamily>::getMaxBlitHeight(rootDeviceEnvironment, true, true, maxBlitWidth));
+        auto nBlits = size / (maxBlitWidth * NEO::BlitCommandsHelper<GfxFamily>::getMaxBlitHeightForCopy(rootDeviceEnvironment, true, true, false, maxBlitWidth));
         estimatedSize += estimateCopyBlitCommandsSize(nBlits, sizeof(typename GfxFamily::XY_COPY_BLT), true);
     }
     auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch, estimatedSize, false);
@@ -1032,7 +1075,10 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMemoryCopy(
 
     CpuMemCopyInfo cpuMemCopyInfo(dstptr, const_cast<void *>(srcptr), size);
     if (!hasExplicitAllocs) {
-        this->obtainAllocData(cpuMemCopyInfo, isCopyOffloadEnabled());
+        this->obtainAllocData(cpuMemCopyInfo, isCopyOffloadEnabled(), copyOffloadQueueSelectionScope.getDstSvmAlloc());
+        if (this->isRemoteReadDenied(cpuMemCopyInfo.srcAllocInfo.svmAlloc)) [[unlikely]] {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
         if (preferCopyThroughLockedPtr(cpuMemCopyInfo, hSignalEvent, numWaitEvents, phWaitEvents)) {
             ret = performCpuMemcpy(cpuMemCopyInfo, hSignalEvent, numWaitEvents, phWaitEvents);
             if (ret == ZE_RESULT_SUCCESS || ret == ZE_RESULT_ERROR_DEVICE_LOST) {
@@ -1040,6 +1086,8 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMemoryCopy(
             }
         }
     }
+
+    this->addToMappedEventList(Event::fromHandle(hSignalEvent));
 
     NEO::TransferDirection direction;
     auto isSplitNeeded = !hasExplicitAllocs && this->isAppendSplitNeeded(dstptr, srcptr, size, direction);
@@ -1082,13 +1130,20 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMemoryCopyRegio
     ze_event_handle_t hSignalEvent,
     uint32_t numWaitEvents,
     ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
+    auto immediateInitStatus = this->ensureImmediateResourcesInitialized();
+    if (immediateInitStatus != ZE_RESULT_SUCCESS) {
+        return immediateInitStatus;
+    }
+
+    CopyOffloadQueueSelectionScope copyOffloadQueueSelectionScope(*this, dstPtr, this->getTotalSizeForCopyRegion(dstRegion, dstPitch, dstSlicePitch), nullptr);
+
     memoryCopyParams.relaxedOrderingDispatch |= isRelaxedOrderingDispatchAllowed(numWaitEvents, isCopyOffloadEnabled());
 
     auto estimatedSize = commonImmediateCommandSize;
     if (isCopyOnly(true)) {
         auto &rootDeviceEnvironment = this->device->getNEODevice()->getRootDeviceEnvironment();
         auto xBlits = static_cast<size_t>(std::ceil(srcRegion->width / static_cast<double>(BlitterConstants::maxBlitWidth)));
-        auto maxBlitHeight = NEO::BlitCommandsHelper<GfxFamily>::getMaxBlitHeight(rootDeviceEnvironment, true, true, std::min<uint64_t>(srcRegion->width, BlitterConstants::maxBlitWidth));
+        auto maxBlitHeight = NEO::BlitCommandsHelper<GfxFamily>::getMaxBlitHeightForCopy(rootDeviceEnvironment, true, true, false, std::min<uint64_t>(srcRegion->width, BlitterConstants::maxBlitWidth));
         auto yBlits = static_cast<size_t>(std::ceil(srcRegion->height / static_cast<double>(maxBlitHeight)));
         auto zBlits = static_cast<size_t>(std::max(srcRegion->depth, 1u));
         auto nBlits = xBlits * yBlits * zBlits;
@@ -1208,7 +1263,8 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendMetricCommandsA
         return ret;
     }
     if (this->isInOrderExecutionEnabled()) {
-        this->handleInOrderImplicitDependencies(false, false);
+        bool inOrderDependenciesSent = false;
+        this->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent);
     }
     CmdListWaitEventParameters waitEventsParameters{
         .outWaitCmds = nullptr,
@@ -1289,9 +1345,8 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendPageFaultCopy(N
     if (isCopyOnly(false)) {
         auto &rootDeviceEnvironment = this->device->getNEODevice()->getRootDeviceEnvironment();
         auto isSystemMemoryPoolUsed = NEO::MemoryPoolHelper::isSystemMemoryPool(dstAllocation->getMemoryPool(), srcAllocation->getMemoryPool());
-        auto isDstSystemMemory = NEO::MemoryPoolHelper::isSystemMemoryPool(dstAllocation->getMemoryPool());
-        auto nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow({size, 1, 1}, rootDeviceEnvironment, isSystemMemoryPoolUsed, isDstSystemMemory);
-        estimatedSize += estimateCopyBlitCommandsSize(nBlits, sizeof(typename GfxFamily::XY_COPY_BLT), isDstSystemMemory);
+        auto nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow({size, 1, 1}, rootDeviceEnvironment, isSystemMemoryPoolUsed, false, false);
+        estimatedSize += estimateCopyBlitCommandsSize(nBlits, sizeof(typename GfxFamily::XY_COPY_BLT), false);
     }
     auto spaceCheckStatus = checkAvailableSpace(0, false, estimatedSize, false);
     if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
@@ -1301,7 +1356,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendPageFaultCopy(N
     ze_result_t ret;
 
     NEO::TransferDirection direction;
-    auto isSplitNeeded = this->isAppendSplitNeeded(dstAllocation->getMemoryPool(), srcAllocation->getMemoryPool(), size, direction, false);
+    auto isSplitNeeded = this->isAppendSplitNeeded(!NEO::MemoryPoolHelper::isSystemMemoryPool(dstAllocation->getMemoryPool()), !NEO::MemoryPoolHelper::isSystemMemoryPool(srcAllocation->getMemoryPool()), size, direction, false, false);
 
     CmdListMemoryCopyParams bcsSplitMemoryCopyParams{};
 
@@ -1414,7 +1469,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendImageCopyRegion
                                                                                  ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
     memoryCopyParams.relaxedOrderingDispatch = isRelaxedOrderingDispatchAllowed(numWaitEvents, false);
 
-    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch, estimateCommandSizeForImageCopyBlit(hSrcImage, pSrcRegion), false);
+    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch, estimateCommandSizeForImageToImageCopyBlit(hDstImage, hSrcImage, pDstRegion, pSrcRegion), false);
     if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
         return spaceCheckStatus;
     }
@@ -1444,6 +1499,10 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::tryAppendStagingImageTransfe
         tmpRegion = getRegionFromImageDesc(image->getImageDesc());
         pRegion = &tmpRegion;
     }
+    if (isRegionOutsideBufferImage(*pRegion, image->getImageInfo())) {
+        result = ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        return true;
+    }
 
     uint32_t resolvedRowPitch = rowPitch;
     uint64_t resolvedSlicePitch = slicePitch;
@@ -1455,62 +1514,6 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::tryAppendStagingImageTransfe
         return true;
     }
     return false;
-}
-
-template <GFXCORE_FAMILY gfxCoreFamily>
-ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendImageCopyFromMemory(
-    ze_image_handle_t hDstImage,
-    const void *srcPtr,
-    const ze_image_region_t *pDstRegion,
-    ze_event_handle_t hSignalEvent,
-    uint32_t numWaitEvents,
-    ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
-    memoryCopyParams.relaxedOrderingDispatch = isRelaxedOrderingDispatchAllowed(numWaitEvents, false);
-
-    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch, estimateCommandSizeForImageCopyBlit(hDstImage, pDstRegion), false);
-    if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
-        return spaceCheckStatus;
-    }
-
-    ze_image_region_mip_level_exp_desc_t tmpRegion;
-    ze_result_t stagingResult = ZE_RESULT_SUCCESS;
-    if (tryAppendStagingImageTransfer(hDstImage, srcPtr, pDstRegion, tmpRegion, 0, 0, false, numWaitEvents, hSignalEvent, memoryCopyParams, stagingResult)) {
-        return stagingResult;
-    }
-
-    auto ret = CommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemory(hDstImage, srcPtr, pDstRegion, hSignalEvent,
-                                                                               numWaitEvents, phWaitEvents, memoryCopyParams);
-
-    return flushImmediate(ret, true, hasStallingCmdsForRelaxedOrdering(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch), memoryCopyParams.relaxedOrderingDispatch, NEO::AppendOperations::kernel,
-                          memoryCopyParams.copyOffloadAllowed, hSignalEvent, memoryCopyParams.taskCountUpdateRequired, nullptr, nullptr);
-}
-
-template <GFXCORE_FAMILY gfxCoreFamily>
-ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendImageCopyToMemory(
-    void *dstPtr,
-    ze_image_handle_t hSrcImage,
-    const ze_image_region_t *pSrcRegion,
-    ze_event_handle_t hSignalEvent,
-    uint32_t numWaitEvents,
-    ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
-    memoryCopyParams.relaxedOrderingDispatch = isRelaxedOrderingDispatchAllowed(numWaitEvents, false);
-
-    auto spaceCheckStatus = checkAvailableSpace(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch, estimateCommandSizeForImageCopyBlit(hSrcImage, pSrcRegion), false);
-    if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
-        return spaceCheckStatus;
-    }
-
-    ze_image_region_mip_level_exp_desc_t tmpRegion;
-    ze_result_t stagingResult = ZE_RESULT_SUCCESS;
-    if (tryAppendStagingImageTransfer(hSrcImage, dstPtr, pSrcRegion, tmpRegion, 0, 0, true, numWaitEvents, hSignalEvent, memoryCopyParams, stagingResult)) {
-        return stagingResult;
-    }
-
-    auto ret = CommandListCoreFamily<gfxCoreFamily>::appendImageCopyToMemory(dstPtr, hSrcImage, pSrcRegion, hSignalEvent,
-                                                                             numWaitEvents, phWaitEvents, memoryCopyParams);
-
-    return flushImmediate(ret, true, hasStallingCmdsForRelaxedOrdering(numWaitEvents, memoryCopyParams.relaxedOrderingDispatch), memoryCopyParams.relaxedOrderingDispatch, NEO::AppendOperations::kernel,
-                          memoryCopyParams.copyOffloadAllowed, hSignalEvent, memoryCopyParams.taskCountUpdateRequired, nullptr, nullptr);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -1734,40 +1737,52 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
 
     const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(isCopyOffloadEnabled());
     const TaskCountType mainQueueTaskCount = waitQueue->getTaskCount();
-    const TaskCountType copyOffloadTaskCount = dualStreamCopyOffload ? this->cmdQImmediateCopyOffload->getTaskCount() : 0;
+
+    std::array<TaskCountType, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadTaskCounts{};
+    if (dualStreamCopyOffload) {
+        for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size(); queueIndex++) {
+            if (const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[queueIndex]) {
+                copyOffloadTaskCounts[queueIndex] = copyOffloadQueue->getTaskCount();
+            }
+        }
+    }
+    const TaskCountType copyOffloadTaskCount = copyOffloadTaskCounts[DualStreamCopyOffload::copyOffloadReadIndex];
 
     if (!isInOrderExecutionEnabled() && this->lastHostSynchronizeTaskCounts.matches(mainQueueTaskCount, copyOffloadTaskCount)) {
         return ZE_RESULT_SUCCESS;
     }
 
     NEO::CommandStreamReceiver *mainQueueCsr = getCsr(false);
-    NEO::CommandStreamReceiver *copyOffloadCsr = nullptr;
 
     NEO::InternalAllocationStorage *mainInternalAllocStorage = mainQueueCsr->getInternalAllocationStorage();
-    NEO::InternalAllocationStorage *copyOffloadInternalAllocStorage = nullptr;
 
     bool mainStorageCleanupNeeded = !mainInternalAllocStorage->getTemporaryAllocations().peekIsEmpty();
-    bool copyOffloadStorageCleanupNeeded = false;
+    std::array<bool, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadStorageCleanupNeeded{};
+
+    auto waitTaskCount = mainQueueTaskCount;
 
     if (dualStreamCopyOffload) {
-        copyOffloadCsr = getCsr(true);
-        copyOffloadInternalAllocStorage = copyOffloadCsr->getInternalAllocationStorage();
-        copyOffloadStorageCleanupNeeded = !copyOffloadInternalAllocStorage->getTemporaryAllocations().peekIsEmpty();
+        for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size(); queueIndex++) {
+            if (const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[queueIndex]) {
+                copyOffloadStorageCleanupNeeded[queueIndex] = !copyOffloadQueue->getCsr()->getInternalAllocationStorage()->getTemporaryAllocations().peekIsEmpty();
+            }
+        }
 
         if (this->latestFlushIsDualCopyOffload) {
-            waitQueue = this->cmdQImmediateCopyOffload;
+            waitQueue = this->cmdQImmediateCopyOffload[this->latestCopyOffloadQueueIndex];
+            waitTaskCount = waitQueue->getTaskCount();
         }
     }
 
-    auto waitTaskCount = waitQueue == this->cmdQImmediate ? mainQueueTaskCount : copyOffloadTaskCount;
+    const bool copyOffloadCleanupNeeded = std::any_of(copyOffloadStorageCleanupNeeded.begin(), copyOffloadStorageCleanupNeeded.end(), [](bool cleanupNeeded) { return cleanupNeeded; });
     auto waitCsr = waitQueue->getCsr();
 
-    auto tempAllocsCleanupRequired = handlePostWaitOperations && (mainStorageCleanupNeeded || copyOffloadStorageCleanupNeeded);
+    auto tempAllocsCleanupRequired = handlePostWaitOperations && (mainStorageCleanupNeeded || copyOffloadCleanupNeeded);
 
     bool inOrderWaitAllowed = (isInOrderExecutionEnabled() && !this->inOrderWaitsDisabled && !tempAllocsCleanupRequired && this->latestFlushIsHostVisible && !this->isInOrderCounterSignalPending());
 
     if (inOrderWaitAllowed && !inOrderExecInfo->isCounterAlreadyDone(inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset())) {
-        status = synchronizeInOrderExecution(timeout, (waitQueue == this->cmdQImmediateCopyOffload));
+        status = synchronizeInOrderExecution(timeout, (waitQueue != this->cmdQImmediate));
     } else if (!inOrderWaitAllowed) {
         const auto indefinitelyPoll = timeout == std::numeric_limits<uint64_t>::max();
 
@@ -1805,10 +1820,14 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
 
         if (waitStatus == NEO::WaitStatus::ready) {
             if (waitOnBothQueues) {
-                const auto copyOffloadWaitStartTime = std::chrono::steady_clock::now();
                 mainQueueCsr->flushTagUpdateIfRequired(mainQueueTaskCount);
-                waitStatus = waitOnQueue(this->cmdQImmediateCopyOffload, copyOffloadTaskCount, copyOffloadCsr, remainingTimeoutNs);
-                consumeTimeout(copyOffloadWaitStartTime);
+                for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size() && waitStatus == NEO::WaitStatus::ready; queueIndex++) {
+                    if (const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[queueIndex]) {
+                        const auto copyOffloadWaitStartTime = std::chrono::steady_clock::now();
+                        waitStatus = waitOnQueue(copyOffloadQueue, copyOffloadTaskCounts[queueIndex], copyOffloadQueue->getCsr(), remainingTimeoutNs);
+                        consumeTimeout(copyOffloadWaitStartTime);
+                    }
+                }
                 if (waitStatus == NEO::WaitStatus::ready) {
                     waitStatus = waitOnQueue(this->cmdQImmediate, mainQueueTaskCount, mainQueueCsr, remainingTimeoutNs);
                 }
@@ -1831,7 +1850,11 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
             }
             this->cmdQImmediate->downloadAllocations();
             if (dualStreamCopyOffload) {
-                copyOffloadCsr->downloadAllocations(true);
+                for (const auto copyOffloadQueue : this->cmdQImmediateCopyOffload) {
+                    if (copyOffloadQueue) {
+                        copyOffloadQueue->getCsr()->downloadAllocations(true);
+                    }
+                }
             }
         }
 
@@ -1839,7 +1862,11 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
             if (status == ZE_RESULT_SUCCESS) {
                 this->cmdQImmediate->unregisterCsrClient();
                 if (dualStreamCopyOffload) {
-                    this->cmdQImmediateCopyOffload->unregisterCsrClient();
+                    for (const auto copyOffloadQueue : this->cmdQImmediateCopyOffload) {
+                        if (copyOffloadQueue) {
+                            copyOffloadQueue->unregisterCsrClient();
+                        }
+                    }
                 }
 
                 if (tempAllocsCleanupRequired) {
@@ -1849,12 +1876,14 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
                             previousCsr->getInternalAllocationStorage()->cleanAllocationList(previousTaskCount, NEO::AllocationUsage::TEMPORARY_ALLOCATION);
                         }
                     }
-                    if (copyOffloadStorageCleanupNeeded) {
-                        copyOffloadInternalAllocStorage->cleanAllocationList(copyOffloadTaskCount, NEO::AllocationUsage::TEMPORARY_ALLOCATION);
+                    for (size_t queueIndex = 0; queueIndex < this->cmdQImmediateCopyOffload.size(); queueIndex++) {
+                        if (copyOffloadStorageCleanupNeeded[queueIndex]) {
+                            this->cmdQImmediateCopyOffload[queueIndex]->getCsr()->getInternalAllocationStorage()->cleanAllocationList(copyOffloadTaskCounts[queueIndex], NEO::AllocationUsage::TEMPORARY_ALLOCATION);
+                        }
                     }
                 }
 
-                this->storeFillPatternResourcesForReuse();
+                this->storeAppendResourcesForReuse();
                 if (this->getDevice()->getDriverHandle()->getStagingBufferManager()) {
                     this->getDevice()->getDriverHandle()->getStagingBufferManager()->resetDetectedPtrs();
                 }
@@ -1894,8 +1923,23 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::hostSynchronize(uint6
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
+size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::selectCopyOffloadQueueIndex(const void *dstPtr, size_t dstSize, const NEO::GraphicsAllocation *explicitDstAlloc, std::optional<NEO::SvmAllocationData *> &dstSvmAlloc) const {
+    if (this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadWriteIndex] == nullptr) {
+        return DualStreamCopyOffload::copyOffloadReadIndex;
+    }
+
+    NEO::SvmAllocationData *dstAllocData = nullptr;
+    if (explicitDstAlloc == nullptr) {
+        this->device->getDriverHandle()->findAllocationDataForRange(dstPtr, dstSize, dstAllocData);
+        dstSvmAlloc = dstAllocData;
+    }
+
+    return this->isCopyOffloadWriteOutsideOfDevice(explicitDstAlloc, dstAllocData) ? DualStreamCopyOffload::copyOffloadWriteIndex : DualStreamCopyOffload::copyOffloadReadIndex;
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
 CommandQueue *CommandListCoreFamilyImmediate<gfxCoreFamily>::getCmdQImmediate(CopyOffloadMode copyOffloadMode) const {
-    return (copyOffloadMode == CopyOffloadModes::dualStream) ? this->cmdQImmediateCopyOffload : this->cmdQImmediate;
+    return (copyOffloadMode == CopyOffloadModes::dualStream) ? this->cmdQImmediateCopyOffload[this->activeCopyOffloadQueueIndex] : this->cmdQImmediate;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -1920,6 +1964,9 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::flushImmediate(ze_res
     const auto copyOffloadModeForOperation = getCopyOffloadModeForOperation(copyOffloadSubmission);
     auto queue = getCmdQImmediate(copyOffloadModeForOperation);
     this->latestFlushIsDualCopyOffload = (copyOffloadModeForOperation == CopyOffloadModes::dualStream);
+    if (this->latestFlushIsDualCopyOffload) {
+        this->latestCopyOffloadQueueIndex = this->activeCopyOffloadQueueIndex;
+    }
     this->latestFlushIsHostVisible = !this->dcFlushSupport;
 
     if (NEO::debugManager.flags.DeferStateInitSubmissionToFirstRegularUsage.get() == 1) {
@@ -1947,6 +1994,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::flushImmediate(ze_res
             // host synchronization on the event cleans temporary allocations up to this event's
             // own completion, instead of a live (possibly stale) tag read that can under-clean.
             signalEvent->setCleanupTaskCount(queue->getCsr(), queue->getTaskCount());
+            signalEvent->setSignalCompletesPriorWork(this->dcFlushSupport && this->latestFlushIsHostVisible && !signalEvent->isEventTimestampFlagSet() && !isInOrderExecutionEnabled() && !this->isHeaplessModeEnabled());
             signalEvent->setSignalFlushStamp(queue->getFlushStamp());
         }
         if (inputRet == ZE_RESULT_SUCCESS && this->externalDependencyProgrammed) {
@@ -1963,7 +2011,7 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::hasPendingInOrderWork() cons
         return false;
     }
 
-    return !this->inOrderExecInfo->isCounterDone(this->inOrderExecInfo->getCounterValue(), this->inOrderExecInfo->getAllocationOffset());
+    return !this->inOrderExecInfo->isCounterDone(this->inOrderExecInfo->getCounterValue(), this->inOrderExecInfo->getAllocationOffset(), this->inOrderExecInfo->getLastSignalHostSlot());
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -1972,12 +2020,14 @@ void CommandListCoreFamilyImmediate<gfxCoreFamily>::recordStagingDependency() {
     if (isInOrderExecutionEnabled()) {
         this->stagingDependencyCounterValue = this->inOrderExecInfo->getCounterValue();
         this->stagingDependencyAllocationOffset = this->inOrderExecInfo->getAllocationOffset();
+        this->stagingDependencyHostCounterSlot = this->inOrderExecInfo->getLastSignalHostSlot();
         return;
     }
 
-    const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(true) && this->cmdQImmediateCopyOffload != nullptr;
+    const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex];
+    const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(true) && copyOffloadQueue != nullptr;
     this->stagingDependencyTaskCounts.store(this->cmdQImmediate->getTaskCount(),
-                                            dualStreamCopyOffload ? this->cmdQImmediateCopyOffload->getTaskCount() : 0);
+                                            dualStreamCopyOffload ? copyOffloadQueue->getTaskCount() : 0);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -1991,25 +2041,29 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::hasPendingStagingDependency(
         if (counterRestartedAfterRecord) {
             return false;
         }
-        return !this->inOrderExecInfo->isCounterDone(this->stagingDependencyCounterValue, this->stagingDependencyAllocationOffset);
+        return !this->inOrderExecInfo->isCounterDone(this->stagingDependencyCounterValue, this->stagingDependencyAllocationOffset, this->stagingDependencyHostCounterSlot);
     }
 
-    const auto mainTaskCount = this->stagingDependencyTaskCounts.main.load();
+    return !this->areTaskCountsReady(this->stagingDependencyTaskCounts.main.load(), this->stagingDependencyTaskCounts.copyOffload.load());
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandListCoreFamilyImmediate<gfxCoreFamily>::areTaskCountsReady(TaskCountType mainTaskCount, TaskCountType copyOffloadTaskCount) const {
     if (mainTaskCount != 0) {
         auto mainCsr = getCsr(false);
-        if (!mainCsr->testTaskCountReady(mainCsr->getTagAddress(), mainTaskCount)) {
-            return true;
+        if (mainCsr->peekHostObservedCompletedTaskCount() < mainTaskCount && !mainCsr->testTaskCountReady(mainCsr->getTagAddress(), mainTaskCount)) {
+            return false;
         }
     }
 
-    const auto copyOffloadTaskCount = this->stagingDependencyTaskCounts.copyOffload.load();
-    if (copyOffloadTaskCount != 0 && this->cmdQImmediateCopyOffload != nullptr) {
-        auto copyOffloadCsr = this->cmdQImmediateCopyOffload->getCsr();
+    const auto copyOffloadQueue = this->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex];
+    if (copyOffloadTaskCount != 0 && copyOffloadQueue != nullptr) {
+        auto copyOffloadCsr = copyOffloadQueue->getCsr();
         if (!copyOffloadCsr->testTaskCountReady(copyOffloadCsr->getTagAddress(), copyOffloadTaskCount)) {
-            return true;
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -2056,10 +2110,20 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::preferCopyThroughLockedPtr(C
         if (waitEvent->isCounterBased() && waitEventHelper.isDataAssigned() && waitEventHelper.getBaseHostCpuAddress() == nullptr) {
             return false;
         }
+        // producers of an aggregated event may not be submitted yet, so a host wait for it could never finish
+        if (Event::isAggregatedEvent(waitEvent) && waitEvent->queryStatus(0) != ZE_RESULT_SUCCESS) {
+            return false;
+        }
     }
 
     const TransferType transferType = getTransferType(cpuMemCopyInfo);
-    const size_t transferThreshold = getCpuCopyThreshold(transferType);
+    bool isHostPtrStaged = true;
+    if (transferType == TransferType::hostNonUsmToDeviceUsm) {
+        isHostPtrStaged = isHostPtrStagedForCopy(cpuMemCopyInfo, cpuMemCopyInfo.srcPtr, numWaitEvents);
+    } else if (transferType == TransferType::deviceUsmToHostNonUsm) {
+        isHostPtrStaged = isHostPtrStagedForCopy(cpuMemCopyInfo, cpuMemCopyInfo.dstPtr, numWaitEvents);
+    }
+    const size_t transferThreshold = getCpuCopyThreshold(transferType, isHostPtrStaged);
     if (cpuMemCopyInfo.size > transferThreshold) {
         return false;
     }
@@ -2103,6 +2167,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::flushInOrderCounterSi
     if (this->latestOperationHasCbEventWithProfiling || this->isInOrderCounterSignalPending()) {
         this->appendSignalInOrderDependencyCounter(nullptr, false, true, false, false);
         this->inOrderExecInfo->addCounterValue(this->getInOrderIncrementValue());
+        this->inOrderExecInfo->setLastSignalHostSlot(DualStreamCopyOffload::mainStreamHostCounterSlot);
         this->handleInOrderCounterOverflow(false);
         ret = flushImmediate(ret, false, true, false, NEO::AppendOperations::nonKernel, false, nullptr, false, nullptr, nullptr);
     }
@@ -2336,8 +2401,9 @@ TransferType CommandListCoreFamilyImmediate<gfxCoreFamily>::getTransferType(cons
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::getCpuCopyThreshold(TransferType transferType) {
-    size_t retVal = this->device->getProductHelper().getCpuCopyThreshold(transferType);
+size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::getCpuCopyThreshold(TransferType transferType, bool isHostPtrStaged) {
+    const auto &productHelper = this->device->getProductHelper();
+    size_t retVal = isHostPtrStaged ? productHelper.getCpuCopyThreshold(transferType) : productHelper.getCpuCopyThresholdForNonStagedHostPtr(transferType);
 
     if (transferType == TransferType::hostNonUsmToDeviceUsm && NEO::debugManager.flags.ExperimentalH2DCpuCopyThreshold.get() != -1) {
         retVal = NEO::debugManager.flags.ExperimentalH2DCpuCopyThreshold.get();
@@ -2389,16 +2455,17 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::synchronizeInOrderExe
     ze_result_t status = ZE_RESULT_NOT_READY;
 
     auto waitValue = inOrderExecInfo->getCounterValue();
+    const auto hostCounterSlot = inOrderExecInfo->getLastSignalHostSlot();
 
     const auto waitStartTime = NEO::HostClock::getCurrentTimeInNs();
     auto lastHangCheckTime = waitStartTime;
 
-    auto csr = getCsr(copyOffloadSync);
+    auto csr = copyOffloadSync ? this->cmdQImmediateCopyOffload[this->latestCopyOffloadQueueIndex]->getCsr() : getCsr(false);
     std::vector<NEO::CommandStreamReceiver::TimeType> previousCsrsLastHangCheckTimes(this->previousCsrsAwaitingCompletion.size(), lastHangCheckTime);
 
     do {
-        if (inOrderExecInfo->getHostCounterAllocation()) {
-            csr->downloadAllocation(*inOrderExecInfo->getHostCounterAllocation());
+        if (auto hostCounterAllocation = inOrderExecInfo->getHostCounterAllocation(hostCounterSlot)) {
+            csr->downloadAllocation(*hostCounterAllocation);
         } else {
             UNRECOVERABLE_IF(!inOrderExecInfo->getDeviceCounterAllocation());
             csr->downloadAllocation(*inOrderExecInfo->getDeviceCounterAllocation());
@@ -2407,7 +2474,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::synchronizeInOrderExe
         bool signaled = true;
 
         if (csr->getType() != NEO::CommandStreamReceiverType::aub) {
-            signaled = inOrderExecInfo->pollCounterCompletion(waitValue, inOrderExecInfo->getAllocationOffset(), timeDiff / 1000, true);
+            signaled = inOrderExecInfo->pollCounterCompletion(waitValue, inOrderExecInfo->getAllocationOffset(), hostCounterSlot, timeDiff / 1000, true);
         }
 
         if (signaled) {
@@ -2453,12 +2520,13 @@ void CommandListCoreFamilyImmediate<gfxCoreFamily>::setupFlushMethod(const NEO::
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamilyImmediate<gfxCoreFamily>::allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) {
+ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) {
     L0::KernelImp *kernelImp = static_cast<KernelImp *>(kernel);
     if (sizePerHwThread != 0U && kernelImp->getParentModule().shouldAllocatePrivateMemoryPerDispatch()) {
         auto ownership = getCsr(false)->obtainUniqueOwnership();
-        this->allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, getCsr(false)->getOwnedPrivateAllocations());
+        return this->allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, getCsr(false)->getOwnedPrivateAllocations());
     }
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -2633,7 +2701,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingMemoryCo
                 NEO::EncodeUserInterrupt<GfxFamily>::encode(*this->commandContainer.getCommandStream());
             }
             if (Event::isAggregatedEvent(event)) {
-                this->appendSignalAggregatedEventAtomic(*event, isCopyOnly(memoryCopyParams.copyOffloadAllowed));
+                this->appendSignalAggregatedEventAtomic(*event, isCopyOnly(memoryCopyParams.copyOffloadAllowed), 0);
             }
         }
         ret = flushImmediate(ret, true, hasStallingCmds, relaxedOrdering,
@@ -2646,7 +2714,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingMemoryCo
     }
     auto stagingBufferManager = this->getDevice()->getDriverHandle()->getStagingBufferManager();
     this->csrReassignmentSuspended = true;
-    auto ret = stagingStatusToL0(stagingBufferManager->performCopy(cpuMemCopyInfo.dstPtr, cpuMemCopyInfo.srcPtr, cpuMemCopyInfo.size, chunkCopy, getCsr(memoryCopyParams.copyOffloadAllowed), isRead));
+    auto ret = stagingStatusToL0(stagingBufferManager->performCopy(cpuMemCopyInfo.dstPtr, cpuMemCopyInfo.srcPtr, cpuMemCopyInfo.size, chunkCopy, getCsr(memoryCopyParams.copyOffloadAllowed), isRead, this->queueThrottle));
     if (ret == ZE_RESULT_SUCCESS) {
         ret = handlePostStagingTransferSync(event, isSingleTransfer, hSignalEvent, relaxedOrdering);
     }
@@ -2659,7 +2727,10 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::handlePostStagingTran
     ze_result_t ret = ZE_RESULT_SUCCESS;
     if (event && !isSingleTransfer) {
         if (this->isInOrderExecutionEnabled()) {
-            this->flushInOrderCounterSignal();
+            ret = this->flushInOrderCounterSignal();
+            if (ret != ZE_RESULT_SUCCESS) {
+                return ret;
+            }
         }
         if (event->isCounterBased() && event->getInOrderIncrementValue(this->partitionCount) == 0) {
             this->assignInOrderExecInfoToEvent(event, false);
@@ -2681,7 +2752,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::handlePostStagingTran
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isValidForStagingTransfer(const CpuMemCopyInfo &cpuMemCopyInfo, uint32_t numWaitEvents) {
+bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isStagingAllowedForCopy(const CpuMemCopyInfo &cpuMemCopyInfo) {
     if (!this->stagingCopiesAllowed) {
         return false;
     }
@@ -2694,13 +2765,30 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isValidForStagingTransfer(co
     if (cpuMemCopyInfo.dstIsPartialOverlapNonUsmHostPtr || cpuMemCopyInfo.srcIsPartialOverlapNonUsmHostPtr) {
         return false;
     }
-    auto neoDevice = this->getDevice()->getNEODevice();
     auto stagingBufferManager = this->getDevice()->getDriverHandle()->getStagingBufferManager();
-    if (!stagingBufferManager->isStagingEnabled(*neoDevice)) {
+    return stagingBufferManager->isStagingEnabled(*this->getDevice()->getNEODevice());
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isValidForStagingTransfer(const CpuMemCopyInfo &cpuMemCopyInfo, uint32_t numWaitEvents) {
+    if (!isStagingAllowedForCopy(cpuMemCopyInfo)) {
         return false;
     }
+    auto neoDevice = this->getDevice()->getNEODevice();
+    auto stagingBufferManager = this->getDevice()->getDriverHandle()->getStagingBufferManager();
     const bool hasDependencies = numWaitEvents > 0 || hasPendingStagingDependency();
     return stagingBufferManager->isValidForCopy(*neoDevice, cpuMemCopyInfo.dstPtr, cpuMemCopyInfo.srcPtr, cpuMemCopyInfo.size, hasDependencies);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isHostPtrStagedForCopy(const CpuMemCopyInfo &cpuMemCopyInfo, const void *hostPtr, uint32_t numWaitEvents) {
+    if (!isStagingAllowedForCopy(cpuMemCopyInfo)) {
+        return false;
+    }
+    auto neoDevice = this->getDevice()->getNEODevice();
+    auto stagingBufferManager = this->getDevice()->getDriverHandle()->getStagingBufferManager();
+    const bool hasDependencies = numWaitEvents > 0 || hasPendingStagingDependency();
+    return stagingBufferManager->isStagingPossible(*neoDevice, hostPtr, cpuMemCopyInfo.size, hasDependencies);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -2736,6 +2824,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
     bool hasStallingCmds = hasStallingCmdsForRelaxedOrdering(0, relaxedOrdering);
 
     Event *event = Event::fromHandle(hSignalEvent);
+    this->addToMappedEventList(event);
 
     auto image = Image::fromHandle(hImage);
     const auto &imgInfo = image->getImageInfo();
@@ -2747,7 +2836,8 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
 
     // Must match decision made by chunk copy, so that staging buffers are tracked on the same CSR as chunks are flushed to
     bool imageToBuffer = isRead || imgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer;
-    memoryCopyParams.copyOffloadAllowed = this->isCopyOffloadAllowed(nullptr, image->getAllocation(), false, imageToBuffer, imgInfo.imgDesc.numMipLevels) &&
+    memoryCopyParams.copyOffloadAllowed = this->imageCopyOffloadAllowed &&
+                                          this->isCopyOffloadAllowed(nullptr, image->getAllocation(), false, imageToBuffer, imgInfo.imgDesc.numMipLevels) &&
                                           this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer);
 
     size_t globalOrigin[3] = {pRegion->originX, pRegion->originY, pRegion->originZ};
@@ -2777,7 +2867,10 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
         fillRegion(chunkRegion, origin, region);
         chunkRegion.mipLevel = getRegionMipLevel(pRegion, imgInfo.imgDesc.numMipLevels);
 
-        checkAvailableSpace(0, relaxedOrdering, estimateCommandSizeForImageCopyBlit(hImage, &chunkRegion), false);
+        auto spaceCheckStatus = checkAvailableSpace(0, relaxedOrdering, estimateCommandSizeForImageCopyBlit(hImage, &chunkRegion), false);
+        if (spaceCheckStatus != ZE_RESULT_SUCCESS) {
+            return spaceCheckStatus;
+        }
 
         auto isFirstTransfer = (globalOrigin[1] == origin[1] && globalOrigin[2] == origin[2]);
         auto isLastTransfer = (globalOrigin[1] + globalRegion[1] == origin[1] + region[1]) &&
@@ -2806,7 +2899,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
                 NEO::EncodeUserInterrupt<GfxFamily>::encode(*this->commandContainer.getCommandStream());
             }
             if (Event::isAggregatedEvent(event)) {
-                this->appendSignalAggregatedEventAtomic(*event, isCopyOnly(memoryCopyParams.copyOffloadAllowed));
+                this->appendSignalAggregatedEventAtomic(*event, isCopyOnly(memoryCopyParams.copyOffloadAllowed), 0);
             }
         }
 
@@ -2820,7 +2913,7 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
 
     auto stagingBufferManager = this->getDevice()->getDriverHandle()->getStagingBufferManager();
     this->csrReassignmentSuspended = true;
-    auto ret = stagingStatusToL0(stagingBufferManager->performImageTransfer(ptr, globalOrigin, globalRegion, rowPitch, slicePitch, bytesPerPixel, false, chunkTransfer, getCsr(memoryCopyParams.copyOffloadAllowed), isRead));
+    auto ret = stagingStatusToL0(stagingBufferManager->performImageTransfer(ptr, globalOrigin, globalRegion, rowPitch, slicePitch, bytesPerPixel, false, chunkTransfer, getCsr(memoryCopyParams.copyOffloadAllowed), isRead, this->queueThrottle));
     if (ret == ZE_RESULT_SUCCESS) {
         ret = handlePostStagingTransferSync(event, isSingleTransfer, hSignalEvent, relaxedOrdering);
     }
@@ -2831,7 +2924,10 @@ ze_result_t CommandListCoreFamilyImmediate<gfxCoreFamily>::appendStagingImageTra
 template <GFXCORE_FAMILY gfxCoreFamily>
 size_t CommandListCoreFamilyImmediate<gfxCoreFamily>::estimateAdditionalSizeAppendRegularCommandLists(uint32_t numCommandLists, ze_command_list_handle_t *phCommandLists, CommandListExecutionInternalOptions &internalOptions) {
     size_t additionalSize = 0;
-    if (this->cmdQImmediate && this->cmdQImmediate->getPatchingPreamble()) {
+    const bool patchPreambleEnabled = this->cmdQImmediate &&
+                                      (this->cmdQImmediate->getPatchingPreamble() ||
+                                       std::any_of(phCommandLists, phCommandLists + numCommandLists, [](ze_command_list_handle_t hCmdList) { return CommandList::fromHandle(hCmdList)->isPatchPreambleEnabled(); }));
+    if (patchPreambleEnabled) {
         constexpr size_t bbStartSize = NEO::EncodeBatchBufferStartOrEnd<GfxFamily>::getBatchBufferStartSize();
         size_t singleBbStartEncodeSize = NEO::EncodeDataMemory<GfxFamily>::getCommandSizeForEncode(bbStartSize);
         additionalSize = singleBbStartEncodeSize * numCommandLists;
@@ -2871,9 +2967,13 @@ bool CommandListCoreFamilyImmediate<gfxCoreFamily>::isRelaxedOrderingDispatchAll
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamilyImmediate<gfxCoreFamily>::obtainAllocData(CpuMemCopyInfo &cpuMemCopyInfo, bool copyOffload) {
+void CommandListCoreFamilyImmediate<gfxCoreFamily>::obtainAllocData(CpuMemCopyInfo &cpuMemCopyInfo, bool copyOffload, const std::optional<NEO::SvmAllocationData *> &dstSvmAlloc) {
     this->device->getDriverHandle()->findAllocationDataForRange(const_cast<void *>(cpuMemCopyInfo.srcPtr), cpuMemCopyInfo.size, cpuMemCopyInfo.srcAllocInfo.svmAlloc);
-    this->device->getDriverHandle()->findAllocationDataForRange(cpuMemCopyInfo.dstPtr, cpuMemCopyInfo.size, cpuMemCopyInfo.dstAllocInfo.svmAlloc);
+    if (dstSvmAlloc.has_value()) {
+        cpuMemCopyInfo.dstAllocInfo.svmAlloc = dstSvmAlloc.value();
+    } else {
+        this->device->getDriverHandle()->findAllocationDataForRange(cpuMemCopyInfo.dstPtr, cpuMemCopyInfo.size, cpuMemCopyInfo.dstAllocInfo.svmAlloc);
+    }
 
     if (cpuMemCopyInfo.srcAllocInfo.svmAlloc == nullptr) {
         auto hostAlloc = this->device->getDriverHandle()->findHostPointerAllocation(cpuMemCopyInfo.srcPtr, cpuMemCopyInfo.size, this->device->getRootDeviceIndex());

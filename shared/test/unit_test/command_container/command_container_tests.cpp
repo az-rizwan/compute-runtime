@@ -8,7 +8,6 @@
 #include "shared/source/command_container/cmdcontainer.h"
 #include "shared/source/command_container/command_encoder.h"
 #include "shared/source/command_stream/linear_stream.h"
-#include "shared/source/helpers/basic_math.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/heap_helper.h"
 #include "shared/source/indirect_heap/indirect_heap.h"
@@ -26,6 +25,7 @@
 #include "shared/test/common/helpers/engine_descriptor_helper.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_bindless_heaps_helper.h"
 #include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_device.h"
@@ -53,6 +53,7 @@ class MyMockCommandContainer : public CommandContainer {
     using CommandContainer::estimatedNumberOfCommands;
     using CommandContainer::getAlignedCmdBufferSize;
     using CommandContainer::immediateReusableAllocationList;
+    using CommandContainer::numAppendedCommands;
     using CommandContainer::secondaryCommandStreamForImmediateCmdList;
     using CommandContainer::skipHeapAllocationCreation;
 
@@ -68,6 +69,10 @@ class MyMockCommandContainer : public CommandContainer {
 
     uint32_t allocateCommandBufferCalled[2] = {0, 0};
     bool failHostMemoryCommandBufferAllocation = false;
+};
+
+struct WhiteboxCommandBufferPoolAllocator : CommandBufferPoolAllocator {
+    using CommandBufferPoolAllocator::deferredChunks;
 };
 
 struct CommandContainerHeapStateTests : public ::testing::Test {
@@ -573,6 +578,23 @@ TEST_F(CommandContainerTest, givenCommandContainerWhenWantToAddNullPtrToResidenc
     auto size = cmdContainer.getResidencyContainer().size();
     cmdContainer.addToResidencyContainer(nullptr);
     EXPECT_EQ(cmdContainer.getResidencyContainer().size(), size);
+}
+
+TEST_F(CommandContainerTest, givenAllocationWithUserManagedResidencyWhenAddingToResidencyContainerThenItIsNotAdded) {
+    CommandContainer cmdContainer;
+    cmdContainer.initialize(pDevice, nullptr, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), true, false);
+    auto &residencyContainer = cmdContainer.getResidencyContainer();
+    auto size = residencyContainer.size();
+
+    MockGraphicsAllocation userManagedAllocation;
+    userManagedAllocation.setUserManagedResidency(true);
+    cmdContainer.addToResidencyContainer(&userManagedAllocation);
+    EXPECT_EQ(size, residencyContainer.size());
+
+    MockGraphicsAllocation driverManagedAllocation;
+    cmdContainer.addToResidencyContainer(&driverManagedAllocation);
+    ASSERT_EQ(size + 1, residencyContainer.size());
+    EXPECT_EQ(&driverManagedAllocation, residencyContainer.back());
 }
 
 TEST_F(CommandContainerTest, givenCommandContainerWhenInitializeThenCmdBuffersAreAddedToResidencyContainer) {
@@ -1191,15 +1213,17 @@ TEST_F(CommandContainerTest, GivenCmdContainerAndDebugFlagWhenContainerIsInitial
     EXPECT_EQ(cmdContainer2.getCommandStream()->getMaxAvailableSpace(), alignedSize - MyMockCommandContainer::cmdBufferReservedSize);
 }
 
+static size_t getExpectedCmdBufferSize(size_t numCommands) {
+    return alignUp<size_t>(numCommands * CommandContainer::estimatedCmdBufferSizePerCommand + CommandContainer::cmdBufferReservedSize, MemoryConstants::pageSize64k);
+}
+
 TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsSetWhenContainerIsInitializedThenCommandBufferIsAllocatedWithEstimatedSize) {
     MyMockCommandContainer cmdContainer;
     cmdContainer.setEstimatedNumberOfCommands(8);
 
     cmdContainer.initialize(pDevice, nullptr, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), true, false);
 
-    const size_t estimatedSize = 8u * MyMockCommandContainer::estimatedCmdBufferSizePerCommand;
-    auto expectedAlignedSize = alignUp<size_t>(Math::nextPowerOfTwo(estimatedSize + MyMockCommandContainer::cmdBufferReservedSize),
-                                               MemoryConstants::pageSize64k);
+    auto expectedAlignedSize = getExpectedCmdBufferSize(8);
     EXPECT_EQ(expectedAlignedSize, cmdContainer.getAlignedCmdBufferSize());
     EXPECT_EQ(expectedAlignedSize - MyMockCommandContainer::cmdBufferReservedSize, cmdContainer.getCommandStream()->getMaxAvailableSpace());
     EXPECT_LT(cmdContainer.getCommandStream()->getMaxAvailableSpace(), MyMockCommandContainer::defaultListCmdBufferSize);
@@ -1212,16 +1236,51 @@ TEST_F(CommandContainerTest, givenNoEstimatedNumberOfCommandsWhenGettingAlignedC
     EXPECT_EQ(alignUp<size_t>(CommandContainer::totalCmdBufferSize, MemoryConstants::pageSize64k), cmdContainer.getAlignedCmdBufferSize());
 }
 
-TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsWhenGettingAlignedCmdBufferSizeThenSizeIsEstimatedAndRoundedUpToPowerOfTwo) {
+TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsWhenGettingAlignedCmdBufferSizeThenSizeIsEstimatedWithoutPowerOfTwoRounding) {
     MyMockCommandContainer cmdContainer;
 
-    cmdContainer.setEstimatedNumberOfCommands(100);
-    const size_t estimatedSize = 100u * CommandContainer::estimatedCmdBufferSizePerCommand;
-    auto expectedSize = alignUp<size_t>(Math::nextPowerOfTwo(estimatedSize + CommandContainer::cmdBufferReservedSize), MemoryConstants::pageSize64k);
-    EXPECT_EQ(expectedSize, cmdContainer.getAlignedCmdBufferSize());
+    cmdContainer.setEstimatedNumberOfCommands(1500);
+    EXPECT_EQ(getExpectedCmdBufferSize(1500), cmdContainer.getAlignedCmdBufferSize());
 
     cmdContainer.setEstimatedNumberOfCommands(4);
     EXPECT_LT(cmdContainer.getAlignedCmdBufferSize(), alignUp<size_t>(CommandContainer::totalCmdBufferSize, MemoryConstants::pageSize64k));
+}
+
+TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsAndAppendedCommandsWhenGettingAlignedCmdBufferSizeThenOnlyRemainingCommandsAreEstimated) {
+    MyMockCommandContainer cmdContainer;
+    cmdContainer.setEstimatedNumberOfCommands(1500);
+    cmdContainer.numAppendedCommands = 999;
+    cmdContainer.incrementNumAppendedCommands();
+    EXPECT_EQ(1000u, cmdContainer.getNumAppendedCommands());
+    EXPECT_EQ(getExpectedCmdBufferSize(500), cmdContainer.getAlignedCmdBufferSize());
+
+    cmdContainer.numAppendedCommands = 1600;
+    EXPECT_EQ(getExpectedCmdBufferSize(1), cmdContainer.getAlignedCmdBufferSize());
+}
+
+TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsWhenChainingAfterAppendedCommandsThenNextCmdBufferIsSizedForRemainingCommandsAndResetRestoresFullEstimate) {
+    MyMockCommandContainer cmdContainer;
+    cmdContainer.setEstimatedNumberOfCommands(1500);
+    cmdContainer.initialize(pDevice, nullptr, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), true, false);
+
+    auto fullSize = getExpectedCmdBufferSize(1500);
+    auto firstCmdBuffer = cmdContainer.getCommandStream()->getGraphicsAllocation();
+    EXPECT_EQ(fullSize - CommandContainer::cmdBufferReservedSize, cmdContainer.getCommandStream()->getMaxAvailableSpace());
+
+    cmdContainer.numAppendedCommands = 1400;
+    cmdContainer.closeAndAllocateNextCommandBuffer();
+
+    EXPECT_EQ(getExpectedCmdBufferSize(100) - CommandContainer::cmdBufferReservedSize, cmdContainer.getCommandStream()->getMaxAvailableSpace());
+    EXPECT_NE(firstCmdBuffer, cmdContainer.getCommandStream()->getGraphicsAllocation());
+
+    auto firstCmdBufferBase = firstCmdBuffer->getUnderlyingBuffer();
+    auto lastUsableByteOfFirstCmdBuffer = ptrOffset(firstCmdBufferBase, fullSize - CommandContainer::cmdBufferReservedSize - 1);
+    EXPECT_EQ(firstCmdBufferBase, cmdContainer.findCpuBaseForCmdBufferAddress(lastUsableByteOfFirstCmdBuffer));
+
+    cmdContainer.reset();
+    EXPECT_EQ(0u, cmdContainer.getNumAppendedCommands());
+    EXPECT_EQ(firstCmdBuffer, cmdContainer.getCommandStream()->getGraphicsAllocation());
+    EXPECT_EQ(fullSize - CommandContainer::cmdBufferReservedSize, cmdContainer.getCommandStream()->getMaxAvailableSpace());
 }
 
 TEST_F(CommandContainerTest, givenEstimatedNumberOfCommandsAndOverrideFlagWhenGettingAlignedCmdBufferSizeThenOverrideTakesPrecedence) {
@@ -1453,7 +1512,7 @@ struct CommandBufferReuseFixture : DeviceFixture {
     std::unique_ptr<VariableBackup<uint32_t>> maxContextCount;
     std::unique_ptr<Csr> mainCsr;
     std::unique_ptr<Csr> copyCsr;
-    AllocationsList allocations;
+    MockAllocationsList allocations;
 };
 
 using CommandBufferReuseTests = Test<CommandBufferReuseFixture>;
@@ -1714,6 +1773,39 @@ TEST_F(CommandBufferReuseTests, givenUnsubmittedTaskCountWhenSharingActiveBuffer
     EXPECT_EQ(0u, copyCsr->flushTagUpdateCalls);
     copyCsr->normalTags.fill(copyTaskCount);
     EXPECT_EQ(nullptr, detachCommandBuffer(0, false, nullptr));
+}
+
+TEST_F(CommandBufferReuseTests, givenCommandBufferPoolViewUsedByCopyEngineWhenImmediateContainerRetiresItThenViewIsReturnedToPoolOnlyAfterBothEnginesComplete) {
+    debugManager.flags.EnableCommandBufferPoolAllocator.set(1);
+    auto container = createContainer(true);
+
+    auto retiredCmdBuffer = container->getCommandStream()->getGraphicsAllocation();
+    ASSERT_TRUE(retiredCmdBuffer->isView());
+    retiredCmdBuffer->updateTaskCount(copyTaskCount, copyCsr->getOsContext().getContextId());
+    const auto retiredMainTaskCount = mainCsr->peekTaskCount() + 1;
+
+    container->addCurrentCommandBufferToReusableAllocationList();
+
+    auto &deferredChunks = static_cast<WhiteboxCommandBufferPoolAllocator &>(pDevice->getCommandBufferPoolAllocator()).deferredChunks;
+    ASSERT_EQ(1u, deferredChunks.size());
+    const auto &snapshot = deferredChunks[0].snapshot;
+    EXPECT_EQ(2u, snapshot.size());
+    EXPECT_NE(snapshot.end(), std::find(snapshot.begin(), snapshot.end(), std::pair<CommandStreamReceiver *, TaskCountType>{mainCsr.get(), retiredMainTaskCount}));
+    EXPECT_NE(snapshot.end(), std::find(snapshot.begin(), snapshot.end(), std::pair<CommandStreamReceiver *, TaskCountType>{copyCsr.get(), copyTaskCount}));
+
+    mainCsr->normalTags.fill(retiredMainTaskCount);
+    copyCsr->normalTags.fill(copyTaskCount - 1);
+    auto busyCmdBuffer = container->allocateCommandBuffer(false);
+    ASSERT_NE(nullptr, busyCmdBuffer);
+    container->getCmdBufferAllocations().push_back(busyCmdBuffer);
+    container->setCmdBuffer(busyCmdBuffer);
+    EXPECT_EQ(1u, deferredChunks.size());
+
+    copyCsr->normalTags.fill(copyTaskCount);
+    auto nextCmdBuffer = container->allocateCommandBuffer(false);
+    ASSERT_NE(nullptr, nextCmdBuffer);
+    container->getCmdBufferAllocations().push_back(nextCmdBuffer);
+    EXPECT_TRUE(deferredChunks.empty());
 }
 
 HWTEST_F(CommandContainerTest, GivenCmdContainerWhenContainerIsInitializedThenSurfaceStateIndirectHeapSizeIsCorrect) {
@@ -2154,8 +2246,8 @@ TEST_F(CommandContainerTest, givenImmediateCmdListCsrSetWhenInitializingCmdConta
 
     auto collectAllocations = [](AllocationsList &allocationsList) {
         std::vector<GraphicsAllocation *> allocations;
-        for (auto allocation = allocationsList.peekHead(); allocation != nullptr; allocation = allocation->next) {
-            allocations.push_back(allocation);
+        for (size_t index = 0; index < MockAllocationsList::whiteboxCast(allocationsList).peekSize(); index++) {
+            allocations.push_back(MockAllocationsList::whiteboxCast(allocationsList).peekAt(index));
         }
         return allocations;
     };
@@ -2230,13 +2322,13 @@ TEST_F(CommandContainerTest, givenCmdContainerWhenFillReusableAllocationListsThe
     ASSERT_NE(cmdContainer->immediateReusableAllocationList, nullptr);
     EXPECT_FALSE(cmdContainer->immediateReusableAllocationList->peekIsEmpty());
     EXPECT_FALSE(heapHelper->storageForReuse->getAllocationsForReuse().peekIsEmpty());
-    EXPECT_NE(heapHelper->storageForReuse->getAllocationsForReuse().peekHead()->getResidencyTaskCount(csr->getOsContext().getContextId()), GraphicsAllocation::objectNotResident);
+    EXPECT_NE(MockAllocationsList::whiteboxCast(heapHelper->storageForReuse->getAllocationsForReuse()).peekFront()->getResidencyTaskCount(csr->getOsContext().getContextId()), GraphicsAllocation::objectNotResident);
     EXPECT_EQ(cmdContainer->getResidencyContainer().size(), actualResidencyContainerSize);
-    auto *heapNode = heapHelper->storageForReuse->getAllocationsForReuse().peekHead();
+    auto &heapsForReuse = MockAllocationsList::whiteboxCast(heapHelper->storageForReuse->getAllocationsForReuse());
     const auto &csrResidency = csr->getResidencyAllocations();
-    while (heapNode) {
+    for (size_t index = 0; index < heapsForReuse.peekSize(); index++) {
+        auto *heapNode = heapsForReuse.peekAt(index);
         EXPECT_NE(std::find(csrResidency.begin(), csrResidency.end(), heapNode), csrResidency.end());
-        heapNode = heapNode->next;
     }
 
     cmdContainer.reset();
@@ -2342,12 +2434,12 @@ TEST_F(CommandContainerTest, givenCmdContainerWhenFillReusableAllocationListsWit
     cmdContainer->initialize(pDevice, &allocList, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), true, false);
     cmdContainer->setImmediateCmdListCsr(csr);
 
-    auto &reusableHeapsList = reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse();
+    auto &reusableHeapsList = MockAllocationsList::whiteboxCast(reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse());
 
     EXPECT_TRUE(reusableHeapsList.peekIsEmpty());
     cmdContainer->fillReusableAllocationLists();
     EXPECT_FALSE(reusableHeapsList.peekIsEmpty());
-    EXPECT_EQ(reusableHeapsList.peekHead()->countThisAndAllConnected(), 1u);
+    EXPECT_EQ(reusableHeapsList.peekSize(), 1u);
 
     cmdContainer.reset();
     allocList.freeAllGraphicsAllocations(pDevice);
@@ -2372,14 +2464,14 @@ TEST_F(CommandContainerTest, givenCmdContainerWhenFillReusableAllocationListsWit
     cmdContainer->initialize(pDevice, &allocList, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), true, false);
     cmdContainer->setImmediateCmdListCsr(csr);
 
-    auto &reusableHeapsList = reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse();
+    auto &reusableHeapsList = MockAllocationsList::whiteboxCast(reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse());
 
     EXPECT_TRUE(reusableHeapsList.peekIsEmpty());
 
     cmdContainer->fillReusableAllocationLists();
     EXPECT_FALSE(reusableHeapsList.peekIsEmpty());
     auto expectedHeapCount = hardwareInfo.capabilityTable.supportsImages ? 2u : 1u;
-    EXPECT_EQ(reusableHeapsList.peekHead()->countThisAndAllConnected(), expectedHeapCount);
+    EXPECT_EQ(reusableHeapsList.peekSize(), expectedHeapCount);
 
     cmdContainer.reset();
     allocList.freeAllGraphicsAllocations(pDevice);
@@ -2453,7 +2545,7 @@ TEST_F(CommandContainerTest, givenCmdContainerWhenFillReusableAllocationListsWit
 
     EXPECT_EQ(cmdContainer->immediateReusableAllocationList, nullptr);
     cmdContainer->fillReusableAllocationLists();
-    EXPECT_EQ(cmdContainer->immediateReusableAllocationList->peekHead()->countThisAndAllConnected(), 10u);
+    EXPECT_EQ(MockAllocationsList::whiteboxCast(*cmdContainer->immediateReusableAllocationList).peekSize(), 10u);
 
     cmdContainer.reset();
     allocList.freeAllGraphicsAllocations(pDevice);
@@ -2500,8 +2592,8 @@ TEST_F(CommandContainerTest, givenHostCommandBufferAllocationFailsWhenFillReusab
 
     ASSERT_NE(cmdContainer->immediateReusableAllocationList, nullptr);
     ASSERT_FALSE(cmdContainer->immediateReusableAllocationList->peekIsEmpty());
-    EXPECT_EQ(1u, cmdContainer->immediateReusableAllocationList->peekHead()->countThisAndAllConnected());
-    EXPECT_FALSE(cmdContainer->immediateReusableAllocationList->peekHead()->storageInfo.systemMemoryForced);
+    EXPECT_EQ(1u, MockAllocationsList::whiteboxCast(*cmdContainer->immediateReusableAllocationList).peekSize());
+    EXPECT_FALSE(MockAllocationsList::whiteboxCast(*cmdContainer->immediateReusableAllocationList).peekFront()->storageInfo.systemMemoryForced);
 
     cmdContainer.reset();
     allocList.freeAllGraphicsAllocations(pDevice);
@@ -2591,9 +2683,9 @@ TEST_F(CommandContainerTest, givenCmdContainerAndCsrWhenGetHeapWithRequiredSizeA
     cmdContainer->setImmediateCmdListCsr(csr);
 
     cmdContainer->fillReusableAllocationLists();
-    auto &reusableHeapsList = reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse();
+    auto &reusableHeapsList = MockAllocationsList::whiteboxCast(reinterpret_cast<MockHeapHelper *>(cmdContainer->getHeapHelper())->storageForReuse->getAllocationsForReuse());
     auto baseAlloc = cmdContainer->getIndirectHeapAllocation(HeapType::surfaceState);
-    auto reusableAlloc = reusableHeapsList.peekTail();
+    auto reusableAlloc = reusableHeapsList.peekBack();
 
     cmdContainer->getIndirectHeap(HeapType::surfaceState)->getSpace(cmdContainer->getIndirectHeap(HeapType::surfaceState)->getMaxAvailableSpace());
     auto heap = cmdContainer->getHeapWithRequiredSizeAndAlignment(HeapType::surfaceState, 1024, 1024);
@@ -3213,6 +3305,51 @@ HWTEST_F(CommandContainerTest, givenPoolAllocatorEnabledWhenAddCurrentCommandBuf
 
     bool viewInResidencyAfter = std::find(residencyContainer.begin(), residencyContainer.end(), viewAllocation) != residencyContainer.end();
     EXPECT_FALSE(viewInResidencyAfter);
+}
+
+HWTEST_F(CommandContainerTest, givenCommandBufferPoolAndImmediateCmdListWhenCurrentCommandBufferIsRetiredThenItsViewIsReleasedOnlyAfterItsTaskCountIsCompleted) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.EnableCommandBufferPoolAllocator.set(1);
+
+    auto &csr = pDevice->getUltCommandStreamReceiver<FamilyType>();
+    csr.callFlushTagUpdate = false;
+    *csr.tagAddress = 0u;
+    *csr.ucTagAddress = 0u;
+    const auto retiredTaskCount = csr.peekTaskCount() + 1;
+
+    auto cmdContainer = std::make_unique<MyMockCommandContainer>();
+    AllocationsList allocList;
+    cmdContainer->setImmediateCmdListCsr(&csr);
+    cmdContainer->initialize(pDevice, &allocList, HeapSize::getDefaultHeapSize(IndirectHeapType::surfaceState), false, false);
+    cmdContainer->immediateReusableAllocationList = std::make_unique<NEO::AllocationsList>();
+
+    auto retiredCmdBuffer = cmdContainer->getCommandStream()->getGraphicsAllocation();
+    ASSERT_TRUE(retiredCmdBuffer->isView());
+
+    cmdContainer->addCurrentCommandBufferToReusableAllocationList();
+
+    auto &deferredChunks = static_cast<WhiteboxCommandBufferPoolAllocator &>(pDevice->getCommandBufferPoolAllocator()).deferredChunks;
+    ASSERT_EQ(1u, deferredChunks.size());
+    EXPECT_EQ(retiredCmdBuffer, deferredChunks[0].view);
+    auto &snapshot = deferredChunks[0].snapshot;
+    auto csrEntry = std::find_if(snapshot.begin(), snapshot.end(), [&csr](const auto &entry) { return entry.first == &csr; });
+    ASSERT_NE(snapshot.end(), csrEntry);
+    EXPECT_EQ(retiredTaskCount, csrEntry->second);
+
+    auto busyCmdBuffer = cmdContainer->allocateCommandBuffer(false);
+    ASSERT_NE(nullptr, busyCmdBuffer);
+    cmdContainer->getCmdBufferAllocations().push_back(busyCmdBuffer);
+    cmdContainer->setCmdBuffer(busyCmdBuffer);
+    EXPECT_EQ(1u, deferredChunks.size());
+
+    *csr.tagAddress = retiredTaskCount;
+    auto nextCmdBuffer = cmdContainer->allocateCommandBuffer(false);
+    ASSERT_NE(nullptr, nextCmdBuffer);
+    cmdContainer->getCmdBufferAllocations().push_back(nextCmdBuffer);
+    EXPECT_TRUE(deferredChunks.empty());
+
+    cmdContainer.reset();
+    allocList.freeAllGraphicsAllocations(pDevice);
 }
 
 HWTEST_F(CommandContainerTest, givenInternalHeapPoolAllocatorEnabledWhenGrowingIohThenOldPoolViewIsRemovedFromResidency) {

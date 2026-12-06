@@ -62,6 +62,7 @@ struct MemoryRegion {
     uint64_t probedSize;
     uint64_t unallocatedSize;
     uint64_t cpuVisibleSize;
+    uint64_t cpuVisibleUsed;
     std::bitset<4> tilesMask;
 };
 
@@ -248,6 +249,7 @@ class IoctlHelper {
     virtual std::string getFileForMaxGpuFrequency() const = 0;
     virtual std::string getFileForMaxGpuFrequencyOfSubDevice(int tileId) const = 0;
     virtual std::string getFileForMaxMemoryFrequencyOfSubDevice(int tileId) const = 0;
+    virtual std::string getFileForMaxMemoryBandwidthOfSubDevice(int tileId) const = 0;
     virtual bool getFabricLatency(uint32_t fabricId, uint32_t &latency, uint32_t &bandwidth) = 0;
     virtual bool requiresUserFenceSetup(bool bind) const = 0;
     virtual void *pciBarrierMmap() { return nullptr; };
@@ -293,7 +295,7 @@ class IoctlHelper {
     virtual void *mmapFunction(DrmMemoryManager &memoryManager, void *ptr, size_t size, int prot, int flags, int fd, off_t offset);
     virtual int munmapFunction(DrmMemoryManager &memoryManager, void *ptr, size_t size);
     virtual void registerMemoryToUnmap(DrmAllocation &allocation, void *pointer, size_t size, MemoryUnmapFunction unmapFunction);
-    virtual BufferObject *allocUserptr(DrmMemoryManager &memoryManager, const AllocationData &allocData, uintptr_t address, size_t size, uint32_t rootDeviceIndex);
+    virtual BufferObject *allocUserptr(DrmMemoryManager &memoryManager, const AllocationData &allocData, uintptr_t address, size_t size, uint64_t patIndex, uint32_t rootDeviceIndex);
     virtual void syncUserptrAlloc(DrmMemoryManager &memoryManager, GraphicsAllocation &allocation) { return; };
 
     virtual bool queryDeviceParams(uint32_t *moduleId, uint16_t *serverType) { return false; }
@@ -301,12 +303,14 @@ class IoctlHelper {
 
     virtual bool isTimestampsRefreshEnabled() { return false; }
     virtual uint32_t getNumProcesses() const { return 1; }
+    virtual bool isLowPriorityContextGroupSupported() const { return true; }
 
     virtual bool isDeferBackingEnabledForAllocation(size_t allocationSize, AllocationType allocationType) const { return false; }
     virtual bool hasContextFreqHint() { return false; }
     virtual void fillExtSetparamLowLatency(GemContextCreateExtSetParam &extSetparam) { return; }
     virtual bool isSmallBarConfigAllowed() const = 0;
     virtual bool isLocalMemorySizeNetOfKmdReservations() const { return false; }
+    virtual bool isCcsModeReflectedInEngineQuery() const { return false; }
     virtual bool overrideMaxSlicesSupported() const { return false; }
     virtual bool is2MBSizeAlignmentRequired(AllocationType allocationType) const { return false; }
     virtual uint32_t queryHwIpVersion(PRODUCT_FAMILY productFamily) { return 0; }
@@ -344,6 +348,7 @@ class IoctlHelperI915 : public IoctlHelper {
     std::string getFileForMaxGpuFrequency() const override;
     std::string getFileForMaxGpuFrequencyOfSubDevice(int tileId) const override;
     std::string getFileForMaxMemoryFrequencyOfSubDevice(int tileId) const override;
+    std::string getFileForMaxMemoryBandwidthOfSubDevice(int tileId) const override;
     void configureCcsMode(std::vector<std::string> &files, const std::string expectedFilePrefix, uint32_t ccsMode,
                           std::vector<std::tuple<std::string, uint32_t>> &deviceCcsModeVec) override;
     bool getTopologyDataAndMap(HardwareInfo &hwInfo, DrmQueryTopologyData &topologyData, TopologyMap &topologyMap) override;

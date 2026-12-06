@@ -65,7 +65,6 @@ TGLLPTEST_F(TgllpHwInfo, givenBoolWhenCallTgllpHardwareInfoSetupThenFeatureTable
 
         EXPECT_EQ(setParamBool, featureTable.flags.ftrL3IACoherency);
         EXPECT_EQ(setParamBool, featureTable.flags.ftrPPGTT);
-        EXPECT_EQ(setParamBool, featureTable.flags.ftrSVM);
         EXPECT_EQ(setParamBool, featureTable.flags.ftrIA32eGfxPTEs);
         EXPECT_EQ(setParamBool, featureTable.flags.ftrStandardMipTailFormat);
         EXPECT_EQ(setParamBool, featureTable.flags.ftrTranslationTable);
@@ -102,7 +101,6 @@ TGLLPTEST_F(TgllpHwInfo, givenSetCommandStreamReceiverInAubModeForTgllpProductFa
 
 TGLLPTEST_F(TgllpHwInfo, givenSetCommandStreamReceiverInAubModeWithOverrideGpuAddressSpaceWhenPrepareDeviceEnvironmentsForProductFamilyOverrideIsCalledThenAubManagerIsInitializedWithCorrectGpuAddressSpace) {
     DebugManagerStateRestore stateRestore;
-    debugManager.flags.UseAubStream.set(1);
     debugManager.flags.SetCommandStreamReceiver.set(1);
     debugManager.flags.ProductFamilyOverride.set("tgllp");
     debugManager.flags.OverrideGpuAddressSpace.set(48);

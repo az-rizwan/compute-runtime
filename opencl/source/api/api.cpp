@@ -10,6 +10,7 @@
 #include "shared/source/aub/aub_center.h"
 #include "shared/source/command_stream/command_stream_receiver.h"
 #include "shared/source/debug_settings/debug_settings_manager.h"
+#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/get_info.h"
@@ -851,8 +852,6 @@ cl_mem CL_API_CALL clCreateBufferWithPropertiesINTEL(cl_context context,
                                                      size_t size,
                                                      void *hostPtr,
                                                      cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clCreateBufferWithPropertiesINTEL, context, properties, flags, size, hostPtr, errcodeRet);
-
     TRACING_ENTER(ClCreateBufferWithPropertiesINTEL, &context, &properties, &flags, &size, &hostPtr, &errcodeRet);
     if (debugManager.flags.ForceExtendedBufferSize.get() >= 1) {
         size += (MemoryConstants::pageSize * debugManager.flags.ForceExtendedBufferSize.get());
@@ -1067,8 +1066,6 @@ cl_mem CL_API_CALL clCreateImageWithPropertiesINTEL(cl_context context,
                                                     const cl_image_desc *imageDesc,
                                                     void *hostPtr,
                                                     cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clCreateImageWithPropertiesINTEL, context, properties, flags, imageFormat, imageDesc, hostPtr, errcodeRet);
-
     TRACING_ENTER(ClCreateImageWithPropertiesINTEL, &context, &properties, &flags, &imageFormat, &imageDesc, &hostPtr, &errcodeRet);
     DBG_LOG_INPUTS("cl_context", context,
                    "cl_mem_properties_intel", properties,
@@ -2387,11 +2384,11 @@ cl_int CL_API_CALL clSetEventCallback(cl_event event,
     return retVal;
 }
 
-cl_int CL_API_CALL clGetEventProfilingInfo(cl_event event,
-                                           cl_profiling_info paramName,
-                                           size_t paramValueSize,
-                                           void *paramValue,
-                                           size_t *paramValueSizeRet) {
+HOT_SECTION cl_int CL_API_CALL clGetEventProfilingInfo(cl_event event,
+                                                       cl_profiling_info paramName,
+                                                       size_t paramValueSize,
+                                                       void *paramValue,
+                                                       size_t *paramValueSizeRet) {
     TRACING_ENTER(ClGetEventProfilingInfo, &event, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     auto retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -3954,8 +3951,6 @@ clCreatePerfCountersCommandQueueINTEL(
     cl_command_queue_properties properties,
     cl_uint configuration,
     cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clCreatePerfCountersCommandQueueINTEL, context, device, properties, configuration, errcodeRet);
-
     TRACING_ENTER(ClCreatePerfCountersCommandQueueINTEL, &context, &device, &properties, &configuration, &errcodeRet);
     API_ENTER(nullptr);
 
@@ -4023,7 +4018,6 @@ clSetPerformanceConfigurationINTEL(
     cl_uint count,
     cl_uint *offsets,
     cl_uint *values) {
-    FORWARD_TO_LEO_IF_FOREIGN(ClDevice, device, clSetPerformanceConfigurationINTEL, device, count, offsets, values);
     // Not supported, covered by Metric Library DLL.
     return CL_INVALID_OPERATION;
 }
@@ -4034,8 +4028,6 @@ CL_API_ENTRY void *CL_API_CALL clHostMemAllocINTEL(
     size_t size,
     cl_uint alignment,
     cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clHostMemAllocINTEL, context, properties, size, alignment, errcodeRet);
-
     TRACING_ENTER(ClHostMemAllocINTEL, &context, &properties, &size, &alignment, &errcodeRet);
     if (debugManager.flags.ForceExtendedUSMBufferSize.get() >= 1) {
         size += (MemoryConstants::pageSize * debugManager.flags.ForceExtendedUSMBufferSize.get());
@@ -4097,8 +4089,6 @@ CL_API_ENTRY void *CL_API_CALL clDeviceMemAllocINTEL(
     size_t size,
     cl_uint alignment,
     cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clDeviceMemAllocINTEL, context, device, properties, size, alignment, errcodeRet);
-
     TRACING_ENTER(ClDeviceMemAllocINTEL, &context, &device, &properties, &size, &alignment, &errcodeRet);
     if (debugManager.flags.ForceExtendedUSMBufferSize.get() >= 1) {
         size += (MemoryConstants::pageSize * debugManager.flags.ForceExtendedUSMBufferSize.get());
@@ -4166,8 +4156,6 @@ CL_API_ENTRY void *CL_API_CALL clSharedMemAllocINTEL(
     size_t size,
     cl_uint alignment,
     cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clSharedMemAllocINTEL, context, device, properties, size, alignment, errcodeRet);
-
     TRACING_ENTER(ClSharedMemAllocINTEL, &context, &device, &properties, &size, &alignment, &errcodeRet);
     if (debugManager.flags.ForceExtendedUSMBufferSize.get() >= 1) {
         size += (MemoryConstants::pageSize * debugManager.flags.ForceExtendedUSMBufferSize.get());
@@ -4267,7 +4255,6 @@ CL_API_ENTRY cl_int CL_API_CALL clMemFreeCommon(cl_context context,
 CL_API_ENTRY cl_int CL_API_CALL clMemFreeINTEL(
     cl_context context,
     void *ptr) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clMemFreeINTEL, context, ptr);
     TRACING_ENTER(ClMemFreeINTEL, &context, &ptr);
     auto retVal = clMemFreeCommon(context,
                                   ptr,
@@ -4279,7 +4266,6 @@ CL_API_ENTRY cl_int CL_API_CALL clMemFreeINTEL(
 CL_API_ENTRY cl_int CL_API_CALL clMemBlockingFreeINTEL(
     cl_context context,
     void *ptr) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clMemBlockingFreeINTEL, context, ptr);
     TRACING_ENTER(ClMemBlockingFreeINTEL, &context, &ptr);
     auto retVal = clMemFreeCommon(context,
                                   ptr,
@@ -4295,8 +4281,6 @@ CL_API_ENTRY cl_int CL_API_CALL clGetMemAllocInfoINTEL(
     size_t paramValueSize,
     void *paramValue,
     size_t *paramValueSizeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clGetMemAllocInfoINTEL, context, ptr, paramName, paramValueSize, paramValue, paramValueSizeRet);
-
     TRACING_ENTER(ClGetMemAllocInfoINTEL, &context, &ptr, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     Context *pContext = nullptr;
     cl_int retVal = CL_SUCCESS;
@@ -4420,7 +4404,6 @@ CL_API_ENTRY cl_int CL_API_CALL clSetKernelArgMemPointerINTEL(
     cl_kernel kernel,
     cl_uint argIndex,
     const void *argValue) {
-    FORWARD_TO_LEO_IF_FOREIGN(MultiDeviceKernel, kernel, clSetKernelArgMemPointerINTEL, kernel, argIndex, argValue);
     TRACING_ENTER(ClSetKernelArgMemPointerINTEL, &kernel, &argIndex, &argValue);
     auto retVal = clSetKernelArgSVMPointer(kernel,
                                            argIndex,
@@ -4437,8 +4420,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueMemsetINTEL(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueMemsetINTEL, commandQueue, dstPtr, value, size, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueMemsetINTEL, &commandQueue, &dstPtr, &value, &size, &numEventsInWaitList, &eventWaitList, &event);
     auto retVal = clEnqueueSVMMemFill(commandQueue,
                                       dstPtr,
@@ -4465,8 +4446,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueMemFillINTEL(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueMemFillINTEL, commandQueue, dstPtr, pattern, patternSize, size, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueMemFillINTEL, &commandQueue, &dstPtr, &pattern, &patternSize, &size, &numEventsInWaitList, &eventWaitList, &event);
     auto retVal = clEnqueueSVMMemFill(commandQueue,
                                       dstPtr,
@@ -4493,8 +4472,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueMemcpyINTEL(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueMemcpyINTEL, commandQueue, blocking, dstPtr, srcPtr, size, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueMemcpyINTEL, &commandQueue, &blocking, &dstPtr, &srcPtr, &size, &numEventsInWaitList, &eventWaitList, &event);
     auto retVal = clEnqueueSVMMemcpy(commandQueue,
                                      blocking,
@@ -4520,8 +4497,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueMigrateMemINTEL(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueMigrateMemINTEL, commandQueue, ptr, size, flags, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueMigrateMemINTEL, &commandQueue, &ptr, &size, &flags, &numEventsInWaitList, &eventWaitList, &event);
     cl_int retVal = CL_SUCCESS;
 
@@ -4558,8 +4533,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueMemAdviseINTEL(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueMemAdviseINTEL, commandQueue, ptr, size, advice, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueMemAdviseINTEL, &commandQueue, &ptr, &size, &advice, &numEventsInWaitList, &eventWaitList, &event);
     cl_int retVal = CL_SUCCESS;
 
@@ -4582,8 +4555,6 @@ cl_command_queue CL_API_CALL clCreateCommandQueueWithPropertiesKHR(cl_context co
                                                                    cl_device_id device,
                                                                    const cl_queue_properties_khr *properties,
                                                                    cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clCreateCommandQueueWithPropertiesKHR, context, device, properties, errcodeRet);
-
     TRACING_ENTER(ClCreateCommandQueueWithPropertiesKHR, &context, &device, &properties, &errcodeRet);
     API_ENTER(errcodeRet);
     DBG_LOG_INPUTS("context", context,
@@ -4669,8 +4640,6 @@ cl_program CL_API_CALL clCreateProgramWithILKHR(cl_context context,
                                                 const void *il,
                                                 size_t length,
                                                 cl_int *errcodeRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(Context, context, clCreateProgramWithILKHR, context, il, length, errcodeRet);
-
     TRACING_ENTER(ClCreateProgramWithILKHR, &context, &il, &length, &errcodeRet);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -4783,7 +4752,6 @@ cl_int CL_API_CALL clGetKernelSuggestedLocalWorkSize(cl_command_queue commandQue
                                                      const size_t *globalWorkOffset,
                                                      const size_t *globalWorkSize,
                                                      size_t *suggestedLocalWorkSize) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clGetKernelSuggestedLocalWorkSize, commandQueue, kernel, workDim, globalWorkOffset, globalWorkSize, suggestedLocalWorkSize);
     TRACING_ENTER(ClGetKernelSuggestedLocalWorkSize, &commandQueue, &kernel, &workDim, &globalWorkOffset, &globalWorkSize, &suggestedLocalWorkSize);
     auto retVal = getKernelSuggestedLocalWorkSizeImpl(NEO_FUNCTION_NAME,
                                                       commandQueue,
@@ -4802,8 +4770,6 @@ cl_int CL_API_CALL clGetKernelSuggestedLocalWorkSizeKHR(cl_command_queue command
                                                         const size_t *globalWorkOffset,
                                                         const size_t *globalWorkSize,
                                                         size_t *suggestedLocalWorkSize) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clGetKernelSuggestedLocalWorkSizeKHR, commandQueue, kernel, workDim, globalWorkOffset, globalWorkSize, suggestedLocalWorkSize);
-
     TRACING_ENTER(ClGetKernelSuggestedLocalWorkSizeKHR, &commandQueue, &kernel, &workDim, &globalWorkOffset, &globalWorkSize, &suggestedLocalWorkSize);
     auto retVal = getKernelSuggestedLocalWorkSizeImpl(NEO_FUNCTION_NAME,
                                                       commandQueue,
@@ -5833,6 +5799,10 @@ cl_int CL_API_CALL clGetDeviceAndHostTimer(cl_device_id device,
             retVal = CL_OUT_OF_RESOURCES;
             break;
         }
+        if (*hostTimestamp == 0u) {
+            retVal = CL_INVALID_OPERATION;
+            break;
+        }
     } while (false);
 
     TRACING_EXIT(ClGetDeviceAndHostTimer, &retVal);
@@ -5859,6 +5829,10 @@ cl_int CL_API_CALL clGetHostTimer(cl_device_id device,
         }
         if (!pDevice->getHostTimer(static_cast<uint64_t *>(hostTimestamp))) {
             retVal = CL_OUT_OF_RESOURCES;
+            break;
+        }
+        if (*hostTimestamp == 0u) {
+            retVal = CL_INVALID_OPERATION;
             break;
         }
     } while (false);
@@ -6057,8 +6031,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueVerifyMemoryINTEL(cl_command_queue comm
                                                            const void *expectedData,
                                                            size_t sizeOfComparison,
                                                            cl_uint comparisonMode) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueVerifyMemoryINTEL, commandQueue, allocationPtr, expectedData, sizeOfComparison, comparisonMode);
-
     TRACING_ENTER(ClEnqueueVerifyMemoryINTEL, &commandQueue, &allocationPtr, &expectedData, &sizeOfComparison, &comparisonMode);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6096,8 +6068,6 @@ CL_API_ENTRY cl_int CL_API_CALL clEnqueueVerifyMemoryINTEL(cl_command_queue comm
 }
 
 cl_int CL_API_CALL clAddCommentINTEL(cl_device_id device, const char *comment) {
-    FORWARD_TO_LEO_IF_FOREIGN(ClDevice, device, clAddCommentINTEL, device, comment);
-
     TRACING_ENTER(ClAddCommentINTEL, &device, &comment);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6129,7 +6099,6 @@ cl_int CL_API_CALL clGetDeviceGlobalVariablePointerINTEL(
     const char *globalVariableName,
     size_t *globalVariableSizeRet,
     void **globalVariablePointerRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(ClDevice, device, clGetDeviceGlobalVariablePointerINTEL, device, program, globalVariableName, globalVariableSizeRet, globalVariablePointerRet);
     TRACING_ENTER(ClGetDeviceGlobalVariablePointerINTEL, &device, &program, &globalVariableName, &globalVariableSizeRet, &globalVariablePointerRet);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6165,8 +6134,6 @@ cl_int CL_API_CALL clGetDeviceFunctionPointerINTEL(
     cl_program program,
     const char *functionName,
     cl_ulong *functionPointerRet) {
-    FORWARD_TO_LEO_IF_FOREIGN(ClDevice, device, clGetDeviceFunctionPointerINTEL, device, program, functionName, functionPointerRet);
-
     TRACING_ENTER(ClGetDeviceFunctionPointerINTEL, &device, &program, &functionName, &functionPointerRet);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6220,8 +6187,6 @@ cl_int CL_API_CALL clSetProgramReleaseCallback(cl_program program,
 }
 
 cl_int CL_API_CALL clSetProgramSpecializationConstant(cl_program program, cl_uint specId, size_t specSize, const void *specValue) {
-    FORWARD_TO_LEO_IF_FOREIGN(Program, program, clSetProgramSpecializationConstant, program, specId, specSize, specValue);
-
     TRACING_ENTER(ClSetProgramSpecializationConstant, &program, &specId, &specSize, &specValue);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6247,8 +6212,6 @@ cl_int CL_API_CALL clGetKernelSuggestedLocalWorkSizeINTEL(cl_command_queue comma
                                                           const size_t *globalWorkOffset,
                                                           const size_t *globalWorkSize,
                                                           size_t *suggestedLocalWorkSize) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clGetKernelSuggestedLocalWorkSizeINTEL, commandQueue, kernel, workDim, globalWorkOffset, globalWorkSize, suggestedLocalWorkSize);
-
     TRACING_ENTER(ClGetKernelSuggestedLocalWorkSizeINTEL, &commandQueue, &kernel, &workDim, &globalWorkOffset, &globalWorkSize, &suggestedLocalWorkSize);
     auto retVal = getKernelSuggestedLocalWorkSizeImpl(NEO_FUNCTION_NAME,
                                                       commandQueue,
@@ -6268,7 +6231,6 @@ cl_int CL_API_CALL clGetKernelMaxConcurrentWorkGroupCountINTEL(cl_command_queue 
                                                                const size_t *globalWorkOffset,
                                                                const size_t *localWorkSize,
                                                                size_t *suggestedWorkGroupCount) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clGetKernelMaxConcurrentWorkGroupCountINTEL, commandQueue, kernel, workDim, globalWorkOffset, localWorkSize, suggestedWorkGroupCount);
     TRACING_ENTER(ClGetKernelMaxConcurrentWorkGroupCountINTEL, &commandQueue, &kernel, &workDim, &globalWorkOffset, &localWorkSize, &suggestedWorkGroupCount);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6338,8 +6300,6 @@ cl_int CL_API_CALL clEnqueueNDCountKernelINTEL(cl_command_queue commandQueue,
                                                cl_uint numEventsInWaitList,
                                                const cl_event *eventWaitList,
                                                cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueNDCountKernelINTEL, commandQueue, kernel, workDim, globalWorkOffset, workgroupCount, localWorkSize, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueNDCountKernelINTEL, &commandQueue, &kernel, &workDim, &globalWorkOffset, &workgroupCount, &localWorkSize, &numEventsInWaitList, &eventWaitList, &event);
     cl_int retVal = CL_SUCCESS;
     API_ENTER(&retVal);
@@ -6504,8 +6464,6 @@ cl_int CL_API_CALL clEnqueueAcquireExternalMemObjectsKHR(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueAcquireExternalMemObjectsKHR, commandQueue, numMemObjects, memObjects, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueAcquireExternalMemObjectsKHR, &commandQueue, &numMemObjects, &memObjects, &numEventsInWaitList, &eventWaitList, &event);
     auto retVal = clEnqueueExternalMemObjectsKHR(commandQueue,
                                                  numMemObjects,
@@ -6524,8 +6482,6 @@ cl_int CL_API_CALL clEnqueueReleaseExternalMemObjectsKHR(
     cl_uint numEventsInWaitList,
     const cl_event *eventWaitList,
     cl_event *event) {
-    FORWARD_TO_LEO_IF_FOREIGN(CommandQueue, commandQueue, clEnqueueReleaseExternalMemObjectsKHR, commandQueue, numMemObjects, memObjects, numEventsInWaitList, eventWaitList, event);
-
     TRACING_ENTER(ClEnqueueReleaseExternalMemObjectsKHR, &commandQueue, &numMemObjects, &memObjects, &numEventsInWaitList, &eventWaitList, &event);
     auto retVal = clEnqueueExternalMemObjectsKHR(commandQueue,
                                                  numMemObjects,

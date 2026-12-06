@@ -33,16 +33,22 @@ ze_result_t PlatformMonitoringTech::readValue(const std::string &key, uint32_t &
 
     uint32_t bytesReturned = 0;
 
-    auto res = ioctlReadWriteData(deviceInterface, PmtSysman::IoctlPmtGetTelemtryDword, (void *)&readRequest, sizeof(PmtSysman::PmtTelemetryRead), &value, sizeof(uint32_t), &bytesReturned);
+    auto res = ioctlReadWriteData(deviceInterface, PmtSysman::ioctlPmtGetTelemetryDword, (void *)&readRequest, sizeof(PmtSysman::PmtTelemetryRead), &value, sizeof(uint32_t), &bytesReturned);
 
-    if (res == ZE_RESULT_SUCCESS && bytesReturned != 0) {
-        return ZE_RESULT_SUCCESS;
+    if (res != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                     "Ioctl call failed for register key %s, returning error:0x%x\n", key.c_str(), res);
+        return res;
     }
 
-    PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                 "Ioctl call could not return a valid value for register key %s\n", key.c_str());
-    DEBUG_BREAK_IF(true);
-    return ZE_RESULT_ERROR_UNKNOWN;
+    if (bytesReturned == 0) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                     "Ioctl call could not return a valid value for register key %s\n", key.c_str());
+        DEBUG_BREAK_IF(true);
+        return ZE_RESULT_ERROR_UNKNOWN;
+    }
+
+    return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t PlatformMonitoringTech::readValue(const std::string &key, uint64_t &value) {
@@ -62,28 +68,35 @@ ze_result_t PlatformMonitoringTech::readValue(const std::string &key, uint64_t &
 
     uint32_t bytesReturned = 0;
 
-    auto res = ioctlReadWriteData(deviceInterface, PmtSysman::IoctlPmtGetTelemtryQword, (void *)&readRequest, sizeof(PmtSysman::PmtTelemetryRead), &value, sizeof(uint64_t), &bytesReturned);
+    auto res = ioctlReadWriteData(deviceInterface, PmtSysman::ioctlPmtGetTelemetryQword, (void *)&readRequest, sizeof(PmtSysman::PmtTelemetryRead), &value, sizeof(uint64_t), &bytesReturned);
 
-    if (res == ZE_RESULT_SUCCESS && bytesReturned != 0) {
-        return ZE_RESULT_SUCCESS;
+    if (res != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                     "Ioctl call failed for register key %s, returning error:0x%x\n", key.c_str(), res);
+        return res;
     }
 
-    PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                 "Ioctl call could not return a valid value for register key %s\n", key.c_str());
-    DEBUG_BREAK_IF(true);
-    return ZE_RESULT_ERROR_UNKNOWN;
+    if (bytesReturned == 0) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                     "Ioctl call could not return a valid value for register key %s\n", key.c_str());
+        DEBUG_BREAK_IF(true);
+        return ZE_RESULT_ERROR_UNKNOWN;
+    }
+
+    return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t PlatformMonitoringTech::getGuid() {
+    const auto pmtMaxInterfaces = this->guidToIndexList.size();
     // arbitrary upper-bound, tune if needed
-    constexpr size_t sizeNeededMax = sizeof(PmtSysman::PmtTelemetryDiscovery) + (2 * PmtSysman::PmtMaxInterfaces - 1) * sizeof(PmtSysman::PmtTelemetryEntry);
+    const size_t sizeNeededMax = sizeof(PmtSysman::PmtTelemetryDiscovery) + (2 * pmtMaxInterfaces - 1) * sizeof(PmtSysman::PmtTelemetryEntry);
 
     ze_result_t status;
     unsigned long sizeNeeded;
     PmtSysman::PmtTelemetryDiscovery *telemetryDiscovery = nullptr;
 
     // Get Telmetry Discovery size
-    status = ioctlReadWriteData(deviceInterface, PmtSysman::IoctlPmtGetTelemetryDiscoverySize, NULL, 0, (void *)&sizeNeeded, sizeof(sizeNeeded), NULL);
+    status = ioctlReadWriteData(deviceInterface, PmtSysman::ioctlPmtGetTelemetryDiscoverySize, NULL, 0, (void *)&sizeNeeded, sizeof(sizeNeeded), NULL);
     if (status != ZE_RESULT_SUCCESS || sizeNeeded == 0 || sizeNeeded > sizeNeededMax) {
         PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
                      "Ioctl call could not return a valid value for the PMT interface telemetry size needed\n");
@@ -97,7 +110,7 @@ ze_result_t PlatformMonitoringTech::getGuid() {
     }
 
     // Get Telmetry Discovery Structure
-    status = ioctlReadWriteData(deviceInterface, PmtSysman::IoctlPmtGetTelemetryDiscovery, NULL, 0, (void *)telemetryDiscovery, sizeNeeded, NULL);
+    status = ioctlReadWriteData(deviceInterface, PmtSysman::ioctlPmtGetTelemetryDiscovery, NULL, 0, (void *)telemetryDiscovery, sizeNeeded, NULL);
     if (status != ZE_RESULT_SUCCESS) {
         PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
                      "Ioctl call could not return a valid value for the PMT telemetry structure which provides the guids supported.\n");
@@ -115,7 +128,7 @@ ze_result_t PlatformMonitoringTech::getGuid() {
     }
 
     for (uint32_t i = 0; i < telemetryDiscovery->count; i++) {
-        if (telemetryDiscovery->telemetry[i].index < PmtSysman::PmtMaxInterfaces) {
+        if (telemetryDiscovery->telemetry[i].index < pmtMaxInterfaces) {
             guidToIndexList[telemetryDiscovery->telemetry[i].index] = telemetryDiscovery->telemetry[i].guid;
         } else {
             PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
@@ -134,7 +147,7 @@ ze_result_t PlatformMonitoringTech::getKeyOffsetMap(std::map<std::string, std::p
     if (pGuidToKeyOffsetMap == nullptr) {
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
-    for (uint32_t index = 0; index < PmtSysman::PmtMaxInterfaces; index++) {
+    for (uint32_t index = 0; index < static_cast<uint32_t>(this->guidToIndexList.size()); index++) {
         std::map<std::string, uint32_t>::iterator it;
         auto keyOffsetMapEntry = pGuidToKeyOffsetMap->find(guidToIndexList[index]);
         if (keyOffsetMapEntry == pGuidToKeyOffsetMap->end()) {
@@ -154,6 +167,7 @@ ze_result_t PlatformMonitoringTech::getKeyOffsetMap(std::map<std::string, std::p
 }
 
 ze_result_t PlatformMonitoringTech::init() {
+    this->guidToIndexList.assign(this->pSysmanProductHelper->getPmtMaxInterfaces(), 0);
     ze_result_t result = getGuid();
     if (result != ZE_RESULT_SUCCESS) {
         return result;
@@ -286,8 +300,8 @@ void PlatformMonitoringTech::getAllChildDeviceInterfaces(HDEVINFO hDevInfo, DEVI
 
 ze_result_t PlatformMonitoringTech::getDeviceInterface() {
     std::wstring pmtDeviceInstanceId;
-    GUID displayAdapter = PmtSysman::GuidIntefaceDisplayAdapter;
-    GUID pmtTelemetry = PmtSysman::GuidIntefacePmtTelemetry;
+    GUID displayAdapter = PmtSysman::guidInterfaceDisplayAdapter;
+    GUID pmtTelemetry = PmtSysman::guidInterfacePmtTelemetry;
 
     HDEVINFO hDevInfo = NEO::SysCalls::setupDiGetClassDevs(&displayAdapter, NULL, NULL, DIGCF_PRESENT);
     if (hDevInfo == INVALID_HANDLE_VALUE) {
@@ -393,12 +407,18 @@ ze_result_t PlatformMonitoringTech::ioctlReadWriteData(std::wstring &path, uint3
 
     // Call DeviceIoControl
     status = this->pdeviceIoControl(handle, ioctl, bufferIn, inSize, bufferOut, outSize, reinterpret_cast<unsigned long *>(sizeReturned), NULL);
+    const DWORD lastError = (status == FALSE) ? NEO::SysCalls::getLastError() : ERROR_SUCCESS;
 
     this->pcloseHandle(handle);
 
     if (status == FALSE) {
+        if (lastError == ERROR_NOT_READY) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                         "deviceIoControl call failed, device is in low power state\n");
+            return ZE_RESULT_ERROR_DEVICE_IN_LOW_POWER_STATE;
+        }
         PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
-                     "deviceIoControl call failed\n");
+                     "deviceIoControl call failed with error:0x%lx\n", lastError);
         DEBUG_BREAK_IF(true);
         return ZE_RESULT_ERROR_UNKNOWN;
     }

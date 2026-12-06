@@ -8,8 +8,6 @@
 #pragma once
 
 #include "shared/source/built_ins/sip.h"
-#include "shared/source/helpers/constants.h"
-#include "shared/source/helpers/string.h"
 #include "shared/source/sip_external_lib/sip_external_lib.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
@@ -20,11 +18,11 @@
 
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <string>
 
 namespace NEO {
 class ProductHelper;
@@ -80,6 +78,7 @@ struct DebugSessionImp : DebugSession {
     DebugSessionImp(const zet_debug_config_t &config, Device *device) : DebugSession(config, device) {
         tileAttachEnabled = NEO::debugManager.flags.ExperimentalEnableTileAttach.get();
     }
+    ~DebugSessionImp() override;
 
     ze_result_t interrupt(ze_device_thread_t thread) override;
     ze_result_t resume(ze_device_thread_t thread) override;
@@ -118,9 +117,14 @@ struct DebugSessionImp : DebugSession {
         uint64_t contextHandle;
         uint64_t gpuVa;
     };
-    static uint32_t readSipMemory(void *userArg, uint32_t offset, uint32_t size, void *destination);
-    static uint32_t writeSipMemory(void *userArg, uint32_t offset, uint32_t size, void *source);
-    std::unordered_map<uint64_t, void *> pIGSipHandleMap;
+    static uint32_t NEO_SIP_MEMORY_CALLBACK readSipMemory(void *userArg, uint32_t offset, uint32_t size, void *destination);
+    static uint32_t NEO_SIP_MEMORY_CALLBACK writeSipMemory(void *userArg, uint32_t offset, uint32_t size, void *source);
+    static NEO::SipLibThreadId euThreadIdToSip(EuThread::ThreadId threadId);
+    struct SipSession {
+        void *handle;
+        SipMemoryAccessArgs args;
+    };
+    std::unordered_map<uint64_t, SipSession> sipSessions;
 
     using ApiEventQueue = std::queue<zet_debug_event_t>;
 
@@ -147,10 +151,10 @@ struct DebugSessionImp : DebugSession {
         return readGpuMemory(thread->getMemoryHandle(), output, size, gpuVa);
     }
 
-    template <class BufferType, bool write>
-    ze_result_t slmMemoryAccess(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, BufferType buffer);
+    ze_result_t slmMemoryReadV1(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, void *buffer);
+    ze_result_t slmMemoryWriteV1(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, const void *buffer);
 
-    MOCKABLE_VIRTUAL NEO::SipExternalLib *getSipExternalLibInterface() const;
+    NEO::SipExternalLib *getSipExternalLibInterface() const;
     MOCKABLE_VIRTUAL const NEO::ProductHelper &getProductHelper() const;
     MOCKABLE_VIRTUAL SlmAccessProtocol getSlmAccessProtocol() const;
     MOCKABLE_VIRTUAL bool getSlmStartOffset(uint64_t memoryHandle, EuThread::ThreadId threadId, uint32_t *slmStartOffset);
@@ -224,7 +228,7 @@ struct DebugSessionImp : DebugSession {
     MOCKABLE_VIRTUAL ze_result_t waitForCmdReady(EuThread::ThreadId threadId, uint16_t retryCount);
     ze_result_t getCommandRegisterDescriptor(const NEO::StateSaveAreaHeader *stateSaveAreaHeader, SIP::regset_desc *regdesc);
     // Returns the SIP thread counter from the state save area for the given thread ID by also verifying the thread ID exists in the SSA with the threadid
-    MOCKABLE_VIRTUAL bool getThreadSipCounter(const void *stateSaveArea, L0::EuThread *thread, const NEO::StateSaveAreaHeader *stateSaveAreaHeader, uint64_t *sipThreadCounter);
+    bool getThreadSipCounter(const void *stateSaveArea, L0::EuThread *thread, const NEO::StateSaveAreaHeader *stateSaveAreaHeader, uint64_t *sipThreadCounter);
     MOCKABLE_VIRTUAL bool getThreadSipCounterWithMemHandle(const void *stateSaveArea, L0::EuThread *thread, const NEO::StateSaveAreaHeader *stateSaveAreaHeader, uint64_t *sipThreadCounter, uint64_t memoryHandle);
 
     uint32_t getRegisterSize(zet_debug_regset_type_intel_gpu_t type) override;
@@ -234,9 +238,8 @@ struct DebugSessionImp : DebugSession {
     size_t getSipCommandRegisterSize(bool write, size_t size);
     size_t getSipCommandRegisterValues(NEO::SipCommandRegisterValues &command, bool write, size_t size);
 
-    bool openSipWrapper(NEO::Device *neoDevice, uint64_t contextHandle, uint64_t gpuVa) override;
-    bool closeSipWrapper(NEO::Device *neoDevice, uint64_t contextHandle) override;
-    void closeExternalSipHandles() override;
+    bool openSipWrapper(uint64_t contextHandle, uint64_t gpuVa);
+    void closeExternalSipHandles();
     void *getSipHandle(uint64_t contextHandle);
     bool getRegisterAccessProperties(EuThread::ThreadId *threadId, uint32_t *pCount, zet_debug_regset_properties_t *pRegisterSetProperties) override;
 
@@ -320,108 +323,10 @@ struct DebugSessionImp : DebugSession {
     constexpr static uint16_t slmSendBytesSize = 16;
     constexpr static uint16_t sipRetryCount = 25;
     uint32_t maxUnitsPerLoop = EXCHANGE_BUFFER_SIZE / slmSendBytesSize;
+
+  private:
+    template <class BufferType, bool write>
+    ze_result_t slmMemoryAccess(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, BufferType buffer);
 };
-
-template <class BufferType, bool write>
-ze_result_t DebugSessionImp::slmMemoryAccess(EuThread::ThreadId threadId, const zet_debug_memory_space_desc_t *desc, size_t size, BufferType buffer) {
-    ze_result_t status;
-
-    if (!sipSupportsSlm) {
-        return ZE_RESULT_ERROR_UNSUPPORTED_VERSION;
-    }
-
-    NEO::SipCommandRegisterValues sipCommand = {{0}};
-
-    uint64_t offset = desc->address & maxNBitValue(slmAddressSpaceTag);
-    // SIP accesses SLM in units of slmSendBytesSize at offset alignment of slmSendBytesSize
-    uint32_t frontPadding = offset % slmSendBytesSize;
-    uint64_t alignedOffset = offset - frontPadding;
-    uint32_t remainingSlmSendUnits = static_cast<uint32_t>(std::ceil(static_cast<float>(size) / slmSendBytesSize));
-
-    if ((size + frontPadding) > (remainingSlmSendUnits * slmSendBytesSize)) {
-        remainingSlmSendUnits++;
-    }
-
-    auto tmpBuffer = std::make_unique<char[]>(remainingSlmSendUnits * slmSendBytesSize);
-
-    if constexpr (write) {
-        size_t tailPadding = (size % slmSendBytesSize) ? slmSendBytesSize - (size % slmSendBytesSize) : 0;
-        if ((frontPadding || tailPadding)) {
-            zet_debug_memory_space_desc_t alignedDesc = *desc;
-            alignedDesc.address = desc->address - frontPadding;
-            size_t alignedSize = remainingSlmSendUnits * slmSendBytesSize;
-
-            status = slmMemoryAccess<void *, false>(threadId, &alignedDesc, alignedSize, tmpBuffer.get());
-            if (status != ZE_RESULT_SUCCESS) {
-                return status;
-            }
-        }
-
-        memcpy_s(tmpBuffer.get() + frontPadding, size, buffer, size);
-    }
-
-    status = waitForCmdReady(threadId, sipRetryCount);
-    if (status != ZE_RESULT_SUCCESS) {
-        return status;
-    }
-
-    uint32_t loops = static_cast<uint32_t>(std::ceil(static_cast<float>(remainingSlmSendUnits) / maxUnitsPerLoop));
-    uint32_t accessUnits = 0;
-    uint32_t countReadyBytes = 0;
-    sipCommand.sip_commandValues.offset = alignedOffset;
-
-    for (uint32_t loop = 0; loop < loops; loop++) {
-
-        if (remainingSlmSendUnits >= maxUnitsPerLoop) {
-            accessUnits = maxUnitsPerLoop;
-        } else {
-            accessUnits = remainingSlmSendUnits;
-        }
-
-        if constexpr (write) {
-            sipCommand.sip_commandValues.command = static_cast<uint32_t>(NEO::SipKernel::Command::slmWrite);
-            sipCommand.sip_commandValues.size = static_cast<uint32_t>(accessUnits);
-            memcpy_s(sipCommand.sip_commandValues.buffer, accessUnits * slmSendBytesSize, tmpBuffer.get() + countReadyBytes, accessUnits * slmSendBytesSize);
-        } else {
-            sipCommand.sip_commandValues.command = static_cast<uint32_t>(NEO::SipKernel::Command::slmRead);
-            sipCommand.sip_commandValues.size = static_cast<uint32_t>(accessUnits);
-        }
-
-        status = cmdRegisterAccessHelper(threadId, sipCommand, true);
-        if (status != ZE_RESULT_SUCCESS) {
-            return status;
-        }
-
-        status = resumeImp(std::vector<EuThread::ThreadId>{threadId}, threadId.tileIndex);
-        if (status != ZE_RESULT_SUCCESS) {
-            return status;
-        }
-
-        status = waitForCmdReady(threadId, sipRetryCount);
-        if (status != ZE_RESULT_SUCCESS) {
-            return status;
-        }
-
-        if constexpr (!write) { // Read need an extra access to retrieve data
-            status = cmdRegisterAccessHelper(threadId, sipCommand, false);
-            if (status != ZE_RESULT_SUCCESS) {
-                return status;
-            }
-
-            memcpy_s(tmpBuffer.get() + countReadyBytes, accessUnits * slmSendBytesSize, sipCommand.sip_commandValues.buffer, accessUnits * slmSendBytesSize);
-        }
-
-        remainingSlmSendUnits -= accessUnits;
-        countReadyBytes += accessUnits * slmSendBytesSize;
-        alignedOffset += accessUnits * slmSendBytesSize;
-        sipCommand.sip_commandValues.offset = alignedOffset;
-    }
-
-    if constexpr (!write) {
-        memcpy_s(buffer, size, tmpBuffer.get() + frontPadding, size);
-    }
-
-    return ZE_RESULT_SUCCESS;
-}
 
 } // namespace L0

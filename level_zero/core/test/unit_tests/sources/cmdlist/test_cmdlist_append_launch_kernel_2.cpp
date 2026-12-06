@@ -32,6 +32,7 @@
 #include "shared/test/common/helpers/test_traits.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/mocks/mock_bindless_heaps_helper.h"
+#include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/core/source/context/context.h"
@@ -82,7 +83,7 @@ HWTEST_F(CommandListDualStorage, givenIndirectDispatchWithSharedDualStorageMemor
     using MI_LOAD_REGISTER_IMM = typename FamilyType::MI_LOAD_REGISTER_IMM;
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     uint32_t globalWorkSizeXOffset = 0x20u;
     uint32_t globalWorkSizeYOffset = 0x24u;
@@ -252,7 +253,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandListDualStorage, givenIndirectDispatchWithSh
     using MI_LOAD_REGISTER_IMM = typename FamilyType::MI_LOAD_REGISTER_IMM;
 
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     kernel.privateState.crossThreadData.resize(0x60U, 0x0);
     kernel.descriptor.kernelAttributes.flags.passInlineData = true;
@@ -1134,7 +1135,7 @@ HWTEST_F(CommandListAppendLaunchKernelSWTagCounters, givenExtendedSWTagsWhenAppe
             EXPECT_FALSE(isR12(lrm->getRegisterAddress()));
         } else if (auto math = genCmdCast<MI_MATH *>(cmd)) {
             auto aluInst = reinterpret_cast<MI_MATH_ALU_INST_INLINE *>(ptrOffset(cmd, sizeof(uint32_t)));
-            for (uint32_t i = 0; i <= math->DW0.BitField.DwordLength; i++) {
+            for (uint32_t i = 0; i <= math->getDwordLength(); i++) {
                 if (aluInst[i].DW0.BitField.ALUOpcode == static_cast<uint32_t>(AluRegisters::opcodeStore)) {
                     EXPECT_NE(static_cast<uint32_t>(AluRegisters::gpr12), aluInst[i].DW0.BitField.Operand1);
                 }
@@ -1520,7 +1521,7 @@ HWTEST2_F(CmdlistAppendLaunchKernelTests, givenGlobalBindlessAllocatorAndKernelW
 
 HWTEST_F(CmdlistAppendLaunchKernelTests, whenEncodingWorkDimForIndirectDispatchThenSizeIsProperlyEstimated) {
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     ze_result_t returnValue;
     std::unique_ptr<L0::CommandList> commandList(L0::CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
 
@@ -1560,7 +1561,7 @@ HWTEST_F(CmdlistAppendLaunchKernelTests, whenEncodingWorkDimForIndirectDispatchT
 
 using CommandListAppendLaunchKernel = Test<ModuleFixture>;
 HWTEST_F(CommandListAppendLaunchKernel, givenCooperativeAndNonCooperativeKernelsWhenAppendLaunchCooperativeKernelIsCalledThenReturnSuccess) {
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     std::unique_ptr<Module> pMockModule = std::make_unique<Mock<Module>>(device, nullptr);
     kernel.setModule(pMockModule.get());
 
@@ -1591,7 +1592,7 @@ HWTEST_F(CommandListAppendLaunchKernel, givenKernelWithSlmSizeExceedingLocalMemo
     DebugManagerStateRestore dbgRestorer;
     debugManager.flags.PrintDebugMessages.set(true);
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     std::unique_ptr<Module> pMockModule = std::make_unique<Mock<Module>>(device, nullptr);
     kernel.setModule(pMockModule.get());
 
@@ -1627,6 +1628,30 @@ HWTEST_F(CommandListAppendLaunchKernel, givenKernelWithSlmSizeExceedingLocalMemo
     const auto &slmInlineSize = kernel.immutableData.kernelDescriptor->kernelAttributes.slmInlineSize;
     std::string expectedOutput = "Size of SLM (" + std::to_string(slmInlineSize) + ") larger than available (" + std::to_string(localMemSize) + ")\n";
     EXPECT_EQ(expectedOutput, output);
+}
+
+HWTEST_F(CommandListAppendLaunchKernel, givenPrivatePerDispatchEnabledAndPrivateSurfaceAllocationFailsWhenAppendLaunchKernelWithParamsIsCalledThenOutOfDeviceMemoryIsReturned) {
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
+    auto mockModule = std::make_unique<Mock<Module>>(device, nullptr);
+    mockModule->allocatePrivateMemoryPerDispatch = true;
+    kernel.setModule(mockModule.get());
+    kernel.immutableData.kernelDescriptor->kernelAttributes.perHwThreadPrivateMemorySize = 0x1000;
+    kernel.setGroupSize(4, 1, 1);
+    ze_group_count_t groupCount{8, 1, 1};
+
+    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->initialize(device, NEO::EngineGroupType::compute, 0u));
+    CmdListKernelLaunchParams launchParams = {};
+
+    auto executionEnvironment = device->getNEODevice()->getExecutionEnvironment();
+    std::unique_ptr<NEO::MemoryManager> failMemoryManager = std::make_unique<NEO::FailMemoryManager>(0, *executionEnvironment);
+    executionEnvironment->memoryManager.swap(failMemoryManager);
+    auto result = commandList->appendLaunchKernelWithParams(&kernel, groupCount, nullptr, launchParams);
+    executionEnvironment->memoryManager.swap(failMemoryManager);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, result);
+    EXPECT_FALSE(launchParams.isKernelPatched);
+    EXPECT_EQ(0u, commandList->getOwnedPrivateAllocationsSize());
 }
 
 HWTEST_F(CommandListAppendLaunchKernel, givenTwoKernelPrivateAllocsWhichTogetherExceedGlobalMemSizeWhenAppendLaunchKernelWithParamsIsCalledOnlyThenAllocationHappens) {
@@ -1708,7 +1733,7 @@ HWTEST2_F(CommandListAppendLaunchKernel, GivenDebugToggleSetWhenUpdateStreamProp
     auto defaultThreadArbitrationPolicy = hwInfo.caps.defaultThreadArbitrationPolicy;
     auto nonDefaultThreadArbitrationPolicy = defaultThreadArbitrationPolicy + 1;
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     std::unique_ptr<Module> pMockModule = std::make_unique<Mock<Module>>(device, nullptr);
     kernel.setModule(pMockModule.get());
 

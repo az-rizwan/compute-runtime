@@ -15,6 +15,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,9 @@ class SysmanProductHelper {
     // Memory
     virtual ze_result_t getMemoryProperties(zes_mem_properties_t *pProperties, LinuxSysmanImp *pLinuxSysmanImp, NEO::Drm *pDrm, SysmanKmdInterface *pSysmanKmdInterface, uint32_t subDeviceId, bool isSubdevice) = 0;
     virtual ze_result_t getMemoryBandwidth(zes_mem_bandwidth_t *pBandwidth, LinuxSysmanImp *pLinuxSysmanImp, uint32_t subdeviceId) = 0;
+    virtual ze_result_t getMemoryBandwidthSampleProperties(zes_intel_mem_bandwidth_sample_properties_exp_t *pProperties) = 0;
+    virtual ze_result_t getMemoryBandwidthSample(LinuxSysmanImp *pLinuxSysmanImp, uint32_t subdeviceId, size_t sampleSize, void *pSample) = 0;
+    virtual ze_result_t calculateMemoryBandwidthFromSamples(LinuxSysmanImp *pLinuxSysmanImp, uint32_t subdeviceId, size_t sampleSize, const void *pSampleStart, const void *pSampleEnd, zes_intel_mem_bandwidth_exp_t *pBandwidth) = 0;
     virtual void getMemoryHealthIndicator(LinuxSysmanImp *pLinuxSysmanImp, zes_mem_health_t *health) = 0;
     virtual ze_result_t getNumberOfMemoryChannels(LinuxSysmanImp *pLinuxSysmanImp, uint32_t *pNumChannels) = 0;
     virtual ze_result_t getMemoryVendorId(LinuxSysmanImp *pLinuxSysmanImp, uint32_t *pVendorId) = 0;
@@ -87,6 +91,9 @@ class SysmanProductHelper {
     // Ras
     virtual RasInterfaceType getGtRasUtilInterface() = 0;
     virtual RasInterfaceType getHbmRasUtilInterface() = 0;
+    virtual ze_result_t getRasCperOnQuery(SysFsAccessInterface *pSysFsAccess, ze_bool_t *pEnabled) = 0;
+    virtual ze_result_t setRasCperOnQuery(SysFsAccessInterface *pSysFsAccess, ze_bool_t enable) = 0;
+    virtual const std::set<zes_ras_error_category_exp_t> &getRasNetlinkSupportedErrorCategories() = 0;
 
     // Global Operations
     virtual bool isRepairStatusSupported() = 0;
@@ -143,7 +150,7 @@ class SysmanProductHelper {
     virtual bool isNetlinkEventSupported() = 0;
 
     // Pmt
-    virtual bool isPmtBasedPowerSupported(zes_power_domain_t powerDomain) = 0;
+    virtual bool isPmtBasedPowerSupported() = 0;
 
     virtual ~SysmanProductHelper() = default;
     virtual const std::map<std::string, std::map<std::string, uint64_t>> *getGuidToKeyOffsetMap() = 0;

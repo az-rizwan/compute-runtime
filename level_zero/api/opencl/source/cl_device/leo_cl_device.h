@@ -42,6 +42,12 @@ class ClDevice : public BaseObject<_cl_device_id> {
                          size_t paramValueSize,
                          void *paramValue,
                          size_t *paramValueSizeRet);
+    cl_int getPeerInfo(const ClDevice &peer,
+                       cl_device_peer_info_intel paramName,
+                       size_t paramValueSize,
+                       void *paramValue,
+                       size_t *paramValueSizeRet) const;
+    static bool isPeerAccessExtensionSupported();
 
     bool getDeviceInfoForImage(cl_device_info paramName,
                                const void *&src,
@@ -85,7 +91,7 @@ class ClDevice : public BaseObject<_cl_device_id> {
     NEO::DriverInfo *getDriverInfo();
 
     bool isPciBusInfoValid() const;
-    cl_version getExtensionVersion(std::string name);
+    cl_version getExtensionVersion(const std::string &name);
 
     static cl_command_queue_capabilities_intel getQueueFamilyCapabilitiesAll();
     MOCKABLE_VIRTUAL cl_command_queue_capabilities_intel getQueueFamilyCapabilities(EngineGroupType type);

@@ -93,7 +93,6 @@ class ClDevice : public BaseObject<_cl_device_id> {
     Debugger *getDebugger();
     ExecutionEnvironment *getExecutionEnvironment() const;
     const RootDeviceEnvironment &getRootDeviceEnvironment() const;
-    bool isFullRangeSvm() const;
     bool areSharedSystemAllocationsAllowed() const;
     uint32_t getRootDeviceIndex() const;
     uint32_t getNumGenericSubDevices() const;
@@ -139,7 +138,7 @@ class ClDevice : public BaseObject<_cl_device_id> {
     const ProductHelper &getProductHelper() const;
     const CompilerProductHelper &getCompilerProductHelper() const;
 
-    cl_version getExtensionVersion(std::string name);
+    cl_version getExtensionVersion(const std::string &name);
 
     using BuilderT = std::pair<std::unique_ptr<BuiltIn::DispatchInfoBuilder>, std::once_flag>;
     BuilderT *peekBuilders() { return rootClDevice.builtinOpsBuilders.get(); }

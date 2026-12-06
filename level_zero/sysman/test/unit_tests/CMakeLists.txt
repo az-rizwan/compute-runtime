@@ -19,10 +19,6 @@ endfunction()
 ADD_SUPPORTED_TEST_PRODUCT_FAMILIES_DEFINITION()
 
 add_executable(${TARGET_NAME}
-               ${NEO_SOURCE_DIR}/level_zero/core/source/dll/disallow_deferred_deleter.cpp
-)
-
-target_sources(${TARGET_NAME} PRIVATE
                ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_specific_config_l0.cpp
                ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_config_listener_l0.cpp
@@ -77,13 +73,7 @@ target_sources(${TARGET_NAME} PRIVATE
                $<TARGET_OBJECTS:mock_gmm>
                $<TARGET_OBJECTS:${TARGET_NAME_L0}_fixtures>
                $<TARGET_OBJECTS:${TARGET_NAME_L0}_mocks>
-               $<TARGET_OBJECTS:${BUILTINS_BINARIES_LIB_NAME}>
 )
-if(TARGET ${BUILTINS_SPIRV_LIB_NAME})
-  target_sources(${TARGET_NAME} PRIVATE
-                 $<TARGET_OBJECTS:${BUILTINS_SPIRV_LIB_NAME}>
-  )
-endif()
 
 option(L0_ULT_VERBOSE "Use the default/verbose test output" OFF)
 if(NOT L0_ULT_VERBOSE)

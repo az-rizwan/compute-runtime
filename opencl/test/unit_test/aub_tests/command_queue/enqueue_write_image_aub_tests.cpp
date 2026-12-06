@@ -23,22 +23,10 @@
 
 using namespace NEO;
 
-struct WriteImageParams {
-    cl_mem_object_type imageType;
-    size_t offsets[3];
-} writeImageParams[] = {
-    {CL_MEM_OBJECT_IMAGE1D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE1D, {1u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE2D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE2D, {1u, 2u, 0u}},
-    {CL_MEM_OBJECT_IMAGE3D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE3D, {1u, 2u, 3u}},
-};
-
 template <bool enableBlitter>
 struct AUBWriteImage
     : public ImageAubFixture,
-      public ::testing::WithParamInterface<std::tuple<uint32_t /*cl_channel_type*/, uint32_t /*cl_channel_order*/, WriteImageParams>>,
+      public ::testing::WithParamInterface<ImageAubFormatRegionParams>,
       public ::testing::Test {
     void SetUp() override {
         debugManager.flags.EnableFreeMemory.set(false);
@@ -108,8 +96,8 @@ struct AUBWriteImage
         size_t inputSlicePitch = inputRowPitch * testHeight;
 
         // Generate initial src memory but make it unaligned to page size
-        auto srcMemoryAligned = alignedMalloc(4 + elementSize * numPixels, MemoryConstants::pageSize);
-        auto srcMemoryUnaligned = ptrOffset(reinterpret_cast<uint8_t *>(srcMemoryAligned), 4);
+        auto srcMemoryAligned = allocateAlignedMemory(4 + elementSize * numPixels, MemoryConstants::pageSize);
+        auto srcMemoryUnaligned = ptrOffset(static_cast<uint8_t *>(srcMemoryAligned.get()), 4);
 
         for (auto i = 0u; i < numPixels * elementSize; ++i) {
             srcMemoryUnaligned[i] = static_cast<uint8_t>(i);
@@ -151,16 +139,16 @@ struct AUBWriteImage
             nullptr);
         EXPECT_EQ(CL_SUCCESS, retVal);
 
-        auto readMemory = new uint8_t[dstImage->getSize()];
+        std::vector<uint8_t> readMemory(dstImage->getSize());
         size_t imgOrigin[] = {0, 0, 0};
         size_t imgRegion[] = {testWidth, testHeight, testDepth};
-        retVal = pCmdQ->enqueueReadImage(dstImage.get(), CL_TRUE, imgOrigin, imgRegion, 0, 0, readMemory, nullptr, 0, nullptr, nullptr);
+        retVal = pCmdQ->enqueueReadImage(dstImage.get(), CL_TRUE, imgOrigin, imgRegion, 0, 0, readMemory.data(), nullptr, 0, nullptr, nullptr);
         EXPECT_EQ(CL_SUCCESS, retVal);
 
         retVal = pCmdQ->finish(false);
         EXPECT_EQ(CL_SUCCESS, retVal);
 
-        auto pDstMemory = readMemory;
+        auto pDstMemory = readMemory.data();
         auto pSrcMemory = srcMemoryUnaligned;
         std::vector<uint8_t> referenceMemory(elementSize, 0xFF);
 
@@ -195,9 +183,6 @@ struct AUBWriteImage
                 pSrcMemory = ptrOffset(pSrcMemory, inputSlicePitch - (inputRowPitch * (region[1])));
             }
         }
-
-        alignedFree(srcMemoryAligned);
-        delete[] readMemory;
     }
 
     template <typename FamilyType>
@@ -237,9 +222,8 @@ struct AUBWriteImage
         imageDesc.num_samples = 0;
         imageDesc.mem_object = NULL;
 
-        auto srcMemoryAligned = alignedMalloc(4 + pixelSize * numPixels, MemoryConstants::cacheLineSize);
-        memset(srcMemoryAligned, 0x0, 4 + pixelSize * numPixels);
-        auto srcMemoryUnaligned = ptrOffset(reinterpret_cast<uint8_t *>(srcMemoryAligned), 4); // ensure non cacheline-aligned (but aligned to 4) hostPtr to create non-zerocopy image
+        std::vector<uint8_t> srcMemory(4 + pixelSize * numPixels);
+        auto srcMemoryUnaligned = ptrOffset(srcMemory.data(), 4); // ensure non cacheline-aligned (but aligned to 4) hostPtr to create non-zerocopy image
 
         cl_mem_flags flags = CL_MEM_USE_HOST_PTR | CL_MEM_READ_WRITE;
         auto surfaceFormat = Image::getSurfaceFormatFromTable(flags, &imageFormat);
@@ -292,8 +276,6 @@ struct AUBWriteImage
         for (uint32_t row = 2; row < testHeight; row++) {
             AUBCommandStreamFixture::expectMemory<FamilyType>(ptrOffset(dstMemoryGPUPtr, row * imageRowPitch), referenceMemory.data(), inputRowPitch); // validate the remaining rows are not written
         }
-
-        alignedFree(srcMemoryAligned);
     }
     DebugManagerStateRestore restorer;
     std::unique_ptr<Image> dstImage;
@@ -320,13 +302,7 @@ HWTEST2_P(AUBWriteImageCCS, GivenUnalignedMemoryWhenWritingImageThenExpectations
 }
 
 INSTANTIATE_TEST_SUITE_P(AUBWriteImage_simple, AUBWriteImageCCS,
-                         ::testing::Combine(::testing::Values( // formats
-                                                CL_UNORM_INT8, CL_SIGNED_INT16,
-                                                CL_UNSIGNED_INT32, CL_HALF_FLOAT,
-                                                CL_FLOAT),
-                                            ::testing::Values( // channels
-                                                CL_R, CL_RG, CL_RGBA),
-                                            ::testing::ValuesIn(writeImageParams)));
+                         ::testing::ValuesIn(getImageAubFormatRegionParams()));
 
 using AUBWriteImageBCS = AUBWriteImage<true>;
 
@@ -358,10 +334,4 @@ HWTEST2_P(AUBWriteImageBCSParam, GivenUnalignedMemoryWhenWritingImageWithBlitter
 }
 
 INSTANTIATE_TEST_SUITE_P(AUBWriteImage_simple, AUBWriteImageBCSParam,
-                         ::testing::Combine(::testing::Values( // formats
-                                                CL_UNORM_INT8, CL_SIGNED_INT16,
-                                                CL_UNSIGNED_INT32, CL_HALF_FLOAT,
-                                                CL_FLOAT),
-                                            ::testing::Values( // channels
-                                                CL_R, CL_RG, CL_RGBA),
-                                            ::testing::ValuesIn(writeImageParams)));
+                         ::testing::ValuesIn(getImageAubFormatRegionParams()));

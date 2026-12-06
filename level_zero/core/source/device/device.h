@@ -66,6 +66,7 @@ struct CommandList;
 struct DebugSession;
 class DriverHandle;
 struct ExecutionEnvironment;
+struct FabricEdge;
 struct FabricVertex;
 struct Image;
 struct Module;
@@ -204,7 +205,7 @@ struct Device : _ze_device_handle_t, NEO::NonCopyableAndNonMovableClass {
     }
     MOCKABLE_VIRTUAL ze_result_t getCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr, uint32_t ordinal, uint32_t index, ze_command_queue_priority_t priority, std::optional<int> priorityLevel, uint8_t powerHint, bool *queueOwnershipTaken);
     ze_result_t getCsrForReassignment(NEO::CommandStreamReceiver **csr, uint32_t ordinal, uint32_t index, ze_command_queue_priority_t priority, std::optional<int> priorityLevel, uint8_t powerHint, bool *queueOwnershipTaken);
-    MOCKABLE_VIRTUAL ze_result_t getCsrForLowPriority(NEO::CommandStreamReceiver **csr, bool copyOnly);
+    MOCKABLE_VIRTUAL ze_result_t getCsrForLowPriority(NEO::CommandStreamReceiver **csr, aub_stream::EngineType engineType);
     ze_result_t getCsrForHighPriority(NEO::CommandStreamReceiver **csr, bool copyOnly);
     ze_result_t getCsrForPowerHint(NEO::CommandStreamReceiver **csr, bool copyOnly);
     bool isSuitableForLowPriority(ze_command_queue_priority_t priority, bool copyOnly);
@@ -253,6 +254,7 @@ struct Device : _ze_device_handle_t, NEO::NonCopyableAndNonMovableClass {
     ze_result_t queryDeviceLuid(ze_device_luid_ext_properties_t *deviceLuidProperties);
     uint32_t queryDeviceNodeMask();
     NEO::EngineGroupType getInternalEngineGroupType();
+    CommandList *getPageFaultCommandList();
     uint32_t getCopyEngineOrdinal() const;
     std::optional<uint32_t> tryGetCopyEngineOrdinal() const;
 
@@ -287,6 +289,8 @@ struct Device : _ze_device_handle_t, NEO::NonCopyableAndNonMovableClass {
     DriverHandle *driverHandle = nullptr;
     FabricVertex *fabricVertex = nullptr;
     CommandList *pageFaultCommandList = nullptr;
+    Device *pageFaultDevice = nullptr;
+    std::mutex pageFaultCommandListMutex;
     Device *rootDevice = nullptr;
     ze_pci_speed_ext_t pciMaxSpeed = {-1, -1, -1};
     uint32_t maxNumHwThreads = 0;
@@ -301,7 +305,7 @@ struct Device : _ze_device_handle_t, NEO::NonCopyableAndNonMovableClass {
     NEO::EngineGroupType getEngineGroupTypeForOrdinal(uint32_t ordinal) const;
     void getP2PPropertiesDirectFabricConnection(Device *peerDevice,
                                                 ze_device_p2p_bandwidth_exp_properties_t *bandwidthPropertiesDesc);
-    bool fabricEdgeModelSupportsBandwidthAndLatency(const char *model);
+    bool fabricEdgeSupportsBandwidthAndLatency(const FabricEdge &edge);
     ze_result_t selectCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr, uint32_t ordinal, uint32_t index, ze_command_queue_priority_t priority, std::optional<int> priorityLevel, uint8_t powerHint,
                                             bool sharedContextPriorityOverrideAllowed, bool *queueOwnershipTaken);
     bool tryAssignSecondaryContext(aub_stream::EngineType engineType, NEO::EngineUsage engineUsage, std::optional<uint32_t> priorityLevel, bool sharedContextPriorityOverrideAllowed, NEO::CommandStreamReceiver **csr);

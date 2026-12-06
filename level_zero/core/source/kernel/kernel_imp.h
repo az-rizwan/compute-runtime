@@ -241,11 +241,13 @@ struct KernelImp : Kernel {
     const std::vector<uint32_t> &getSlmArgOffsetValues() {
         return privateState.slmArgOffsetValues;
     }
-    uint8_t getRequiredSlmAlignment(uint32_t argIndex) const;
+    uint16_t getRequiredSlmAlignment(uint32_t argIndex) const;
 
     const std::vector<KernelArgInfo> &getKernelArgInfos() const {
         return privateState.kernelArgInfos;
     }
+
+    auto getArgumentValue(uint32_t argIndex, std::vector<uint8_t> &immediateValueBuffer) const -> KernelArgumentValue;
 
     uint32_t getIndirectSize() const override;
     KernelMutableState &getPrivateState() { return privateState; }

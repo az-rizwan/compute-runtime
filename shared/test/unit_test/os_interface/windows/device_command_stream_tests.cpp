@@ -262,6 +262,26 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, WhenFlushingThenFlushIsSubmitted) {
     memoryManager->freeGraphicsMemory(commandBuffer);
 }
 
+HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenOsContextOnPeerPhysicalAdapterWhenFlushingThenSubmissionTargetsThatPhysicalAdapter) {
+    GraphicsAllocation *commandBuffer = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, commandBuffer);
+    volatile uint64_t peerPagingFence = 0u;
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues)(1);
+    wddm->peerPagingQueues[0].fenceAddress = &peerPagingFence;
+    static_cast<OsContextWin &>(csr->getOsContext()).setPhysicalAdapterIndex(1u);
+
+    LinearStream cs(commandBuffer);
+    BatchBuffer batchBuffer = BatchBufferHelper::createDefaultBatchBuffer(cs.getGraphicsAllocation(), &cs, cs.getUsed());
+    csr->flush(batchBuffer, csr->getResidencyAllocations());
+
+    EXPECT_EQ(1u, wddm->submitResult.called);
+    EXPECT_TRUE(wddm->submitResult.success);
+    EXPECT_EQ(1u, wddm->submitResult.submitArgs.physicalAdapterIndex);
+
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues){};
+    memoryManager->freeGraphicsMemory(commandBuffer);
+}
+
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenPrintIndicesEnabledWhenFlushThenPrintIndices) {
     DebugManagerStateRestore restorer;
     debugManager.flags.PrintDeviceAndEngineIdOnSubmission.set(true);
@@ -561,6 +581,21 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, WhenMakingNonResidentThenAllocationIsP
     memoryManager->freeGraphicsMemory(commandBuffer);
 }
 
+HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenAllocationMadeNonResidentAfterEachSubmissionWhenFreeingItThenItIsNotLeftInEvictionAllocations) {
+    GraphicsAllocation *allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, allocation);
+    auto &evictionAllocations = static_cast<OsContextWin &>(csr->getOsContext()).getResidencyController().getEvictionAllocations();
+
+    for (auto submission = 0u; submission < 3u; submission++) {
+        csr->makeResident(*allocation);
+        csr->makeNonResident(*allocation);
+    }
+    EXPECT_EQ(1u, std::count(evictionAllocations.begin(), evictionAllocations.end(), allocation));
+
+    memoryManager->freeGraphicsMemory(allocation);
+    EXPECT_EQ(0u, std::count(evictionAllocations.begin(), evictionAllocations.end(), allocation));
+}
+
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, WhenProcesssingEvictionThenEvictionAllocationsListIsNotCleared) {
     GraphicsAllocation *allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{csr->getRootDeviceIndex(), MemoryConstants::pageSize});
     ASSERT_NE(nullptr, allocation);
@@ -594,9 +629,6 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, WhenMakingResidentAndNonResidentThenAl
 }
 
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenGraphicsAllocationWhenMakeResidentThenAllocationIsInResidencyContainer) {
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     void *hostPtr = reinterpret_cast<void *>(wddm->virtualAllocAddress + 0x1234);
     auto size = 1234u;
 
@@ -613,9 +645,6 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenGraphicsAllocationWhenMakeResiden
 }
 
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenHostPtrAllocationWhenMapFailsThenFragmentsAreClearedAndNullptrIsReturned) {
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     this->wddm->callBaseMapGpuVa = false;
     this->wddm->mapGpuVaStatus = false;
     void *hostPtr = reinterpret_cast<void *>(wddm->virtualAllocAddress + 0x1234);
@@ -632,9 +661,6 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenHostPtrAllocationWhenMapFailsThen
 }
 
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenAddressWithHighestBitSetWhenItIsMappedThenProperAddressIsPassed) {
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     uintptr_t address = 0xffff0000;
     void *faultyAddress = reinterpret_cast<void *>(address);
 
@@ -646,16 +672,13 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenAddressWithHighestBitSetWhenItIsM
     ASSERT_NE(nullptr, gfxAllocation);
     auto expectedAddress = castToUint64(faultyAddress);
     EXPECT_EQ(gfxAllocation->getGpuAddress(), expectedAddress);
-    ASSERT_EQ(gfxAllocation->fragmentsStorage.fragmentCount, 1u);
-    EXPECT_EQ(expectedAddress, static_cast<OsHandleWin *>(gfxAllocation->fragmentsStorage.fragmentStorageData[0].osHandleStorage)->gpuPtr);
+    ASSERT_EQ(gfxAllocation->getFragmentCount(), 1u);
+    EXPECT_EQ(expectedAddress, static_cast<OsHandleWin *>(gfxAllocation->fragmentsStorage->fragmentStorageData[0].osHandleStorage)->gpuPtr);
 
     memoryManager->freeGraphicsMemory(gfxAllocation);
 }
 
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenHostPtrWhenPtrBelowRestrictionThenCreateAllocationAndMakeResident) {
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     void *hostPtr = reinterpret_cast<void *>(memoryManager->getAlignedMallocRestrictions()->minAddress - 0x1000);
     auto size = 0x2000u;
 
@@ -675,9 +698,6 @@ HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenHostPtrWhenPtrBelowRestrictionThe
 }
 
 HWTEST_TEMPLATED_F(WddmCommandStreamTest, givenTwoTemporaryAllocationsWhenCleanTemporaryAllocationListThenDestoryOnlyCompletedAllocations) {
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     void *hostPtr = reinterpret_cast<void *>(0x1212341);
     void *hostPtr2 = reinterpret_cast<void *>(0x2212341);
     auto size = 17262u;
@@ -792,7 +812,7 @@ HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenRecordedCommandBufferWhenI
     mockCsr->flushTask(cs, 0u, &dsh, &ioh, &ssh, 0u, dispatchFlags, *device);
 
     auto &cmdBuffers = mockedSubmissionsAggregator->peekCommandBuffers();
-    auto storedCommandBuffer = cmdBuffers.peekHead();
+    auto storedCommandBuffer = cmdBuffers.front().get();
 
     ResidencyContainer copyOfResidency = storedCommandBuffer->surfaces;
     copyOfResidency.push_back(storedCommandBuffer->batchBuffer.commandBufferAllocation);
@@ -801,7 +821,7 @@ HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenRecordedCommandBufferWhenI
 
     csrSurfaceCount += mockCsr->clearColorAllocation ? 1 : 0;
     csrSurfaceCount -= device->getHardwareInfo().capabilityTable.supportsImages ? 0 : 1;
-    EXPECT_TRUE(cmdBuffers.peekIsEmpty());
+    EXPECT_TRUE(cmdBuffers.empty());
 
     EXPECT_EQ(1u, wddm->submitResult.called);
     auto csrCommandStream = mockCsr->commandStream.getGraphicsAllocation();
@@ -911,9 +931,10 @@ HWTEST_P(WddmCsrCompressionParameterizedTest, givenEnabledCompressionWhenInitial
     myMockWddm = static_cast<WddmMock *>(executionEnvironment->rootDeviceEnvironments[0]->osInterface->getDriverModel()->as<Wddm>());
 
     MockWddmCsr<FamilyType> mockWddmCsr(*executionEnvironment, index, 1);
-    mockWddmCsr.createPageTableManager();
+    auto *pageTableManager = mockWddmCsr.createPageTableManager();
 
     ASSERT_NE(nullptr, mockWddmCsr.pageTableManager.get());
+    EXPECT_EQ(mockWddmCsr.pageTableManager.get(), pageTableManager);
 
     auto mockMngr = reinterpret_cast<MockGmmPageTableMngr *>(mockWddmCsr.pageTableManager.get());
 
@@ -1300,7 +1321,7 @@ HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenDirectSubmissionEnabledOnB
     device.reset();
 }
 
-HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenNativeFenceAvailableWhenWaitFromCpuThenFlushMonitorFenceWithNotifyEnabledFlag) {
+HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenDirectSubmissionWhenWaitFromCpuThenFlushMonitorFenceWithNotifyEnabledFlag) {
     auto directSubmission = setUpDirectSubmissionRecordingNotifyKmd<FamilyType>(*device, csr);
     if (directSubmission == nullptr) {
         GTEST_SKIP();
@@ -1308,8 +1329,6 @@ HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenNativeFenceAvailableWhenWa
     EXPECT_FALSE(csr->isBlitterDirectSubmissionEnabled());
 
     wddm->callBaseWaitFromCpu = true;
-    wddm->callBaseIsNativeFenceAvailable = false;
-    wddm->isNativeFenceAvailableReturnValue = true;
     EXPECT_EQ(directSubmission->flushMonitorFenceCalled, 0u);
 
     waitFromCpuOnDefaultEngineMonitoredFence(*device, wddm);
@@ -1320,21 +1339,22 @@ HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenNativeFenceAvailableWhenWa
     static_cast<MockWddmCsr<FamilyType> *>(csr)->directSubmission.reset();
 }
 
-HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenNativeFenceNotAvailableWhenWaitFromCpuThenFlushMonitorFenceWithoutNotifyEnabledFlag) {
+HWTEST_TEMPLATED_F(WddmCommandStreamMockGdiTest, givenDirectSubmissionWhenWaitFromCpuWithTimeoutThenFlushMonitorFenceWithNotifyEnabledFlag) {
     auto directSubmission = setUpDirectSubmissionRecordingNotifyKmd<FamilyType>(*device, csr);
     if (directSubmission == nullptr) {
         GTEST_SKIP();
     }
 
-    wddm->callBaseWaitFromCpu = true;
-    wddm->callBaseIsNativeFenceAvailable = false;
-    wddm->isNativeFenceAvailableReturnValue = false;
-    EXPECT_EQ(directSubmission->flushMonitorFenceCalled, 0u);
+    D3DKMT_HANDLE fenceHandle = 1;
+    uint64_t fenceCpuValue = 0u;
+    D3DGPU_VIRTUAL_ADDRESS fenceGpuAddress = castToUint64(&fenceCpuValue);
+    auto osContext = static_cast<OsContextWin *>(device->getDefaultEngine().osContext);
+    osContext->resetMonitoredFenceParams(fenceHandle, &fenceCpuValue, fenceGpuAddress);
 
-    waitFromCpuOnDefaultEngineMonitoredFence(*device, wddm);
+    wddm->waitFromCpu(1u, *osContext, 10000000u);
 
     EXPECT_EQ(directSubmission->flushMonitorFenceCalled, flushMonitorFenceCallsPerWaitFromCpu);
-    EXPECT_FALSE(directSubmission->lastNotifyKmdParamValue);
+    EXPECT_TRUE(directSubmission->lastNotifyKmdParamValue);
 
     static_cast<MockWddmCsr<FamilyType> *>(csr)->directSubmission.reset();
 }
@@ -1676,6 +1696,28 @@ HWTEST_TEMPLATED_F(SemaphoreWaitForResidencyTest, givenPagingFenceNotUpdatedThen
     mockCsr->getResidencyAllocations().push_back(buffer);
     mockCsr->flush(batchBuffer, mockCsr->getResidencyAllocations());
     EXPECT_FALSE(batchBuffer.pagingFenceSemInfo.requiresBlockingResidencyHandling);
+}
+
+HWTEST_TEMPLATED_F(SemaphoreWaitForResidencyTest, givenOsContextOnPeerPhysicalAdapterWhenPagingFenceNotUpdatedThenSignalFlag) {
+    LinearStream cs(commandBuffer);
+    BatchBuffer batchBuffer = BatchBufferHelper::createDefaultBatchBuffer(cs.getGraphicsAllocation(), &cs, cs.getUsed());
+    mockCsr->flush(batchBuffer, mockCsr->getResidencyAllocations());
+
+    auto controller = mockCsr->peekExecutionEnvironment().initializeDirectSubmissionController();
+    controller->stopThread();
+    VariableBackup<bool> directSubmissionAvailable{&getCsr<FamilyType>()->directSubmissionAvailable, true};
+
+    volatile uint64_t peerPagingFence = 0u;
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues)(1);
+    wddm->peerPagingQueues[0].fenceAddress = &peerPagingFence;
+    static_cast<OsContextWin &>(mockCsr->getOsContext()).setPhysicalAdapterIndex(1u);
+
+    mockCsr->getResidencyAllocations().push_back(buffer);
+    mockCsr->flush(batchBuffer, mockCsr->getResidencyAllocations());
+    EXPECT_TRUE(batchBuffer.pagingFenceSemInfo.requiresBlockingResidencyHandling);
+
+    static_cast<OsContextWin &>(mockCsr->getOsContext()).setPhysicalAdapterIndex(0u);
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues){};
 }
 
 HWTEST_TEMPLATED_F(SemaphoreWaitForResidencyTest, givenUllsControllerNotEnabledThenSignalFlag) {

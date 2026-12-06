@@ -8,6 +8,7 @@
 #include "shared/test/common/libult/signal_utils.h"
 
 #include "shared/source/os_interface/windows/windows_wrapper.h"
+#include "shared/test/common/helpers/ult_output_guard.h"
 
 #include "gtest/gtest.h"
 
@@ -29,6 +30,7 @@ std::unique_ptr<std::thread> alarmThread;
 
 LONG WINAPI ultExceptionFilter(
     _In_ struct _EXCEPTION_POINTERS *exceptionInfo) {
+    UltOutputGuard::onFatal();
     std::cout << "UnhandledException: 0x" << std::hex << exceptionInfo->ExceptionRecord->ExceptionCode << std::dec
               << " on test: " << lastTest << std::endl;
     return EXCEPTION_CONTINUE_SEARCH;
@@ -36,6 +38,7 @@ LONG WINAPI ultExceptionFilter(
 
 void (*oldSigAbrt)(int) = nullptr;
 void handleSIGABRT(int sigNo) {
+    UltOutputGuard::onFatal();
     if (newStdOut != -1) {
         _dup2(newStdOut, 1);
     }
@@ -62,6 +65,30 @@ std::atomic<bool> abortOnTimeout = false;
 std::atomic<bool> alarmPaused = false;
 static unsigned int resolvedAlarmTimeInS = 0;
 static std::atomic<int64_t> iterationStartMs{0};
+static std::atomic<uint32_t> iterationCount{0};
+
+static uint64_t cpuTimeInMs(const FILETIME &kernelTime, const FILETIME &userTime) {
+    auto toHundredsOfNs = [](const FILETIME &time) {
+        return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    return (toHundredsOfNs(kernelTime) + toHundredsOfNs(userTime)) / 10000;
+}
+
+uint64_t getProcessCpuTimeInMs() {
+    FILETIME creationTime, exitTime, kernelTime, userTime;
+    if (!GetProcessTimes(GetCurrentProcess(), &creationTime, &exitTime, &kernelTime, &userTime)) {
+        return 0;
+    }
+    return cpuTimeInMs(kernelTime, userTime);
+}
+
+static uint64_t getCpuTimeOfOtherThreadsInMs() {
+    FILETIME creationTime, exitTime, kernelTime, userTime;
+    if (!GetThreadTimes(GetCurrentThread(), &creationTime, &exitTime, &kernelTime, &userTime)) {
+        return getProcessCpuTimeInMs();
+    }
+    return getProcessCpuTimeInMs() - cpuTimeInMs(kernelTime, userTime);
+}
 
 int setAlarm(bool enableAlarm) {
     std::cout << "enable SIGALRM handler: " << enableAlarm << std::endl;
@@ -93,11 +120,13 @@ int setAlarm(bool enableAlarm) {
             }
             resolvedAlarmTimeInS = currentUltIterationMaxTimeInS;
             std::cout << "timeout per iteration: " << resolvedAlarmTimeInS << " seconds" << std::endl;
-            iterationStartMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::high_resolution_clock::now().time_since_epoch())
-                                       .count());
+            iterationStartMs.store(static_cast<int64_t>(getProcessCpuTimeInMs()));
             threadStarted = true;
             int64_t elapsedMs = 0;
+            bool noCpuProgress = false;
+            auto windowStart = std::chrono::steady_clock::now();
+            auto windowStartCpuTimeInMs = getCpuTimeOfOtherThreadsInMs();
+            auto windowIteration = iterationCount.load();
             do {
                 std::this_thread::yield();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -107,14 +136,23 @@ int setAlarm(bool enableAlarm) {
                 while (alarmPaused) {
                     std::this_thread::yield();
                 }
-                elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::high_resolution_clock::now().time_since_epoch())
-                                .count() -
-                            iterationStartMs.load();
-            } while (abortOnTimeout && elapsedMs < static_cast<int64_t>(resolvedAlarmTimeInS) * 1000);
+                auto now = std::chrono::steady_clock::now();
+                if (windowIteration != iterationCount.load()) {
+                    windowIteration = iterationCount.load();
+                    windowStart = now;
+                    windowStartCpuTimeInMs = getCpuTimeOfOtherThreadsInMs();
+                }
+                if (now - windowStart >= std::chrono::seconds(resolvedAlarmTimeInS)) {
+                    auto otherThreadsCpuTimeInMs = getCpuTimeOfOtherThreadsInMs();
+                    noCpuProgress = otherThreadsCpuTimeInMs < windowStartCpuTimeInMs + minCpuTimeProgressInMs;
+                    windowStart = now;
+                    windowStartCpuTimeInMs = otherThreadsCpuTimeInMs;
+                }
+                elapsedMs = static_cast<int64_t>(getProcessCpuTimeInMs()) - iterationStartMs.load();
+            } while (abortOnTimeout && !noCpuProgress && elapsedMs < static_cast<int64_t>(resolvedAlarmTimeInS) * 1000);
 
             if (abortOnTimeout) {
-                handleTestsTimeout(lastTest, static_cast<uint32_t>(elapsedMs / 1000));
+                handleTestsTimeout(lastTest, noCpuProgress ? resolvedAlarmTimeInS : static_cast<uint32_t>(elapsedMs / 1000));
             }
         });
         SetThreadPriority(alarmThread->native_handle(), THREAD_PRIORITY_LOWEST);
@@ -144,9 +182,8 @@ void resetAlarm(bool enableAlarm) {
     if (!enableAlarm) {
         return;
     }
-    iterationStartMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::high_resolution_clock::now().time_since_epoch())
-                               .count());
+    iterationStartMs.store(static_cast<int64_t>(getProcessCpuTimeInMs()));
+    iterationCount++;
     alarmPaused = false;
 }
 

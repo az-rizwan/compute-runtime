@@ -84,7 +84,7 @@ struct CounterBasedIpcImportTrackingContext : public Context {
         bool hadReservedHandleData = false;
     };
 
-    std::pair<NEO::GraphicsAllocation *, void *> getMemHandlePtr(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset) override {
+    std::pair<NEO::GraphicsAllocation *, void *> importMemHandle(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData) override {
         importCalls.push_back({handle, allocationType, isHostIpcAllocation, processId, isOpaqueHandle, reservedHandleData != nullptr});
 
         auto allocationIt = allocations.find(handle);
@@ -314,7 +314,7 @@ HWTEST_F(InOrderIpcTests, givenCounterOffsetWhenSignalingThenRefreshIpcData) {
 
     enableEventSharing(*events[1]);
     assignInternalHandle(immCmdList1->inOrderExecInfo->getDeviceCounterAllocation());
-    assignInternalHandle(immCmdList1->inOrderExecInfo->getHostCounterAllocation());
+    assignInternalHandle(immCmdList1->inOrderExecInfo->getHostCounterAllocation(0));
 
     EXPECT_NE(immCmdList1->inOrderExecInfo->getDeviceCounterAllocation(), immCmdList2->inOrderExecInfo->getDeviceCounterAllocation());
 
@@ -569,6 +569,67 @@ HWTEST_F(InOrderIpcTests, givenIpcHandleWhenCreatingNewEventThenSetCorrectData) 
     completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList2.get());
 }
 
+HWTEST_F(InOrderIpcTests, givenIpcHandleWhenOpeningThenImportedAllocationsAreNotTrackedBySvmManager) {
+    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+
+    auto pool = createEvents<FamilyType>(1, false);
+
+    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
+    enableEventSharing(*events[0]);
+
+    ze_ipc_event_counter_based_handle_t zeIpcData = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
+
+    auto svmAllocsManager = device->getDriverHandle()->getSvmAllocsManager();
+    const auto numSvmAllocsBeforeOpen = svmAllocsManager->getNumAllocs();
+
+    ze_event_handle_t newEvent = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedOpenIpcHandle(context->toHandle(), zeIpcData, &newEvent));
+
+    auto &newHelper = Event::fromHandle(newEvent)->getInOrderExecEventHelper();
+    EXPECT_TRUE(newHelper.is2WayIpcSharingEnabled());
+    EXPECT_EQ(numSvmAllocsBeforeOpen, svmAllocsManager->getNumAllocs());
+    EXPECT_EQ(nullptr, svmAllocsManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getDeviceCounterAllocation()->getGpuAddress())));
+    EXPECT_EQ(nullptr, svmAllocsManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getHostCounterAllocation()->getGpuAddress())));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedCloseIpcHandle(newEvent));
+
+    completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
+}
+
+HWTEST_F(InOrderIpcTests, givenNonOpaqueIpcHandleWhenOpeningThenImportedAllocationIsNotTrackedBySvmManager) {
+    setOpaqueHandleSupport(false);
+
+    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+
+    auto pool = createEvents<FamilyType>(1, false);
+
+    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
+    enableEventSharing(*events[0]);
+
+    if (events[0]->getInOrderExecEventHelper().isHostStorageDuplicated()) {
+        GTEST_SKIP();
+    }
+
+    ze_ipc_event_counter_based_handle_t zeIpcData = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
+
+    auto svmAllocsManager = device->getDriverHandle()->getSvmAllocsManager();
+    const auto numSvmAllocsBeforeOpen = svmAllocsManager->getNumAllocs();
+
+    ze_event_handle_t newEvent = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedOpenIpcHandle(context->toHandle(), zeIpcData, &newEvent));
+
+    auto &newHelper = Event::fromHandle(newEvent)->getInOrderExecEventHelper();
+    EXPECT_FALSE(newHelper.is2WayIpcSharingEnabled());
+    EXPECT_EQ(numSvmAllocsBeforeOpen, svmAllocsManager->getNumAllocs());
+    EXPECT_EQ(nullptr, svmAllocsManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getDeviceCounterAllocation()->getGpuAddress())));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedCloseIpcHandle(newEvent));
+
+    completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
+}
+
 HWTEST_F(InOrderIpcTests, givenOpaqueIpcHandleWhenOpeningThenImportCommunicationAndCounterAllocationsAsOpaqueHandles) {
     constexpr uint64_t communicationHandle = 0x1234;
     constexpr uint64_t deviceCounterHandle = 0x2345;
@@ -637,6 +698,55 @@ HWTEST_F(InOrderIpcTests, givenOpaqueIpcHandleWhenOpeningThenImportCommunication
     for (const auto &importCall : trackingContext.importCalls) {
         EXPECT_EQ(exporterProcessId, importCall.processId);
     }
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedCloseIpcHandle(importedEventHandle));
+}
+
+HWTEST_F(InOrderIpcTests, givenOpaqueIpcHandleWithoutHostCounterHandleWhenOpeningThenDeviceCounterIsImportedWithHostAccess) {
+    constexpr uint64_t communicationHandle = 0x1234;
+    constexpr uint64_t deviceCounterHandle = 0x2345;
+    constexpr unsigned int exporterProcessId = 0x4567;
+
+    auto memoryManager = device->getNEODevice()->getMemoryManager();
+    auto rootDeviceIndex = device->getRootDeviceIndex();
+
+    auto communicationAllocation = memoryManager->allocateGraphicsMemoryWithProperties(NEO::MockAllocationProperties{rootDeviceIndex, MemoryConstants::pageSize, NEO::InOrderExecEventDataNodeType::getAllocationType()});
+    auto deviceCounterAllocation = memoryManager->allocateGraphicsMemoryWithProperties(NEO::MockAllocationProperties{rootDeviceIndex, MemoryConstants::pageSize, NEO::DeviceAllocNodeType<true>::getAllocationType()});
+
+    ASSERT_NE(nullptr, communicationAllocation);
+    ASSERT_NE(nullptr, deviceCounterAllocation);
+
+    auto eventData = reinterpret_cast<NEO::InOrderExecEventData *>(communicationAllocation->getUnderlyingBuffer());
+    *eventData = {};
+    eventData->deviceAllocIpcHandle = deviceCounterHandle;
+    eventData->counterValue = 1;
+    eventData->devicePartitions = 1;
+    eventData->hostPartitions = 1;
+    eventData->exporterProcessId = exporterProcessId;
+
+    IpcCounterBasedEventData ipcData = {};
+    ipcData.communicationAllocHandle = communicationHandle;
+    ipcData.processId = exporterProcessId;
+    ipcData.counterBasedFlags = ZE_EVENT_COUNTER_BASED_FLAG_IPC;
+    ipcData.signalScopeFlags = ZE_EVENT_SCOPE_FLAG_HOST;
+    ipcData.waitScopeFlags = ZE_EVENT_SCOPE_FLAG_HOST;
+
+    CounterBasedIpcImportTrackingContext trackingContext(driverHandle.get());
+    trackingContext.settings.useOpaqueHandle = OpaqueHandlingType::pidfd;
+    trackingContext.settings.handleType = IpcHandleType::fdHandle;
+    trackingContext.allocations[communicationHandle] = communicationAllocation;
+    trackingContext.allocations[deviceCounterHandle] = deviceCounterAllocation;
+
+    VariableBackup<ze_context_handle_t> defaultContextBackup(&driverHandle->defaultContext, trackingContext.toHandle());
+
+    auto deviceHandle = device->toHandle();
+    ze_event_handle_t importedEventHandle = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, Event::openCounterBasedIpcHandle(ipcData, &importedEventHandle, driverHandle.get(), &trackingContext, 1, &deviceHandle));
+    ASSERT_NE(nullptr, importedEventHandle);
+
+    ASSERT_EQ(2u, trackingContext.importCalls.size());
+    EXPECT_EQ(deviceCounterHandle, trackingContext.importCalls[1].handle);
+    EXPECT_TRUE(trackingContext.importCalls[1].isHostIpcAllocation);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedCloseIpcHandle(importedEventHandle));
 }
@@ -781,6 +891,7 @@ HWTEST_F(InOrderIpcTests, given1WayIpcHandleWhenOpeningThenNullReservedHandleDat
     EXPECT_EQ(deviceCounterHandle, trackingContext.importCalls[0].handle);
     EXPECT_FALSE(trackingContext.importCalls[0].isOpaqueHandle);
     EXPECT_FALSE(trackingContext.importCalls[0].hadReservedHandleData);
+    EXPECT_TRUE(trackingContext.importCalls[0].isHostIpcAllocation);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedCloseIpcHandle(importedEventHandle));
 }
@@ -872,72 +983,6 @@ HWTEST_F(InOrderIpcTests, givenCounterBasedEventWhenOpeningIpcHandleThenImported
 
     zeEventCounterBasedCloseIpcHandle(importedEvent);
     zeEventDestroy(exportedEvent);
-}
-
-HWTEST_F(InOrderIpcTests, givenOpaqueIpcHandleWhenOpeningThenCorrectMemoryTypeIsSetBasedOnHostAccess) {
-    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
-    auto pool = createEvents<FamilyType>(1, false);
-
-    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
-    enableEventSharing(*events[0]);
-
-    ze_ipc_event_counter_based_handle_t zeIpcData = {};
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
-
-    ze_event_handle_t newEvent = nullptr;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedOpenIpcHandle(context->toHandle(), zeIpcData, &newEvent));
-    EXPECT_NE(nullptr, newEvent);
-
-    auto newEventMock = static_cast<InOrderFixtureMockEvent *>(Event::fromHandle(newEvent));
-    auto &newHelper = newEventMock->getInOrderExecEventHelper();
-    auto svmManager = device->getDriverHandle()->getSvmAllocsManager();
-
-    auto deviceAllocData = svmManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getDeviceCounterAllocation()->getGpuAddress()));
-    ASSERT_NE(nullptr, deviceAllocData);
-
-    if (newHelper.isHostStorageDuplicated()) {
-        EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, deviceAllocData->memoryType);
-
-        auto hostAllocData = svmManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getHostCounterAllocation()->getGpuAddress()));
-        ASSERT_NE(nullptr, hostAllocData);
-        EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, hostAllocData->memoryType);
-    } else {
-        EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, deviceAllocData->memoryType);
-    }
-
-    zeEventCounterBasedCloseIpcHandle(newEvent);
-}
-
-HWTEST_F(InOrderIpcTests, givenNonOpaqueIpcHandleWhenOpeningThenHostAccessMemoryTypeIsSet) {
-    setOpaqueHandleSupport(false);
-
-    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
-    auto pool = createEvents<FamilyType>(1, false);
-
-    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
-    enableEventSharing(*events[0]);
-
-    ze_ipc_event_counter_based_handle_t zeIpcData = {};
-
-    if (events[0]->getInOrderExecEventHelper().isHostStorageDuplicated()) {
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
-    } else {
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
-
-        ze_event_handle_t newEvent = nullptr;
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedOpenIpcHandle(context->toHandle(), zeIpcData, &newEvent));
-        EXPECT_NE(nullptr, newEvent);
-
-        auto newEventMock = static_cast<InOrderFixtureMockEvent *>(Event::fromHandle(newEvent));
-        auto &newHelper = newEventMock->getInOrderExecEventHelper();
-        auto svmManager = device->getDriverHandle()->getSvmAllocsManager();
-
-        auto deviceAllocData = svmManager->getSVMAlloc(reinterpret_cast<void *>(newHelper.getDeviceCounterAllocation()->getGpuAddress()));
-        ASSERT_NE(nullptr, deviceAllocData);
-        EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, deviceAllocData->memoryType);
-
-        zeEventCounterBasedCloseIpcHandle(newEvent);
-    }
 }
 
 HWTEST_F(InOrderIpcTests, givenIncorrectParamsWhenUsingIpcApisThenReturnError) {
@@ -1043,6 +1088,114 @@ HWTEST_F(InOrderIpcTests, givenExporterSetsNewAllocDataWhenImporterQueriesStatus
     EXPECT_EQ(eventDataPtr->exporterProcessId, newHelper.imported2WayExportedPid);
 
     zeEventCounterBasedCloseIpcHandle(newEvent);
+
+    completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
+}
+
+HWTEST_F(InOrderIpcTests, givenExporterSetsNewHostAllocDataWhenImporterQueriesStatusThenRefreshAllocations) {
+    debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(1);
+
+    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+
+    auto pool = createEvents<FamilyType>(1, false);
+
+    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
+    enableEventSharing(*events[0]);
+
+    auto &exporterHelper = static_cast<WhiteboxInOrderExecEventHelper &>(events[0]->getInOrderExecEventHelper());
+    ASSERT_TRUE(exporterHelper.isHostStorageDuplicated());
+
+    static_cast<WhiteboxInOrderExecInfo *>(exporterHelper.inOrderExecInfo.get())->initializeAllocationsFromHost();
+
+    ze_ipc_event_counter_based_handle_t zeIpcData = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
+
+    ze_event_handle_t newEvent = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedOpenIpcHandle(context->toHandle(), zeIpcData, &newEvent));
+
+    auto newEventMock = static_cast<InOrderFixtureMockEvent *>(Event::fromHandle(newEvent));
+    auto &newHelper = static_cast<WhiteboxInOrderExecEventHelper &>(newEventMock->getInOrderExecEventHelper());
+
+    EXPECT_FALSE(newHelper.is2WayIpcImportRefreshNeeded());
+
+    auto oldBaseHostGpuAddress = newHelper.getBaseHostGpuAddress();
+
+    auto eventDataPtr = newHelper.getInOrderExecEventDataPtr();
+    eventDataPtr->hostIpcAllocOffset = exporterHelper.getInOrderExecEventDataPtr()->hostIpcAllocOffset + 8;
+
+    EXPECT_TRUE(newHelper.is2WayIpcImportRefreshNeeded());
+
+    newEventMock->refreshImported2WayIpcCbData();
+
+    EXPECT_FALSE(newHelper.is2WayIpcImportRefreshNeeded());
+
+    EXPECT_NE(oldBaseHostGpuAddress, newHelper.getBaseHostGpuAddress());
+
+    EXPECT_EQ(eventDataPtr->hostAllocIpcHandle, newHelper.imported2WayHostCounterHandle);
+    EXPECT_EQ(eventDataPtr->hostIpcAllocOffset, newHelper.imported2WayHostCounterOffset);
+
+    zeEventCounterBasedCloseIpcHandle(newEvent);
+
+    completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
+}
+
+HWTEST_F(InOrderIpcTests, givenExportedEventWhenSignalledOnOtherHostCounterSlotThenHostIpcDataIsExportedAgain) {
+    debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(1);
+
+    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+    auto &inOrderExecInfo = immCmdList->inOrderExecInfo;
+    ASSERT_TRUE(inOrderExecInfo->isHostStorageDuplicated());
+
+    auto pool = createEvents<FamilyType>(1, false);
+
+    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
+    enableEventSharing(*events[0]);
+
+    auto &exporterHelper = static_cast<WhiteboxInOrderExecEventHelper &>(events[0]->getInOrderExecEventHelper());
+
+    ze_ipc_event_counter_based_handle_t zeIpcData = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeEventCounterBasedGetIpcHandle(events[0]->toHandle(), &zeIpcData));
+
+    auto eventDataPtr = exporterHelper.getInOrderExecEventDataPtr();
+    const auto deviceIpcAllocOffset = eventDataPtr->deviceIpcAllocOffset;
+    const auto hostIpcAllocOffset = eventDataPtr->hostIpcAllocOffset;
+
+    constexpr uint32_t newHostCounterSlot = 2;
+    inOrderExecInfo->addHostCounterSlot(newHostCounterSlot, device->getHostInOrderCounterAllocator()->getTag());
+    assignInternalHandle(inOrderExecInfo->getHostCounterAllocation(newHostCounterSlot));
+
+    events[0]->updateInOrderExecState(inOrderExecInfo, inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset(), newHostCounterSlot);
+
+    EXPECT_EQ(newHostCounterSlot, exporterHelper.getHostCounterSlot());
+    EXPECT_EQ(inOrderExecInfo->getBaseHostGpuAddress(newHostCounterSlot), exporterHelper.getBaseHostGpuAddress());
+    EXPECT_EQ(deviceIpcAllocOffset, eventDataPtr->deviceIpcAllocOffset);
+    EXPECT_NE(hostIpcAllocOffset, eventDataPtr->hostIpcAllocOffset);
+    EXPECT_EQ(ptrDiff(inOrderExecInfo->getBaseHostAddress(newHostCounterSlot), inOrderExecInfo->getHostCounterAllocation(newHostCounterSlot)->getUnderlyingBuffer()), eventDataPtr->hostIpcAllocOffset);
+    EXPECT_EQ(static_cast<MemoryAllocation *>(inOrderExecInfo->getHostCounterAllocation(newHostCounterSlot))->internalHandle, eventDataPtr->hostAllocIpcHandle);
+    EXPECT_FALSE(exporterHelper.is2WayIpcImportRefreshNeeded());
+
+    completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
+}
+
+HWTEST_F(InOrderIpcTests, given2WayIpcEventWhenCheckingCommunicationUpdateThenCompareDeviceAndHostCounterAddresses) {
+    auto immCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+
+    auto pool = createEvents<FamilyType>(1, false);
+
+    immCmdList->appendLaunchKernel(kernel->toHandle(), groupCount, events[0]->toHandle(), 0, nullptr, launchParams);
+
+    auto event = events[0].get();
+    auto &helper = static_cast<WhiteboxInOrderExecEventHelper &>(event->getInOrderExecEventHelper());
+    const auto deviceGpuVa = helper.getBaseDeviceAddress();
+    const auto hostGpuVa = helper.getBaseHostGpuAddress();
+
+    EXPECT_FALSE(event->isCbIpcCommunicationUpdateNeeded(deviceGpuVa + sizeof(uint64_t), hostGpuVa + sizeof(uint64_t)));
+
+    helper.set2WayIpcSharingEnabled(true);
+    EXPECT_FALSE(event->isCbIpcCommunicationUpdateNeeded(deviceGpuVa, hostGpuVa));
+    EXPECT_TRUE(event->isCbIpcCommunicationUpdateNeeded(deviceGpuVa, hostGpuVa + sizeof(uint64_t)));
+    EXPECT_TRUE(event->isCbIpcCommunicationUpdateNeeded(deviceGpuVa + sizeof(uint64_t), hostGpuVa));
+    helper.set2WayIpcSharingEnabled(false);
 
     completeHostAddress<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(immCmdList.get());
 }
@@ -1156,7 +1309,7 @@ HWTEST_F(InOrderIpcTests, givenImportedEventWhenHostSynchronizeThenImplicitlyRef
 
     enableEventSharing(*events[0]);
     assignInternalHandle(immCmdList2->inOrderExecInfo->getDeviceCounterAllocation());
-    assignInternalHandle(immCmdList2->inOrderExecInfo->getHostCounterAllocation());
+    assignInternalHandle(immCmdList2->inOrderExecInfo->getHostCounterAllocation(0));
 
     auto &exporterHelper = static_cast<WhiteboxInOrderExecEventHelper &>(events[0]->inOrderExecHelper);
     static_cast<WhiteboxInOrderExecInfo *>(exporterHelper.inOrderExecInfo.get())->initializeAllocationsFromHost();
@@ -1243,7 +1396,7 @@ HWTEST_F(InOrderIpcTests, givenImportedEventWhenAppendWaitOnEventsThenImplicitly
 
     enableEventSharing(*events[0]);
     assignInternalHandle(immCmdList2->inOrderExecInfo->getDeviceCounterAllocation());
-    assignInternalHandle(immCmdList2->inOrderExecInfo->getHostCounterAllocation());
+    assignInternalHandle(immCmdList2->inOrderExecInfo->getHostCounterAllocation(0));
 
     auto &exporterHelper = static_cast<WhiteboxInOrderExecEventHelper &>(events[0]->inOrderExecHelper);
     static_cast<WhiteboxInOrderExecInfo *>(exporterHelper.inOrderExecInfo.get())->initializeAllocationsFromHost();
@@ -1317,7 +1470,7 @@ HWTEST_F(InOrderRegularCmdListTests, givenInOrderCmdListWhenQueryingRequiredSize
     EXPECT_NE(0u, deviceNodeAddress);
     auto hostRequiredSize = regularCmdList->getInOrderExecHostRequiredSize();
     EXPECT_EQ(0u, hostRequiredSize);
-    auto hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress();
+    auto hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress(0);
     EXPECT_EQ(0u, hostNodeAddress);
 
     debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(1);
@@ -1325,7 +1478,7 @@ HWTEST_F(InOrderRegularCmdListTests, givenInOrderCmdListWhenQueryingRequiredSize
     regularCmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
     hostRequiredSize = regularCmdList->getInOrderExecHostRequiredSize();
     EXPECT_EQ(sizeof(uint64_t), hostRequiredSize);
-    hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress();
+    hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress(0);
     EXPECT_NE(0u, hostNodeAddress);
 }
 
@@ -1333,7 +1486,7 @@ HWTEST_F(InOrderRegularCmdListTests, givenInOrderCmdListWhenClearingInOrderExecC
     debugManager.flags.InOrderDuplicatedCounterStorageEnabled.set(1);
 
     auto regularCmdList = createRegularCmdList<FamilyType::gfxCoreFamily>(false);
-    auto *hostAddress = regularCmdList->inOrderExecInfo->getBaseHostAddress();
+    auto *hostAddress = regularCmdList->inOrderExecInfo->getBaseHostAddress(0);
     ASSERT_NE(nullptr, hostAddress);
 
     *hostAddress = 0x1234;
@@ -1399,7 +1552,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE,
     regularCmdList->close();
 
     deviceNodeAddress = regularCmdList->getInOrderExecDeviceGpuAddress();
-    auto hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress();
+    auto hostNodeAddress = regularCmdList->getInOrderExecHostGpuAddress(0);
 
     usedSpaceBefore = mockCmdQHw->commandStream.getUsed();
     commandListHandle = regularCmdList->toHandle();
@@ -1461,7 +1614,7 @@ HWTEST_F(InOrderIpcTests, givenUnsignaledSharedEventWhenExporterSignalsThenImpor
 
     enableEventSharing(*events[0]);
     assignInternalHandle(immCmdList->inOrderExecInfo->getDeviceCounterAllocation());
-    assignInternalHandle(immCmdList->inOrderExecInfo->getHostCounterAllocation());
+    assignInternalHandle(immCmdList->inOrderExecInfo->getHostCounterAllocation(0));
 
     // get IPC handle - exports allocs normally
     ze_ipc_event_counter_based_handle_t zeIpcData = {};
@@ -1532,7 +1685,7 @@ HWTEST_F(InOrderIpcTests, givenUnsignaledSharedEventWhenImporterSignalsThenExpor
 
     enableEventSharing(*events[0]);
     assignInternalHandle(immCmdList->inOrderExecInfo->getDeviceCounterAllocation());
-    assignInternalHandle(immCmdList->inOrderExecInfo->getHostCounterAllocation());
+    assignInternalHandle(immCmdList->inOrderExecInfo->getHostCounterAllocation(0));
 
     // capture eventDataPtr after migration to tag node (before migration it points to released local temp storage)
     auto exporterEventDataPtr = exporterHelper.getInOrderExecEventDataPtr();
@@ -2115,6 +2268,70 @@ HWTEST2_F(InOrderImplicitDependencySkipTests, givenImplicitDependencySkippedWhen
     auto syncCommands = appendKernelAndCountSyncCommands<FamilyType>(*cmdList, 1, &eventHandle);
 
     EXPECT_NE(0u, syncCommands.semaphores);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+class FailingCounterSignalCmdList : public WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>> {
+  public:
+    using BaseClass = WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>;
+    using BaseClass::BaseClass;
+    using BaseClass::handlePostStagingTransferSync;
+
+    ze_result_t flushInOrderCounterSignal() override { return ZE_RESULT_ERROR_DEVICE_LOST; }
+};
+
+HWTEST_F(InOrderCmdListTests, givenInOrderCounterSignalFlushFailureWhenHandlingPostStagingTransferSyncThenErrorIsReturned) {
+    auto immCmdList = createImmCmdListImpl<FamilyType::gfxCoreFamily, FailingCounterSignalCmdList<FamilyType::gfxCoreFamily>>(false);
+    auto eventPool = createEvents<FamilyType>(1, false);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, immCmdList->handlePostStagingTransferSync(events[0].get(), false, events[0]->toHandle(), false));
+}
+
+HWTEST_F(InOrderCmdListTests, givenSubCmdListCounterSignalFlushFailureWhenAppendingImmediateSplitCallWithBarrierThenErrorIsReturned) {
+    auto mainCmdList = createImmCmdListImpl<FamilyType::gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>(false, false);
+    mainCmdList->setCmdListContext(context->toHandle());
+    auto subCmdList = createImmCmdListImpl<FamilyType::gfxCoreFamily, FailingCounterSignalCmdList<FamilyType::gfxCoreFamily>>(false);
+
+    auto csr = mainCmdList->getCsr(false);
+    csr->getNextBarrierCount();
+    *csr->getBarrierCountTagAddress() = 0;
+    ASSERT_TRUE(mainCmdList->isBarrierRequired());
+
+    auto bcsSplit = static_cast<Device *>(device)->bcsSplit.get();
+    VariableBackup<std::vector<L0::CommandList *>> cmdListsBackup(&bcsSplit->cmdLists, std::vector<L0::CommandList *>{subCmdList.get()});
+
+    uint32_t appendCallCount = 0;
+    BcsSplit::AppendCallFuncT<FamilyType::gfxCoreFamily> appendCall = [&](L0::CommandListCoreFamily<FamilyType::gfxCoreFamily> *, const BcsSplitParams::CopyParams &, size_t, ze_event_handle_t, uint64_t) {
+        appendCallCount++;
+        return ZE_RESULT_SUCCESS;
+    };
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, bcsSplit->appendImmediateSplitCall<FamilyType::gfxCoreFamily>(mainCmdList.get(), BcsSplitParams::MemCopy{}, MemoryConstants::pageSize, nullptr, 0, nullptr,
+                                                                                                         false, true, NEO::TransferDirection::localToLocal, 0, appendCall));
+    EXPECT_EQ(0u, appendCallCount);
+
+    bcsSplit->events.releaseResources();
+}
+
+HWTEST_F(InOrderCmdListTests, givenMainCmdListCounterSignalFlushFailureWhenAppendingImmediateSplitCallThenErrorIsReturnedAfterSubCopies) {
+    auto mainCmdList = createImmCmdListImpl<FamilyType::gfxCoreFamily, FailingCounterSignalCmdList<FamilyType::gfxCoreFamily>>(false);
+    mainCmdList->setCmdListContext(context->toHandle());
+    auto subCmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+
+    auto bcsSplit = static_cast<Device *>(device)->bcsSplit.get();
+    VariableBackup<std::vector<L0::CommandList *>> cmdListsBackup(&bcsSplit->cmdLists, std::vector<L0::CommandList *>{subCmdList.get()});
+
+    uint32_t appendCallCount = 0;
+    BcsSplit::AppendCallFuncT<FamilyType::gfxCoreFamily> appendCall = [&](L0::CommandListCoreFamily<FamilyType::gfxCoreFamily> *, const BcsSplitParams::CopyParams &, size_t, ze_event_handle_t, uint64_t) {
+        appendCallCount++;
+        return ZE_RESULT_SUCCESS;
+    };
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, bcsSplit->appendImmediateSplitCall<FamilyType::gfxCoreFamily>(mainCmdList.get(), BcsSplitParams::MemCopy{}, MemoryConstants::pageSize, nullptr, 0, nullptr,
+                                                                                                         false, true, NEO::TransferDirection::localToLocal, 0, appendCall));
+    EXPECT_EQ(1u, appendCallCount);
+
+    bcsSplit->events.releaseResources();
 }
 
 } // namespace ult

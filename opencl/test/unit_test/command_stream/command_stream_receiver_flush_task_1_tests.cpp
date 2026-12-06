@@ -218,7 +218,7 @@ HWTEST_F(CommandStreamReceiverFlushTaskTests, givenCsrInBatchingModeAndMidThread
                       dispatchFlags,
                       *mockDevice);
 
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCommandBuffers().peekHead();
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCommandBuffers().front().get();
     auto sipAllocation = SipKernel::getSipKernel(*mockDevice, nullptr).getSipAllocation();
     bool found = false;
     for (auto allocation : cmdBuffer->surfaces) {
@@ -567,7 +567,6 @@ HWTEST_F(CommandStreamReceiverFlushTaskTests, WhenFlushingTaskThenStateBaseAddre
 HWTEST2_F(CommandStreamReceiverFlushTaskTests, WhenFlushingTaskThenStateBaseAddressProgrammingShouldMatchTracking, IsGen12LP) {
     typedef typename FamilyType::STATE_BASE_ADDRESS STATE_BASE_ADDRESS;
     auto gmmHelper = pDevice->getGmmHelper();
-    auto stateHeapMocs = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER);
     auto l3CacheOnMocs = gmmHelper->getL3EnabledMOCS();
     auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
     flushTask(commandStreamReceiver);
@@ -588,7 +587,7 @@ HWTEST2_F(CommandStreamReceiverFlushTaskTests, WhenFlushingTaskThenStateBaseAddr
     EXPECT_EQ(ssh.getCpuBase(), reinterpret_cast<void *>(cmd.getSurfaceStateBaseAddress()));
 
     EXPECT_EQ(l3CacheOnMocs, cmd.getStatelessDataPortAccessMemoryObjectControlState());
-    EXPECT_EQ(stateHeapMocs, cmd.getInstructionMemoryObjectControlState());
+    EXPECT_EQ(l3CacheOnMocs, cmd.getInstructionMemoryObjectControlState());
 }
 
 SBA_HWTEST_F(CommandStreamReceiverFlushTaskTests, givenDebugVariableSetWhenProgrammingSbaThenSetStatelessMocsEncryptionBit) {
@@ -636,6 +635,9 @@ SBA_HWTEST_F(CommandStreamReceiverFlushTaskTests, givenStateBaseAddressWhenItIsR
 
 SBA_HWTEST_F(CommandStreamReceiverFlushTaskTests, givenNotApplicableL3ConfigWhenFlushingTaskThenDontReloadSba) {
     using STATE_BASE_ADDRESS = typename FamilyType::STATE_BASE_ADDRESS;
+    if (!isStateBaseAddressProgrammingEnabled<FamilyType>()) {
+        GTEST_SKIP();
+    }
     auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
 
     {
@@ -662,6 +664,9 @@ SBA_HWTEST_F(CommandStreamReceiverFlushTaskTests, givenNotApplicableL3ConfigWhen
 
 SBA_HWTEST_F(CommandStreamReceiverFlushTaskTests, givenNotApplicableGrfConfigWhenFlushingTaskThenDontReloadSba) {
     using STATE_BASE_ADDRESS = typename FamilyType::STATE_BASE_ADDRESS;
+    if (!isStateBaseAddressProgrammingEnabled<FamilyType>()) {
+        GTEST_SKIP();
+    }
     auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
 
     {
@@ -805,7 +810,8 @@ HWTEST2_F(CommandStreamReceiverFlushTaskTests, givenSshHeapChangeWhenFlushTaskIs
     auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
     configureCSRtoNonDirtyState<FamilyType>(false);
 
-    ssh.replaceBuffer(nullptr, 0);
+    std::vector<uint8_t> newSshBuffer(2 * MemoryConstants::pageSize);
+    ssh.replaceBuffer(newSshBuffer.data(), newSshBuffer.size());
     flushTask(commandStreamReceiver);
 
     parseCommands<FamilyType>(commandStreamReceiver.commandStream, 0);
@@ -1079,7 +1085,7 @@ HWTEST_F(CommandStreamReceiverCQFlushTaskTests, WhenGettingCsThenReturnCsWithEno
     EXPECT_GE(commandStream.getAvailableSpace(), sizeRequested);
     commandStream.getSpace(sizeRequested - sizeCQReserves);
 
-    MockGraphicsAllocation allocation((void *)MemoryConstants::pageSize64k, 1);
+    MockGraphicsAllocation allocation((void *)MemoryConstants::pageSize64k, sizeof(typename FamilyType::RENDER_SURFACE_STATE));
     IndirectHeap linear(&allocation);
 
     auto blocking = true;

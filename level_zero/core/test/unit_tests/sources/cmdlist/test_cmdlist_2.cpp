@@ -12,6 +12,7 @@
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
 #include "shared/test/common/helpers/test_traits.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/hw_test.h"
@@ -23,6 +24,7 @@
 #include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
 #include "level_zero/core/source/image/image_hw.h"
 #include "level_zero/core/test/unit_tests/fixtures/cmdlist_fixture.h"
+#include "level_zero/core/test/unit_tests/mocks/mock_builtin_functions_lib_impl.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_cmdlist.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_cmdqueue.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_image.h"
@@ -34,6 +36,20 @@ using namespace NEO;
 namespace L0 {
 
 namespace ult {
+
+static NEO::MockGraphicsAllocation createHostMockAllocation(L0::Device *device, size_t size) {
+    auto ptr = reinterpret_cast<void *>(0x1234);
+    auto canonizedGpuAddress = device->getNEODevice()->getGmmHelper()->canonize(castToUint64(ptr));
+    return NEO::MockGraphicsAllocation(0,
+                                       1u /*num gmms*/,
+                                       AllocationType::internalHostMemory,
+                                       ptr,
+                                       size,
+                                       0u,
+                                       MemoryPool::system4KBPages,
+                                       MemoryManager::maxOsContextCount,
+                                       canonizedGpuAddress);
+}
 
 struct CommandListAppend : Test<CommandListFixture> {
     CmdListMemoryCopyParams copyParams = {};
@@ -79,7 +95,7 @@ class MockCommandListHw : public WhiteBox<::L0::CommandListCoreFamily<gfxCoreFam
                                              L0::Event *signalEvent,
                                              CmdListKernelLaunchParams &launchParams) override {
         appendMemoryCopyKernelWithGACalledTimes++;
-        appendMemoryCopyKernelWithGACalls.push_back({dstOffset, srcOffset, size, builtInMode});
+        appendMemoryCopyKernelWithGACalls.push_back({dstOffset, srcOffset, size, builtInMode, dstPtr, srcPtr});
         if (builtInMode.bufferMode == NEO::BuiltIn::AddressingMode::BufferMode::stateless) {
             appendMemoryCopyKernelWithGAStatelessCalledTimes++;
         }
@@ -221,6 +237,8 @@ class MockCommandListHw : public WhiteBox<::L0::CommandListCoreFamily<gfxCoreFam
         uint64_t srcOffset = 0;
         uint64_t size = 0;
         NEO::BuiltIn::AddressingMode builtInMode;
+        uintptr_t dstPtr = 0;
+        uintptr_t srcPtr = 0;
     };
     std::vector<CopyKernelWithGACall> appendMemoryCopyKernelWithGACalls;
     std::vector<NEO::BuiltIn::AddressingMode> appendMemoryCopyKernel2dBuiltInModes;
@@ -553,27 +571,8 @@ HWTEST_F(CommandListCreateTests, givenCommandListWhenPageFaultCopyCalledThenappe
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = (sizeof(uint32_t) * 4);
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
 
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGACalledTimes, 1u);
@@ -587,27 +586,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhenPageFaultCopyCalledWithCopyEngin
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = (sizeof(uint32_t) * 4);
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyBlitCalledTimes, 1u);
 }
@@ -619,27 +599,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhenPageFaultCopyCalledThenappendPag
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = ((sizeof(uint32_t) * 4) + 1);
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGACalledTimes, 2u);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGAStatelessCalledTimes, device->getNEODevice()->getCompilerProductHelper().isForceToStatelessRequired() ? 2u : 0u);
@@ -652,27 +613,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhenPageFaultCopyCalledAndErrorOnMid
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList(true);
     size_t size = ((sizeof(uint32_t) * 4) + 1);
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGACalledTimes, 1u);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGAStatelessCalledTimes, device->getNEODevice()->getCompilerProductHelper().isForceToStatelessRequired() ? 1u : 0u);
@@ -682,27 +624,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhenPageFaultCopyCalledWithCopyEngin
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = ((sizeof(uint32_t) * 4) + 1);
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyBlitCalledTimes, 1u);
 }
@@ -711,27 +634,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhenPageFaultCopyCalledWithCopyEngin
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList(true);
     size_t size = ((sizeof(uint32_t) * 4) + 1);
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyBlitCalledTimes, 1u);
 }
@@ -740,27 +644,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhen4GBytePageFaultCopyCalledThenPag
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = 0x100000000;
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGACalledTimes, 1u);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGAStatelessCalledTimes, 1u);
@@ -770,27 +655,8 @@ HWTEST_F(CommandListAppend, givenCommandListWhen4GBytePageFaultCopyCalledThenPag
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     size_t size = 0x100000001;
     cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     cmdList.appendPageFaultCopy(&mockAllocationDst, &mockAllocationSrc, size, false, 0);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGACalledTimes, 2u);
     EXPECT_EQ(cmdList.appendMemoryCopyKernelWithGAStatelessCalledTimes, 2u);
@@ -1559,6 +1425,36 @@ HWTEST_F(CommandListAppend, givenCopyCommandListWhen2DArrayImageCopyRegionThenAp
     EXPECT_EQ(cmdList.appendCopyImageDstSize, expectedCopyImageDstSize);
 }
 
+HWTEST_F(CommandListAppend, givenCopyCommandListWhenArrayImageCopyRegionWithoutRegionsThenEveryArraySliceIsCopied) {
+    for (const auto imageType : {ZE_IMAGE_TYPE_1DARRAY, ZE_IMAGE_TYPE_2DARRAY}) {
+        MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
+        cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
+        const bool is1dArray = imageType == ZE_IMAGE_TYPE_1DARRAY;
+        ze_image_desc_t zeDesc = {ZE_STRUCTURE_TYPE_IMAGE_DESC,
+                                  nullptr,
+                                  0,
+                                  imageType,
+                                  {ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8, ZE_IMAGE_FORMAT_TYPE_UINT,
+                                   ZE_IMAGE_FORMAT_SWIZZLE_R, ZE_IMAGE_FORMAT_SWIZZLE_G,
+                                   ZE_IMAGE_FORMAT_SWIZZLE_B, ZE_IMAGE_FORMAT_SWIZZLE_A},
+                                  20,
+                                  is1dArray ? 1u : 30u,
+                                  1,
+                                  is1dArray ? 4u : 2u,
+                                  0};
+        auto imageHWSrc = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+        auto imageHWDst = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+        imageHWSrc->initialize(device, &zeDesc);
+        imageHWDst->initialize(device, &zeDesc);
+
+        EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(imageHWDst->toHandle(), imageHWSrc->toHandle(), nullptr, nullptr, nullptr, 0, nullptr, copyParams));
+
+        const Vec3<size_t> expectedRegionCopySize = is1dArray ? Vec3<size_t>{zeDesc.width, zeDesc.arraylevels, 1u}
+                                                              : Vec3<size_t>{zeDesc.width, zeDesc.height, zeDesc.arraylevels};
+        EXPECT_EQ(expectedRegionCopySize, cmdList.appendImageRegionCopySize);
+    }
+}
+
 HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyFromImageToMemoryThenBlitImageCopyCalled, ImageSupport) {
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
@@ -1644,6 +1540,149 @@ HWTEST2_F(CommandListAppend, givenComputeCommandListAndEventIsUsedWhenCopyFromIm
     cmdList.appendImageCopyRegion(imageHWDst->toHandle(), imageHWSrc->toHandle(), &dstRegion, &srcRegion, event->toHandle(), 0, nullptr, copyParams);
     EXPECT_EQ(cmdList.appendCopyImageBlitCalledTimes, 0u);
     EXPECT_EQ(event.get(), cmdList.appendKernelEventValue);
+}
+
+struct RecordingImageBuiltInKernelLib : MockBuiltInKernelLibImpl {
+    using MockBuiltInKernelLibImpl::MockBuiltInKernelLibImpl;
+
+    Kernel *getImageFunction(ImageBuiltIn func, const NEO::BuiltIn::AddressingMode &mode) override {
+        requestedImageBuiltIns.push_back(func);
+        return dummyKernel.get();
+    }
+
+    std::vector<ImageBuiltIn> requestedImageBuiltIns;
+};
+
+struct CommandListAppendImage1dBuffer : public CommandListAppend {
+    static constexpr uint32_t imageWidth = 64u;
+    static constexpr uint32_t bytesPerPixel = 4u;
+
+    void SetUp() override {
+        CommandListAppend::SetUp();
+        auto recordingLib = std::make_unique<RecordingImageBuiltInKernelLib>(device, device->getNEODevice()->getBuiltIns());
+        builtInsLib = recordingLib.get();
+        builtInsBackup = std::make_unique<NonCopyableVariableBackup<std::unique_ptr<BuiltInKernelLib>>>(&device->builtins, std::move(recordingLib));
+    }
+
+    void TearDown() override {
+        images.clear();
+        for (auto ptr : usmAllocations) {
+            context->freeMem(ptr);
+        }
+        builtInsBackup.reset();
+        CommandListAppend::TearDown();
+    }
+
+    template <typename FamilyType>
+    L0::Image *createImage(ze_image_type_t type) {
+        ze_image_pitched_exp_desc_t pitchedDesc = {};
+        pitchedDesc.stype = ZE_STRUCTURE_TYPE_PITCHED_IMAGE_EXP_DESC;
+
+        ze_image_desc_t desc = {ZE_STRUCTURE_TYPE_IMAGE_DESC,
+                                nullptr,
+                                ZE_IMAGE_FLAG_KERNEL_WRITE,
+                                type,
+                                {ZE_IMAGE_FORMAT_LAYOUT_32, ZE_IMAGE_FORMAT_TYPE_UINT,
+                                 ZE_IMAGE_FORMAT_SWIZZLE_R, ZE_IMAGE_FORMAT_SWIZZLE_G,
+                                 ZE_IMAGE_FORMAT_SWIZZLE_B, ZE_IMAGE_FORMAT_SWIZZLE_A},
+                                imageWidth,
+                                1,
+                                1,
+                                0,
+                                0};
+
+        if (type == ZE_IMAGE_TYPE_BUFFER) {
+            desc.width = imageWidth * bytesPerPixel;
+            void *ptr = nullptr;
+            ze_device_mem_alloc_desc_t deviceDesc = {};
+            EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &deviceDesc, imageWidth * bytesPerPixel, 0, &ptr));
+            usmAllocations.push_back(ptr);
+            pitchedDesc.ptr = ptr;
+            desc.pNext = &pitchedDesc;
+        }
+
+        auto image = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+        EXPECT_EQ(ZE_RESULT_SUCCESS, image->initialize(device, &desc));
+        images.push_back(std::move(image));
+        return images.back().get();
+    }
+
+    RecordingImageBuiltInKernelLib *builtInsLib = nullptr;
+    std::unique_ptr<NonCopyableVariableBackup<std::unique_ptr<BuiltInKernelLib>>> builtInsBackup;
+    std::vector<std::unique_ptr<L0::Image>> images;
+    std::vector<void *> usmAllocations;
+};
+
+HWTEST2_F(CommandListAppendImage1dBuffer, givenComputeCommandListWhenCopyingImageRegionWithImage1dBufferThenImage1dBufferCopyBuiltinIsUsed, ImageSupport) {
+    auto mockKernel = static_cast<Mock<::L0::KernelImp> *>(builtInsLib->dummyKernel.get());
+    mockKernel->setArgRedescribedImageCallBase = false;
+
+    MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+
+    auto bufferImageA = createImage<FamilyType>(ZE_IMAGE_TYPE_BUFFER);
+    auto bufferImageB = createImage<FamilyType>(ZE_IMAGE_TYPE_BUFFER);
+    auto image1d = createImage<FamilyType>(ZE_IMAGE_TYPE_1D);
+
+    ze_image_region_t region = {0, 0, 0, imageWidth, 1, 1};
+    auto &requestedImageBuiltIns = builtInsLib->requestedImageBuiltIns;
+
+    requestedImageBuiltIns.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(bufferImageB->toHandle(), bufferImageA->toHandle(), &region, &region, nullptr, 0, nullptr, copyParams));
+    ASSERT_EQ(1u, requestedImageBuiltIns.size());
+    EXPECT_EQ(ImageBuiltIn::copyImage1dBufferToImage1dBuffer, requestedImageBuiltIns[0]);
+
+    requestedImageBuiltIns.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(image1d->toHandle(), bufferImageA->toHandle(), &region, &region, nullptr, 0, nullptr, copyParams));
+    ASSERT_EQ(1u, requestedImageBuiltIns.size());
+    EXPECT_EQ(ImageBuiltIn::copyImage1dBufferToImage3d, requestedImageBuiltIns[0]);
+
+    requestedImageBuiltIns.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(bufferImageA->toHandle(), image1d->toHandle(), &region, &region, nullptr, 0, nullptr, copyParams));
+    ASSERT_EQ(1u, requestedImageBuiltIns.size());
+    EXPECT_EQ(ImageBuiltIn::copyImage3dToImage1dBuffer, requestedImageBuiltIns[0]);
+
+    requestedImageBuiltIns.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(image1d->toHandle(), image1d->toHandle(), &region, &region, nullptr, 0, nullptr, copyParams));
+    ASSERT_EQ(1u, requestedImageBuiltIns.size());
+    EXPECT_EQ(ImageBuiltIn::copyImageRegion, requestedImageBuiltIns[0]);
+}
+
+HWTEST2_F(CommandListAppendImage1dBuffer, givenComputeCommandListWhenCopyingImage1dBufferFromAndToMemoryThenLinearMemoryCopyIsUsedInsteadOfImageBuiltin, ImageSupport) {
+    MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+    cmdList.returnBaseAllocationStruct = true;
+
+    auto bufferImage = createImage<FamilyType>(ZE_IMAGE_TYPE_BUFFER);
+    const auto imageAddress = bufferImage->getAllocation()->getGpuAddress() + bufferImage->getImageInfo().offset;
+
+    constexpr uint32_t originX = 8u;
+    constexpr uint32_t copyWidth = 32u;
+    ze_image_region_t region = {originX, 0, 0, copyWidth, 1, 1};
+    uint32_t hostData[imageWidth] = {};
+    auto &requestedImageBuiltIns = builtInsLib->requestedImageBuiltIns;
+    auto &copyCalls = cmdList.appendMemoryCopyKernelWithGACalls;
+    auto copiedBytes = [&copyCalls]() {
+        uint64_t bytes = 0u;
+        for (const auto &call : copyCalls) {
+            bytes += call.size;
+        }
+        return bytes;
+    };
+
+    requestedImageBuiltIns.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyFromMemory(bufferImage->toHandle(), hostData, &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_TRUE(requestedImageBuiltIns.empty());
+    ASSERT_FALSE(copyCalls.empty());
+    EXPECT_EQ(copyWidth * bytesPerPixel, copiedBytes());
+    EXPECT_EQ(imageAddress + originX * bytesPerPixel, copyCalls[0].dstPtr + copyCalls[0].dstOffset);
+
+    copyCalls.clear();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyToMemory(hostData, bufferImage->toHandle(), &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_TRUE(requestedImageBuiltIns.empty());
+    ASSERT_FALSE(copyCalls.empty());
+    EXPECT_EQ(copyWidth * bytesPerPixel, copiedBytes());
+    EXPECT_EQ(imageAddress + originX * bytesPerPixel, copyCalls[0].srcPtr + copyCalls[0].srcOffset);
 }
 
 struct IsAtLeastDg2AndSupportsImages {
@@ -1786,27 +1825,8 @@ HWTEST2_F(CommandListCreateTests, givenCopyCommandListWhenCopyRegionWithinMaxBli
     Vec3<size_t> srcSize = {0x1000, 0x100, 1};
     Vec3<size_t> dstSize = {0x100, 0x100, 1};
     auto size = 0x1000;
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     AlignedAllocationData srcAllocationData = {nullptr, mockAllocationSrc.gpuAddress, 0, &mockAllocationSrc, false};
     AlignedAllocationData dstAllocationData = {nullptr, mockAllocationDst.gpuAddress, 0, &mockAllocationDst, false};
     size_t rowPitch = copySize.x;
@@ -1837,27 +1857,8 @@ HWTEST2_F(CommandListCreateTests, givenCopyCommandListWhenCopyRegionWithinMaxBli
     Vec3<size_t> srcSize = {0x1000, 0x100, 1};
     Vec3<size_t> dstSize = {0x100, 0x100, 1};
     auto size = 0x1000;
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     AlignedAllocationData srcAllocationData = {nullptr, mockAllocationSrc.gpuAddress, 0, &mockAllocationSrc, false};
     AlignedAllocationData dstAllocationData = {nullptr, mockAllocationDst.gpuAddress, 0, &mockAllocationDst, false};
     size_t rowPitch = copySize.x;
@@ -1887,27 +1888,8 @@ HWTEST2_F(CommandListCreateTests, givenCopyCommandListWhenCopyRegionGreaterThanM
     Vec3<size_t> srcSize = {2 * BlitterConstants::maxBlitWidth, 2 * BlitterConstants::maxBlitHeight, 1};
     Vec3<size_t> dstSize = srcSize;
     auto size = 0x1000;
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     AlignedAllocationData srcAllocationData = {nullptr, mockAllocationSrc.gpuAddress, 0, &mockAllocationSrc, false};
     AlignedAllocationData dstAllocationData = {nullptr, mockAllocationDst.gpuAddress, 0, &mockAllocationDst, false};
     size_t rowPitch = copySize.x;
@@ -2022,28 +2004,9 @@ HWTEST_F(CommandListAppendMemoryCopyBlit, whenAppendMemoryCopyBlitIsAppendedAndN
     useSize -= sizeof(MI_BATCH_BUFFER_END);
     commandList->getCmdContainer().getCommandStream()->getSpace(useSize);
 
-    auto ptr = reinterpret_cast<void *>(0x1234);
-    auto gmmHelper = device->getNEODevice()->getGmmHelper();
-    auto canonizedGpuAddress = gmmHelper->canonize(castToUint64(ptr));
-    NEO::MockGraphicsAllocation mockAllocationSrc(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationSrc = createHostMockAllocation(device, size);
     void *srcPtr = reinterpret_cast<void *>(mockAllocationSrc.getGpuAddress());
-    NEO::MockGraphicsAllocation mockAllocationDst(0,
-                                                  1u /*num gmms*/,
-                                                  AllocationType::internalHostMemory,
-                                                  ptr,
-                                                  size,
-                                                  0u,
-                                                  MemoryPool::system4KBPages,
-                                                  MemoryManager::maxOsContextCount,
-                                                  canonizedGpuAddress);
+    auto mockAllocationDst = createHostMockAllocation(device, size);
     void *dstPtr = reinterpret_cast<void *>(mockAllocationDst.getGpuAddress());
     CmdListMemoryCopyParams copyParams = {};
     auto result = commandList->appendMemoryCopy(dstPtr,
@@ -2692,7 +2655,7 @@ HWTEST2_F(PrimaryBatchBufferCmdListTest, givenRelaxedOrderingAndRegularCmdListAn
     ASSERT_NE(nullptr, immCommandList);
     auto whiteBoxCmdList = CommandList::whiteboxCast(immCommandList.get());
     whiteBoxCmdList->enableInOrderExecution();
-    uint64_t *hostAddress = ptrOffset(whiteBoxCmdList->inOrderExecInfo->getBaseHostAddress(), whiteBoxCmdList->inOrderExecInfo->getAllocationOffset());
+    uint64_t *hostAddress = ptrOffset(whiteBoxCmdList->inOrderExecInfo->getBaseHostAddress(0), whiteBoxCmdList->inOrderExecInfo->getAllocationOffset());
     for (uint32_t i = 0; i < whiteBoxCmdList->inOrderExecInfo->getNumHostPartitionsToWait(); i++) {
         *hostAddress = std::numeric_limits<uint64_t>::max();
         hostAddress = ptrOffset(hostAddress, device->getL0GfxCoreHelper().getImmediateWritePostSyncOffset());
@@ -3405,6 +3368,131 @@ HWTEST2_F(CommandListCreateTests, givenImmediateCopyCommandListWhenEstimatingIma
     EXPECT_LT(estimatedSizeSmall, estimatedSize);
 }
 
+HWTEST2_F(CommandListCreateTests, givenImmediateCopyCommandListWhenEstimatingImageCopyBlitSizeFor2dArrayWithoutRegionThenEveryArraySliceIsAccountedFor, IsAtLeastXeCore) {
+    const ze_command_queue_desc_t queueDesc = {};
+
+    neoDevice->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.blitterOperationsSupported = true;
+    ze_result_t returnValue;
+    std::unique_ptr<L0::CommandList> commandList(CommandList::createImmediate(device,
+                                                                              &queueDesc,
+                                                                              false,
+                                                                              NEO::EngineGroupType::copy,
+                                                                              returnValue));
+    ASSERT_NE(nullptr, commandList);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, returnValue);
+
+    auto whiteBoxCmdList = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(commandList.get());
+
+    ze_image_desc_t desc = {};
+    desc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    desc.type = ZE_IMAGE_TYPE_2DARRAY;
+    desc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
+    desc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
+    desc.width = 64;
+    desc.height = 64;
+    desc.depth = 0;
+    desc.arraylevels = 16;
+    desc.format.x = ZE_IMAGE_FORMAT_SWIZZLE_R;
+    desc.format.y = ZE_IMAGE_FORMAT_SWIZZLE_G;
+    desc.format.z = ZE_IMAGE_FORMAT_SWIZZLE_B;
+    desc.format.w = ZE_IMAGE_FORMAT_SWIZZLE_A;
+
+    auto imageHW = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, imageHW->initialize(device, &desc));
+
+    auto &productHelper = neoDevice->getRootDeviceEnvironment().getProductHelper();
+    auto sizePerBlit = sizeof(typename FamilyType::XY_BLOCK_COPY_BLT) + NEO::BlitCommandsHelper<FamilyType>::estimatePostBlitCommandSize(productHelper.isFlushBetweenBlitsRequired());
+
+    ze_image_region_t allSlices = {0, 0, 0, static_cast<uint32_t>(desc.width), desc.height, desc.arraylevels};
+    auto estimatedSizeAllSlices = whiteBoxCmdList->estimateCommandSizeForImageCopyBlit(imageHW->toHandle(), &allSlices);
+    auto estimatedSizeNoRegion = whiteBoxCmdList->estimateCommandSizeForImageCopyBlit(imageHW->toHandle(), nullptr);
+    EXPECT_GE(estimatedSizeNoRegion, commonImmediateCommandSize + desc.arraylevels * sizePerBlit);
+    EXPECT_EQ(estimatedSizeAllSlices, estimatedSizeNoRegion);
+}
+
+HWTEST2_F(CommandListCreateTests, givenImmediateCopyCommandListWhenEstimatingImageCopyBlitSizeFor1dArrayThenEveryArrayLayerIsAccountedFor, IsAtLeastXeCore) {
+    const ze_command_queue_desc_t queueDesc = {};
+
+    neoDevice->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.blitterOperationsSupported = true;
+    ze_result_t returnValue;
+    std::unique_ptr<L0::CommandList> commandList(CommandList::createImmediate(device,
+                                                                              &queueDesc,
+                                                                              false,
+                                                                              NEO::EngineGroupType::copy,
+                                                                              returnValue));
+    ASSERT_NE(nullptr, commandList);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, returnValue);
+
+    auto whiteBoxCmdList = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(commandList.get());
+
+    ze_image_desc_t desc = {};
+    desc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    desc.type = ZE_IMAGE_TYPE_1DARRAY;
+    desc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
+    desc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
+    desc.width = 64;
+    desc.height = 1;
+    desc.depth = 1;
+    desc.arraylevels = 16;
+    desc.format.x = ZE_IMAGE_FORMAT_SWIZZLE_R;
+    desc.format.y = ZE_IMAGE_FORMAT_SWIZZLE_G;
+    desc.format.z = ZE_IMAGE_FORMAT_SWIZZLE_B;
+    desc.format.w = ZE_IMAGE_FORMAT_SWIZZLE_A;
+
+    auto imageHW = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, imageHW->initialize(device, &desc));
+
+    const auto minimalEstimate = commonImmediateCommandSize + desc.arraylevels * sizeof(typename FamilyType::XY_BLOCK_COPY_BLT);
+
+    ze_image_region_t allLayers = {0, 0, 0, static_cast<uint32_t>(desc.width), desc.arraylevels, 1};
+    auto estimatedSizeAllLayers = whiteBoxCmdList->estimateCommandSizeForImageCopyBlit(imageHW->toHandle(), &allLayers);
+    auto estimatedSizeNoRegion = whiteBoxCmdList->estimateCommandSizeForImageCopyBlit(imageHW->toHandle(), nullptr);
+    EXPECT_GE(estimatedSizeAllLayers, minimalEstimate);
+    EXPECT_EQ(estimatedSizeAllLayers, estimatedSizeNoRegion);
+}
+
+HWTEST2_F(CommandListCreateTests, givenImmediateCopyCommandListWhenEstimatingCopyFrom2dImageTo1dArrayWithoutRegionThenEveryDestinationArrayLayerIsAccountedFor, IsAtLeastXeCore) {
+    const ze_command_queue_desc_t queueDesc = {};
+
+    neoDevice->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.blitterOperationsSupported = true;
+    ze_result_t returnValue;
+    std::unique_ptr<L0::CommandList> commandList(CommandList::createImmediate(device,
+                                                                              &queueDesc,
+                                                                              false,
+                                                                              NEO::EngineGroupType::copy,
+                                                                              returnValue));
+    ASSERT_NE(nullptr, commandList);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, returnValue);
+
+    auto whiteBoxCmdList = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(commandList.get());
+
+    constexpr uint32_t width = 64;
+    constexpr uint32_t layers = 16;
+    ze_image_desc_t srcDesc = {};
+    srcDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    srcDesc.type = ZE_IMAGE_TYPE_2D;
+    srcDesc.format = {ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8, ZE_IMAGE_FORMAT_TYPE_UINT,
+                      ZE_IMAGE_FORMAT_SWIZZLE_R, ZE_IMAGE_FORMAT_SWIZZLE_G, ZE_IMAGE_FORMAT_SWIZZLE_B, ZE_IMAGE_FORMAT_SWIZZLE_A};
+    srcDesc.width = width;
+    srcDesc.height = layers;
+    srcDesc.depth = 1;
+
+    ze_image_desc_t dstDesc = srcDesc;
+    dstDesc.type = ZE_IMAGE_TYPE_1DARRAY;
+    dstDesc.height = 1;
+    dstDesc.arraylevels = layers;
+
+    auto srcImage = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, srcImage->initialize(device, &srcDesc));
+    auto dstImage = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, dstImage->initialize(device, &dstDesc));
+
+    const auto minimalEstimate = commonImmediateCommandSize + layers * sizeof(typename FamilyType::XY_BLOCK_COPY_BLT);
+
+    EXPECT_GE(whiteBoxCmdList->estimateCommandSizeForImageToImageCopyBlit(dstImage->toHandle(), srcImage->toHandle(), nullptr, nullptr), minimalEstimate);
+    EXPECT_GE(whiteBoxCmdList->estimateCommandSizeForImageToImageCopyBlit(srcImage->toHandle(), dstImage->toHandle(), nullptr, nullptr), minimalEstimate);
+}
+
 HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyFromMemoryToImage1dBufferThenImageBlitCalledWithLinearCopy, ImageSupport) {
     MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
@@ -3416,6 +3504,7 @@ HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyFromMemoryToImage1dBuff
     auto imageHW = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
     imageHW->initialize(device, &zeDesc);
     imageHW->imgInfo.imgDesc.imageType = NEO::ImageType::image1DBuffer;
+    imageHW->imgInfo.imgDesc.imageWidth = 4;
 
     ze_image_region_t dstRegion = {0, 0, 0, 4, 1, 1};
     cmdList.appendImageCopyFromMemory(imageHW->toHandle(), srcPtr, &dstRegion, nullptr, 0, nullptr, copyParams);
@@ -3434,6 +3523,7 @@ HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyFromImage1dBufferToMemo
     auto imageHW = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
     imageHW->initialize(device, &zeDesc);
     imageHW->imgInfo.imgDesc.imageType = NEO::ImageType::image1DBuffer;
+    imageHW->imgInfo.imgDesc.imageWidth = 4;
 
     ze_image_region_t srcRegion = {0, 0, 0, 4, 1, 1};
     cmdList.appendImageCopyToMemory(dstPtr, imageHW->toHandle(), &srcRegion, nullptr, 0, nullptr, copyParams);
@@ -3454,12 +3544,71 @@ HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyBetweenImage1dBuffersTh
     imageHWDst->initialize(device, &zeDesc);
     imageHWSrc->imgInfo.imgDesc.imageType = NEO::ImageType::image1DBuffer;
     imageHWDst->imgInfo.imgDesc.imageType = NEO::ImageType::image1DBuffer;
+    imageHWSrc->imgInfo.imgDesc.imageWidth = 4;
+    imageHWDst->imgInfo.imgDesc.imageWidth = 4;
 
     ze_image_region_t srcRegion = {0, 0, 0, 4, 1, 1};
     ze_image_region_t dstRegion = {0, 0, 0, 4, 1, 1};
     cmdList.appendImageCopyRegion(imageHWDst->toHandle(), imageHWSrc->toHandle(), &dstRegion, &srcRegion, nullptr, 0, nullptr, copyParams);
     EXPECT_GT(cmdList.appendCopyImageBlitCalledTimes, 0u);
     EXPECT_TRUE(cmdList.appendCopyImageBlitIsImageFromBuffer);
+}
+
+HWTEST2_F(CommandListAppendImage1dBuffer, givenRegionOutsideBufferImageOnUserMemoryWhenCopyingMemoryThenInvalidArgumentReturnedAndNothingIsCopied, ImageSupport) {
+    MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u));
+    cmdList.returnBaseAllocationStruct = true;
+    auto image = createImage<FamilyType>(ZE_IMAGE_TYPE_BUFFER);
+
+    void *memory = nullptr;
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, imageWidth * bytesPerPixel, MemoryConstants::cacheLineSize, &memory));
+    usmAllocations.push_back(memory);
+
+    for (const ze_image_region_t region : {ze_image_region_t{imageWidth - 24, 0, 0, 100, 1, 1},
+                                           ze_image_region_t{imageWidth, 0, 0, 1, 1, 1},
+                                           ze_image_region_t{0, 1, 0, 1, 1, 1},
+                                           ze_image_region_t{0, 0, 1, 1, 1, 1},
+                                           ze_image_region_t{0, 0, 0, 1, 2, 1},
+                                           ze_image_region_t{0, 0, 0, 1, 1, 2}}) {
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyFromMemory(image->toHandle(), memory, &region, nullptr, 0, nullptr, copyParams))
+            << region.originX << " " << region.originY << " " << region.originZ << " " << region.width << " " << region.height << " " << region.depth;
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyToMemory(memory, image->toHandle(), &region, nullptr, 0, nullptr, copyParams))
+            << region.originX << " " << region.originY << " " << region.originZ << " " << region.width << " " << region.height << " " << region.depth;
+    }
+    EXPECT_EQ(0u, cmdList.appendMemoryCopyKernelWithGACalledTimes);
+
+    const ze_image_region_t lastTexels = {imageWidth - 16, 0, 0, 16, 1, 1};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyFromMemory(image->toHandle(), memory, &lastTexels, nullptr, 0, nullptr, copyParams));
+    ASSERT_EQ(1u, cmdList.appendMemoryCopyKernelWithGACalls.size());
+    EXPECT_EQ(lastTexels.width * bytesPerPixel, cmdList.appendMemoryCopyKernelWithGACalls[0].size);
+}
+
+HWTEST2_F(CommandListAppendImage1dBuffer, givenRegionOutsideBufferImageOnUserMemoryWhenCopyingBetweenImagesThenInvalidArgumentReturnedAndNothingIsCopied, ImageSupport) {
+    MockCommandListHw<FamilyType::gfxCoreFamily> cmdList;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList.initialize(device, NEO::EngineGroupType::copy, 0u));
+    auto bufferImage = createImage<FamilyType>(ZE_IMAGE_TYPE_BUFFER);
+    auto regularImage = createImage<FamilyType>(ZE_IMAGE_TYPE_1D);
+
+    const ze_image_region_t regularImageRegion = {0, 0, 0, 16, 1, 1};
+    for (const ze_image_region_t bufferImageRegion : {ze_image_region_t{imageWidth - 8, 0, 0, 16, 1, 1},
+                                                      ze_image_region_t{imageWidth, 0, 0, 16, 1, 1},
+                                                      ze_image_region_t{0, 1, 0, 16, 1, 1},
+                                                      ze_image_region_t{0, 0, 1, 16, 1, 1},
+                                                      ze_image_region_t{0, 0, 0, 16, 2, 1},
+                                                      ze_image_region_t{0, 0, 0, 16, 1, 2}}) {
+        const ze_image_region_t matchingRegularImageRegion = {0, 0, 0, bufferImageRegion.width, bufferImageRegion.height, bufferImageRegion.depth};
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyRegion(regularImage->toHandle(), bufferImage->toHandle(), &matchingRegularImageRegion, &bufferImageRegion, nullptr, 0, nullptr, copyParams))
+            << bufferImageRegion.originX << " " << bufferImageRegion.originY << " " << bufferImageRegion.originZ << " " << bufferImageRegion.height << " " << bufferImageRegion.depth;
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyRegion(bufferImage->toHandle(), regularImage->toHandle(), &bufferImageRegion, &matchingRegularImageRegion, nullptr, 0, nullptr, copyParams))
+            << bufferImageRegion.originX << " " << bufferImageRegion.originY << " " << bufferImageRegion.originZ << " " << bufferImageRegion.height << " " << bufferImageRegion.depth;
+    }
+    EXPECT_EQ(0u, cmdList.appendCopyImageBlitCalledTimes);
+
+    const ze_image_region_t lastTexels = {imageWidth - 16, 0, 0, 16, 1, 1};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(regularImage->toHandle(), bufferImage->toHandle(), &regularImageRegion, &lastTexels, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyRegion(bufferImage->toHandle(), regularImage->toHandle(), &lastTexels, &regularImageRegion, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(2u, cmdList.appendCopyImageBlitCalledTimes);
 }
 
 HWTEST2_F(CommandListAppend, givenCopyCommandListWhenCopyBetweenImage1dBufferAndImage1dThenOffsetsAndSizesOfBothImagesAreInBytes, ImageSupport) {

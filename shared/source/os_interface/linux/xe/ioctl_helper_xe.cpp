@@ -472,6 +472,7 @@ inline MemoryRegion createMemoryRegionFromXeMemRegion(const drm_xe_mem_region &x
         .probedSize = xeMemRegion.total_size,
         .unallocatedSize = xeMemRegion.total_size - xeMemRegion.used,
         .cpuVisibleSize = xeMemRegion.cpu_visible_size,
+        .cpuVisibleUsed = xeMemRegion.cpu_visible_used,
         .tilesMask = tilesMask,
     };
 }
@@ -1449,10 +1450,7 @@ int IoctlHelperXe::setContextDebugFlag(uint32_t drmContextId) {
 }
 
 bool IoctlHelperXe::isDebugAttachAvailable() {
-    std::call_once(checkFaultModeVmSupportOnce, [this]() {
-        faultModeVmSupported = isPageFaultSupported();
-    });
-    return faultModeVmSupported;
+    return true;
 }
 
 int IoctlHelperXe::getDrmParamValue(DrmParam drmParam) const {
@@ -1932,10 +1930,15 @@ int IoctlHelperXe::xeVmBind(const VmBindParams &vmBindParams, bool isBind) {
     if (debugManager.flags.VmBindWaitUserFenceTimeout.get() != -1) {
         timeout = debugManager.flags.VmBindWaitUserFenceTimeout.get();
     }
-    return xeWaitUserFence(bind.exec_queue_id, DRM_XE_UFENCE_WAIT_OP_EQ,
-                           sync[0].addr,
-                           sync[0].timeline_value, timeout,
-                           false, NEO::InterruptId::notUsed, nullptr);
+    ret = xeWaitUserFence(bind.exec_queue_id, DRM_XE_UFENCE_WAIT_OP_EQ,
+                          sync[0].addr,
+                          sync[0].timeline_value, timeout,
+                          false, NEO::InterruptId::notUsed, nullptr);
+    if (ret != 0 && !isBind) {
+        XELOG("error: %s user fence wait ret=%d ignored, UNMAP already committed by the ioctl\n", operation, ret);
+        return 0;
+    }
+    return ret;
 }
 
 std::string IoctlHelperXe::getDrmParamString(DrmParam drmParam) const {
@@ -2043,8 +2046,12 @@ inline std::string getDirectoryWithGTFrequencyFiles(int tileId, int gtId) {
     return "/device/tile" + std::to_string(tileId) + "/gt" + std::to_string(gtId) + "/freq0";
 }
 
+inline std::string getDirectoryWithMemFiles(int tileId) {
+    return "/device/tile" + std::to_string(tileId) + "/memory";
+}
+
 inline std::string getDirectoryWithMemFrequencyFiles(int tileId) {
-    return "/device/tile" + std::to_string(tileId) + "/memory/freq0";
+    return getDirectoryWithMemFiles(tileId) + "/freq0";
 }
 
 std::string IoctlHelperXe::getFileForMaxGpuFrequency() const {
@@ -2057,6 +2064,10 @@ std::string IoctlHelperXe::getFileForMaxGpuFrequencyOfSubDevice(int tileId) cons
 
 std::string IoctlHelperXe::getFileForMaxMemoryFrequencyOfSubDevice(int tileId) const {
     return getDirectoryWithMemFrequencyFiles(tileId) + "/max_freq";
+}
+
+std::string IoctlHelperXe::getFileForMaxMemoryBandwidthOfSubDevice(int tileId) const {
+    return getDirectoryWithMemFiles(tileId) + "/max_bw";
 }
 
 void IoctlHelperXe::configureCcsMode(std::vector<std::string> &files, const std::string expectedFilePrefix, uint32_t ccsMode,
@@ -2230,13 +2241,12 @@ void IoctlHelperXe::setOptionalContextProperties(const OsContextLinux &osContext
 }
 
 void IoctlHelperXe::setContextProperties(const OsContextLinux &osContext, uint32_t deviceIndex, void *extProperties, uint32_t &extIndexInOut) {
-    DEBUG_BREAK_IF(osContext.isLowPriority() && osContext.isPartOfContextGroup());
-
     auto &ext = *reinterpret_cast<std::array<drm_xe_ext_set_property, maxContextSetProperties> *>(extProperties);
 
     XELOG(" -> IoctlHelperXe::%s\n", NEO_FUNCTION_NAME);
 
-    if (osContext.isLowPriority()) {
+    const bool isPrimaryOrStandaloneContext = !osContext.isPartOfContextGroup() || isPrimaryContext(osContext, deviceIndex);
+    if (osContext.isLowPriority() && isPrimaryOrStandaloneContext) {
         UNRECOVERABLE_IF(extIndexInOut >= maxContextSetProperties);
         XELOG(" -> low priority ctx, DRM_XE_EXEC_QUEUE_SET_PROPERTY_PRIORITY value = 0\n");
         ext[extIndexInOut].base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY;

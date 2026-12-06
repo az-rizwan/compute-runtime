@@ -16,7 +16,6 @@
 #include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/state_base_address.h"
 #include "shared/source/indirect_heap/indirect_heap.h"
-#include "shared/source/os_interface/product_helper.h"
 
 namespace NEO {
 
@@ -61,7 +60,8 @@ void StateBaseAddressHelper<GfxFamily>::programStateBaseAddress(
         if (args.sbaProperties->surfaceStateBaseAddress.value != StreamProperty64::initValue) {
             args.stateBaseAddressCmd->setBindlessSurfaceStateBaseAddressModifyEnable(true);
             args.stateBaseAddressCmd->setBindlessSurfaceStateBaseAddress(static_cast<uint64_t>(args.sbaProperties->surfaceStateBaseAddress.value));
-            args.stateBaseAddressCmd->setBindlessSurfaceStateSize(static_cast<uint32_t>(args.sbaProperties->surfaceStateSize.value * (MemoryConstants::pageSize / sizeof(RENDER_SURFACE_STATE))));
+            const auto sshSurfaceStateCount = static_cast<uint32_t>(args.sbaProperties->surfaceStateSize.value * (MemoryConstants::pageSize / sizeof(RENDER_SURFACE_STATE)));
+            args.stateBaseAddressCmd->setBindlessSurfaceStateSize(sshSurfaceStateCount - 1);
         }
 
         if (args.sbaProperties->statelessMocs.value != StreamProperty::initValue) {
@@ -96,10 +96,12 @@ void StateBaseAddressHelper<GfxFamily>::programStateBaseAddress(
         args.stateBaseAddressCmd->setInstructionBufferSizeModifyEnable(true);
         args.stateBaseAddressCmd->setInstructionBufferSize(MemoryConstants::sizeOf4GBinPageEntities);
 
-        auto &productHelper = args.gmmHelper->getRootDeviceEnvironment().template getHelper<ProductHelper>();
-        auto resourceUsage = CacheSettingsHelper::getGmmUsageType(AllocationType::internalHeap, debugManager.flags.DisableCachingForHeaps.get(), productHelper, *args.gmmHelper->getHardwareInfo());
-
-        args.stateBaseAddressCmd->setInstructionMemoryObjectControlState(args.gmmHelper->getMOCS(resourceUsage));
+        args.stateBaseAddressCmd->setInstructionMemoryObjectControlState(args.gmmHelper->getHeapMOCS());
+    } else if (args.heaplessModeEnabled) {
+        constexpr uint32_t mocsIndexUsingPageTableCachePolicy = 0u;
+        const auto instructionMocsIndex = debugManager.flags.OverrideHeaplessInstructionMocsIndex.getIfNotDefault(mocsIndexUsingPageTableCachePolicy);
+        args.stateBaseAddressCmd->setInstructionBaseAddressModifyEnable(true);
+        args.stateBaseAddressCmd->setInstructionMemoryObjectControlState(instructionMocsIndex << 1);
     }
 
     if (args.setGeneralStateBaseAddress) {
@@ -117,6 +119,10 @@ void StateBaseAddressHelper<GfxFamily>::programStateBaseAddress(
 
     if (debugManager.flags.OverrideStatelessMocsIndex.get() != -1) {
         args.statelessMocsIndex = debugManager.flags.OverrideStatelessMocsIndex.get();
+    }
+
+    if (args.statelessMocsIndex == CacheSettings::unknownMocs) {
+        args.statelessMocsIndex = unknownStatelessMocsIndex;
     }
 
     args.statelessMocsIndex = args.statelessMocsIndex << 1;

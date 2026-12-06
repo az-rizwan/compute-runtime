@@ -937,7 +937,7 @@ TEST_F(CompilerInterfaceMockedBinaryFilesTest, givenUpdatedSpecConstValuesWhenBu
     auto err = pCompilerInterface->build(*pDevice, inputArgs, translationOutput);
 
     EXPECT_EQ(TranslationErrorCode::success, err);
-} // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks), NEO-14033
+}
 
 TEST_F(CompilerInterfaceTest, GivenRequestForNewFclTranslationCtxWhenDeviceCtxIsNotAvailableThenCreateNewDeviceCtxAndUseItToReturnValidTranslationCtx) {
     auto device = this->pDevice;
@@ -1451,31 +1451,6 @@ TEST_F(CompilerInterfaceTest, givenCompilerInterfaceWhenGetSpecializationConstan
     auto err = pCompilerInterface->getSpecConstantsInfo(*pDevice, inputArgs.src, specConstInfo, IGC::CodeType::spirV);
     EXPECT_EQ(TranslationErrorCode::success, err);
 }
-
-struct UnknownInterfaceCIFMain : MockCIFMain {
-    CIF::InterfaceId_t FindIncompatibleImpl(CIF::InterfaceId_t entryPointInterface, CIF::CompatibilityDataHandle handle) const override {
-        return CIF::UnknownInterface;
-    }
-};
-struct MockCompilerInterfaceWithUnknownInterfaceCIFMain : MockCompilerInterface {
-    bool loadFcl() override {
-        CompilerInterface::loadFcl();
-        fcl.entryPoint.reset(new UnknownInterfaceCIFMain());
-        if (failLoadFcl) {
-            return false;
-        }
-        return true;
-    }
-
-    bool loadIgc() {
-        CompilerInterface::loadIgcBasedCompiler(defaultIgc, Os::igcDllName);
-        defaultIgc.entryPoint.reset(new UnknownInterfaceCIFMain());
-        if (failLoadIgc) {
-            return false;
-        }
-        return true;
-    }
-};
 
 TEST(TranslationOutput, givenNonEmptyPointerAndSizeWhenMakingCopyThenCloneInputData) {
     MockCIFBuffer src;

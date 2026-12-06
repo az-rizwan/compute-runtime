@@ -15,6 +15,7 @@
 #include "shared/source/command_stream/submission_status.h"
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/debugger/debugger_l0.h"
+#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/device/sub_device.h"
 #include "shared/source/execution_environment/execution_environment.h"
 #include "shared/source/execution_environment/root_device_environment.h"
@@ -61,6 +62,7 @@ Device::Device(ExecutionEnvironment *executionEnvironment, const uint32_t rootDe
       constantSurfacePoolAllocator(this),
       commandBufferPoolAllocator(this),
       semaphorePoolAllocator(this),
+      deviceTimestampViewPoolAllocator(this),
       deviceUsmMemAllocPoolFacade(std::make_unique<UsmMemAllocPoolsFacade>()) {
     this->executionEnvironment->incRefInternal();
     this->executionEnvironment->rootDeviceEnvironments[rootDeviceIndex]->setDummyBlitProperties(rootDeviceIndex);
@@ -116,6 +118,7 @@ Device::~Device() {
     internalHeapPoolAllocator.releasePools();
     commandBufferPoolAllocator.releasePools();
     semaphorePoolAllocator.releasePools();
+    deviceTimestampViewPoolAllocator.releasePools();
     executionEnvironment->memoryManager->waitForDeletions();
 
     executionEnvironment->decRefInternal();
@@ -126,13 +129,8 @@ SubDevice *Device::createSubDevice(uint32_t subDeviceIndex) {
 }
 
 bool Device::genericSubDevicesAllowed() {
-    auto deviceMask = executionEnvironment->rootDeviceEnvironments[getRootDeviceIndex()]->deviceAffinityMask.getGenericSubDevicesMask();
     uint32_t subDeviceCount = GfxCoreHelper::getSubDevicesCount(&getHardwareInfo());
-    deviceBitfield = maxNBitValue(subDeviceCount);
-
-    if (!executionEnvironment->rootDeviceEnvironments[getRootDeviceIndex()]->isExposeSingleDeviceMode()) {
-        deviceBitfield &= deviceMask;
-    }
+    deviceBitfield = this->getRootDeviceEnvironment().getRootDeviceBitfield();
 
     numSubDevices = static_cast<uint32_t>(deviceBitfield.count());
     if (numSubDevices == 1 && (executionEnvironment->getDeviceHierarchyMode() != DeviceHierarchyMode::combined || subDeviceCount == 1)) {
@@ -238,8 +236,9 @@ bool Device::initializeCommonResources() {
     }
 
     if (this->isStateSipRequired()) {
-        bool ret = SipKernel::initSipKernel(SipKernel::getSipKernelType(*this), *this);
-        UNRECOVERABLE_IF(!ret);
+        if (!SipKernel::initSipKernel(SipKernel::getSipKernelType(*this), *this)) {
+            return false;
+        }
         const bool isDebugSurfaceRequired = getL0Debugger();
         if (isDebugSurfaceRequired) {
             auto debugSurfaceSize = NEO::SipKernel::getSipKernel(*this, nullptr).getStateSaveAreaSize(this);
@@ -301,11 +300,15 @@ void Device::initUsmReuseLimits() {
 }
 
 bool Device::shouldLimitAllocationsReuse() const {
+    return this->shouldLimitAllocationsReuse(0u);
+}
+
+bool Device::shouldLimitAllocationsReuse(size_t additionalSize) const {
     const bool isIntegratedDevice = getHardwareInfo().capabilityTable.isIntegratedDevice;
     if (isIntegratedDevice) {
-        return getMemoryManager()->shouldLimitAllocationsReuse();
+        return getMemoryManager()->shouldLimitAllocationsReuse(additionalSize);
     }
-    return getMemoryManager()->getUsedLocalMemorySize(getRootDeviceIndex()) >= this->usmReuseInfo.getLimitAllocationsReuseThreshold();
+    return getMemoryManager()->getUsedLocalMemorySize(getRootDeviceIndex()) + additionalSize >= this->getRootDevice()->usmReuseInfo.getLimitAllocationsReuseThreshold();
 }
 
 void Device::cleanupUsmAllocationPool() {
@@ -467,15 +470,17 @@ bool Device::createEngines() {
 
                 auto primaryEngine = *hpCopyEngine;
 
-                auto contextCount = gfxCoreHelper.getContextGroupContextsCount();
-
-                if (getRootDeviceEnvironment().osInterface && getRootDeviceEnvironment().osInterface->getAggregatedProcessCount() > 1) {
-                    const auto numProcesses = getRootDeviceEnvironment().osInterface->getAggregatedProcessCount();
-
-                    contextCount = std::max(contextCount / numProcesses, 2u);
-                }
+                auto contextCount = this->getRootDeviceEnvironment().getContextGroupContextsCountForAggregatedProcesses();
 
                 if (!createSecondaryContexts(primaryEngine, secondaryEnginesForType, contextCount, contextCount)) {
+                    return false;
+                }
+            }
+        }
+
+        for (auto &engine : this->allEngines) {
+            if (engine.osContext->isLowPriority() && engine.osContext->isPartOfContextGroup()) {
+                if (!this->createLowPrioritySecondaryContexts(engine)) {
                     return false;
                 }
             }
@@ -483,6 +488,18 @@ bool Device::createEngines() {
     }
 
     return true;
+}
+
+bool Device::createLowPrioritySecondaryContexts(const EngineControl &primaryEngine) {
+    auto engineType = primaryEngine.getEngineType();
+    auto [secondaryEnginesIt, inserted] = this->lowPrioritySecondaryEngines.try_emplace(engineType);
+    if (!inserted) {
+        return true;
+    }
+    auto &secondaryEnginesForType = secondaryEnginesIt->second;
+
+    constexpr uint32_t highPriorityContextCount = 0;
+    return this->createSecondaryContexts(primaryEngine, secondaryEnginesForType, this->getRootDeviceEnvironment().getContextGroupContextsCountForAggregatedProcesses(), highPriorityContextCount);
 }
 
 bool Device::createSecondaryContexts(const EngineControl &primaryEngine, SecondaryContexts &secondaryEnginesForType, uint32_t contextCount, uint32_t highPriorityContextCount) {
@@ -494,7 +511,8 @@ bool Device::createSecondaryContexts(const EngineControl &primaryEngine, Seconda
     secondaryEnginesForType.assignedContextsCounter = 1;
 
     constexpr uint32_t reservedInternalEngineIndex = 1;
-    if (isInternalEngineFromSecondaryContextEnabled() && regularContextCount > reservedInternalEngineIndex) {
+    const bool isLowPriorityGroup = primaryEngine.osContext->isLowPriority();
+    if (isInternalEngineFromSecondaryContextEnabled() && !isLowPriorityGroup && regularContextCount > reservedInternalEngineIndex) {
         secondaryEnginesForType.internalEngineIndex = reservedInternalEngineIndex;
         secondaryEnginesForType.assignedContextsCounter = reservedInternalEngineIndex + 1;
     }
@@ -503,7 +521,7 @@ bool Device::createSecondaryContexts(const EngineControl &primaryEngine, Seconda
     engineTypeUsage.first = primaryEngine.getEngineType();
     engineTypeUsage.second = primaryEngine.getEngineUsage();
 
-    UNRECOVERABLE_IF(engineTypeUsage.second != EngineUsage::regular && engineTypeUsage.second != EngineUsage::highPriority);
+    UNRECOVERABLE_IF(engineTypeUsage.second != EngineUsage::regular && engineTypeUsage.second != EngineUsage::highPriority && engineTypeUsage.second != EngineUsage::lowPriority);
 
     secondaryEnginesForType.engines.push_back(primaryEngine);
     for (uint32_t i = 1; i < contextCount; i++) {
@@ -511,7 +529,7 @@ bool Device::createSecondaryContexts(const EngineControl &primaryEngine, Seconda
         if (i >= regularContextCount) {
             engineTypeUsage.second = EngineUsage::highPriority;
         }
-        this->createSecondaryEngine(primaryEngine.commandStreamReceiver, engineTypeUsage);
+        this->createSecondaryEngine(primaryEngine.commandStreamReceiver, engineTypeUsage, secondaryEnginesForType);
         if (regularContextCount == 0) {
             this->secondaryCsrs.back()->getOsContext().setExclusivelyHpContext();
         }
@@ -526,8 +544,7 @@ bool Device::createSecondaryContexts(const EngineControl &primaryEngine, Seconda
         auto &reservedEngine = secondaryEnginesForType.engines[secondaryEnginesForType.internalEngineIndex];
         reservedEngine.osContext->setReservedForInternalEngine(true);
         if (getRootDeviceEnvironment().isExposeSingleDeviceMode()) {
-            return primaryEngine.commandStreamReceiver->initializeResources(this->getPreemptionMode()) &&
-                   this->initializeSecondaryEngine(reservedEngine);
+            return primaryEngine.commandStreamReceiver->initializeResources(this->getPreemptionMode());
         }
     }
     return true;
@@ -598,7 +615,8 @@ bool Device::createEngine(EngineTypeUsage engineTypeUsage) {
         primaryEngineTypeAllowed &= (static_cast<uint32_t>(debugManager.flags.SecondaryContextEngineTypeMask.get()) & (1 << static_cast<uint32_t>(engineType))) != 0;
     }
 
-    const bool isPrimaryEngine = primaryEngineTypeAllowed && (engineUsage == EngineUsage::regular || engineUsage == EngineUsage::highPriority);
+    const bool isLowPriorityPrimaryEngine = engineUsage == EngineUsage::lowPriority && this->getRootDeviceEnvironment().isLowPriorityContextGroupSupported();
+    const bool isPrimaryEngine = primaryEngineTypeAllowed && (engineUsage == EngineUsage::regular || engineUsage == EngineUsage::highPriority || isLowPriorityPrimaryEngine);
     const bool useContextGroup = isPrimaryEngine && gfxCoreHelper.areSecondaryContextsSupported();
 
     UNRECOVERABLE_IF(EngineHelpers::isBcs(engineType) && !hwInfo.capabilityTable.blitterOperationsSupported);
@@ -659,42 +677,47 @@ bool Device::initializeEngines() {
     if (NEO::debugManager.flags.NEO_L0_SYSMAN_NO_CONTEXT_MODE.get()) {
         return true;
     }
-    uint32_t deviceCsrIndex = 0;
+    auto &compilerProductHelper = this->getCompilerProductHelper();
+    auto heaplessModeEnabled = compilerProductHelper.isHeaplessModeEnabled(this->getHardwareInfo());
+
     bool defaultEngineAlreadySet = false;
-    for (auto &engine : allEngines) {
-        bool firstSubmissionDone = false;
-        if (engine.osContext->getIsDefaultEngine() && !defaultEngineAlreadySet) {
-            defaultEngineAlreadySet = true;
-            defaultEngineIndex = deviceCsrIndex;
+    for (auto initializeLowPriorityEngines : {true, false}) {
+        for (uint32_t engineIndex = 0; engineIndex < allEngines.size(); engineIndex++) {
+            auto &engine = allEngines[engineIndex];
+            if (engine.osContext->isLowPriority() != initializeLowPriorityEngines) {
+                continue;
+            }
 
-            if (engine.osContext->isDebuggableContext() ||
-                this->isInitDeviceWithFirstSubmissionSupported(engine.commandStreamReceiver->getType())) {
-                if (SubmissionStatus::success != engine.commandStreamReceiver->initializeDeviceWithFirstSubmission(*this)) {
-                    return false;
+            bool firstSubmissionDone = false;
+            if (engine.osContext->getIsDefaultEngine() && !defaultEngineAlreadySet) {
+                defaultEngineAlreadySet = true;
+                defaultEngineIndex = engineIndex;
+
+                if (engine.osContext->isDebuggableContext() ||
+                    this->isInitDeviceWithFirstSubmissionSupported(engine.commandStreamReceiver->getType())) {
+                    if (SubmissionStatus::success != engine.commandStreamReceiver->initializeDeviceWithFirstSubmission(*this)) {
+                        return false;
+                    }
+                    firstSubmissionDone = true;
                 }
-                firstSubmissionDone = true;
+            }
+
+            bool isHeaplessPrologRequired = engine.osContext->getIsPrimaryEngine() && heaplessModeEnabled;
+            bool initializeDevice = (engine.osContext->isPartOfContextGroup() || isHeaplessPrologRequired) && !firstSubmissionDone;
+
+            if (initializeDevice) {
+                engine.commandStreamReceiver->initializeResources(this->getPreemptionMode());
+
+                if (debugManager.flags.DeferStateInitSubmissionToFirstRegularUsage.get() != 1) {
+                    engine.commandStreamReceiver->initializeDeviceWithFirstSubmission(*this);
+                }
             }
         }
-
-        auto &compilerProductHelper = this->getCompilerProductHelper();
-        auto heaplessModeEnabled = compilerProductHelper.isHeaplessModeEnabled(this->getHardwareInfo());
-
-        bool isHeaplessPrologRequired = engine.osContext->getIsPrimaryEngine() && heaplessModeEnabled;
-        bool initializeDevice = (engine.osContext->isPartOfContextGroup() || isHeaplessPrologRequired) && !firstSubmissionDone;
-
-        if (initializeDevice) {
-            engine.commandStreamReceiver->initializeResources(this->getPreemptionMode());
-
-            if (debugManager.flags.DeferStateInitSubmissionToFirstRegularUsage.get() != 1) {
-                engine.commandStreamReceiver->initializeDeviceWithFirstSubmission(*this);
-            }
-        }
-        deviceCsrIndex++;
     }
     return true;
 }
 
-bool Device::createSecondaryEngine(CommandStreamReceiver *primaryCsr, EngineTypeUsage engineTypeUsage) {
+bool Device::createSecondaryEngine(CommandStreamReceiver *primaryCsr, EngineTypeUsage engineTypeUsage, SecondaryContexts &secondaryEnginesForType) {
     std::unique_ptr<CommandStreamReceiver> commandStreamReceiver = createCommandStreamReceiver();
     if (!commandStreamReceiver) {
         return false;
@@ -712,7 +735,7 @@ bool Device::createSecondaryEngine(CommandStreamReceiver *primaryCsr, EngineType
 
     EngineControl engine{commandStreamReceiver.get(), osContext};
 
-    secondaryEngines[engineTypeUsage.first].engines.push_back(engine);
+    secondaryEnginesForType.engines.push_back(engine);
     secondaryCsrs.push_back(std::move(commandStreamReceiver));
 
     return true;
@@ -727,8 +750,9 @@ EngineControl *Device::getSecondaryEngineCsrWithoutSharedContextPriorityOverride
 }
 
 EngineControl *Device::acquireSecondaryEngineCsr(EngineTypeUsage engineTypeUsage, std::optional<uint32_t> hwPriority, bool sharedContextPriorityOverrideAllowed) {
-    auto secondaryEnginesIt = secondaryEngines.find(engineTypeUsage.first);
-    if (secondaryEnginesIt == secondaryEngines.end()) {
+    auto &secondaryEnginesForUsage = engineTypeUsage.second == EngineUsage::lowPriority ? this->lowPrioritySecondaryEngines : this->secondaryEngines;
+    auto secondaryEnginesIt = secondaryEnginesForUsage.find(engineTypeUsage.first);
+    if (secondaryEnginesIt == secondaryEnginesForUsage.end()) {
         return nullptr;
     }
 
@@ -839,11 +863,15 @@ Debugger *Device::getDebugger() const {
 }
 
 bool Device::areSharedSystemAllocationsAllowed() const {
+    return Device::areSharedSystemAllocationsAllowed(this->getHardwareInfo());
+}
+
+bool Device::areSharedSystemAllocationsAllowed(const HardwareInfo &hwInfo) {
     if ((debugManager.flags.EnableRecoverablePageFaults.get() == 0) || (debugManager.flags.EnableSharedSystemUsmSupport.get() == 0)) {
         return false;
     }
     uint64_t mask = (UnifiedSharedMemoryFlags::access | UnifiedSharedMemoryFlags::atomicAccess | UnifiedSharedMemoryFlags::concurrentAccess | UnifiedSharedMemoryFlags::concurrentAtomicAccess);
-    if (getHardwareInfo().capabilityTable.sharedSystemMemCapabilities & mask) {
+    if (hwInfo.capabilityTable.sharedSystemMemCapabilities & mask) {
         return true;
     }
     return false;
@@ -963,11 +991,12 @@ uint64_t Device::getGlobalMemorySize(uint32_t deviceBitfield) const {
     return globalMemorySize;
 }
 
-uint64_t Device::getUsableMemorySize() const {
+uint64_t Device::getUsableMemorySize(uint64_t recycledMemorySize) const {
     const auto totalMemorySize = getDeviceInfo().globalMemSize;
-    const auto usedMemorySize = getMemoryManager()->isLocalMemorySupported(this->getRootDeviceIndex())
-                                    ? getMemoryManager()->getCurrentUsedLocalMemorySize(this->getRootDeviceIndex(), static_cast<uint32_t>(getDeviceBitfield().to_ulong()))
-                                    : getMemoryManager()->getCurrentUsedSystemSharedMemorySize(this->getRootDeviceIndex());
+    const auto kmdUsedMemorySize = getMemoryManager()->isLocalMemorySupported(this->getRootDeviceIndex())
+                                       ? getMemoryManager()->getCurrentUsedLocalMemorySize(this->getRootDeviceIndex(), static_cast<uint32_t>(getDeviceBitfield().to_ulong()))
+                                       : getMemoryManager()->getCurrentUsedSystemSharedMemorySize(this->getRootDeviceIndex());
+    const auto usedMemorySize = kmdUsedMemorySize - std::min(kmdUsedMemorySize, recycledMemorySize);
 
     if (usedMemorySize > totalMemorySize) {
         return 0;
@@ -998,10 +1027,6 @@ const RootDeviceEnvironment &Device::getRootDeviceEnvironment() const {
 
 RootDeviceEnvironment &Device::getRootDeviceEnvironmentRef() const {
     return *executionEnvironment->rootDeviceEnvironments[getRootDeviceIndex()];
-}
-
-bool Device::isFullRangeSvm() const {
-    return getRootDeviceEnvironment().isFullRangeSvm();
 }
 
 EngineControl &Device::getInternalEngine() {
@@ -1396,6 +1421,18 @@ CompilerInterface *Device::getCompilerInterface() const {
     return executionEnvironment->rootDeviceEnvironments[getRootDeviceIndex()]->getCompilerInterface();
 }
 
+bool Device::isStateSipRequired() const {
+    if (getPreemptionMode() != PreemptionMode::MidThread && getDebugger() == nullptr) {
+        return false;
+    }
+    return getCompilerInterface() != nullptr || SipKernel::selectSipClassType(getGfxCoreHelper()) != SipClassType::builtins;
+}
+
+void Device::releaseDebuggerOfRootDevice() {
+    setDebugger(nullptr);
+    getRootDeviceEnvironmentRef().debugger.reset();
+}
+
 SipExternalLib *Device::getSipExternalLibInterface() const {
     return executionEnvironment->rootDeviceEnvironments[getRootDeviceIndex()]->getSipExternalLibInterface();
 }
@@ -1495,7 +1532,8 @@ EngineControl *SecondaryContexts::selectEngine(EngineUsage usage, std::optional<
 
     std::lock_guard<std::mutex> guard(mutex);
 
-    const bool poolSelectionSupported = (usage == EngineUsage::regular || usage == EngineUsage::highPriority);
+    const bool regularPoolUsage = (usage == EngineUsage::regular || usage == EngineUsage::lowPriority);
+    const bool poolSelectionSupported = (regularPoolUsage || usage == EngineUsage::highPriority);
     const auto &assignedIndices = usage == EngineUsage::highPriority ? hpIndices : npIndices;
 
     std::optional<int32_t> reusableIndex;
@@ -1533,7 +1571,7 @@ EngineControl *SecondaryContexts::selectEngine(EngineUsage usage, std::optional<
             engines[secondaryEngineIndex].osContext->overrideEngineUsage(EngineUsage::highPriority);
         }
 
-    } else if (usage == EngineUsage::regular) {
+    } else if (regularPoolUsage) {
         if (regularEnginesTotal == 0) {
             return nullptr;
         }

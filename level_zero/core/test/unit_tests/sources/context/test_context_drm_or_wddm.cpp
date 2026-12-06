@@ -8,6 +8,7 @@
 #include "shared/source/os_interface/linux/ipc_socket_server.h"
 #include "shared/source/os_interface/linux/sys_calls.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/linux/drm_mock.h"
@@ -16,6 +17,7 @@
 #include "shared/test/common/mocks/mock_driver_model.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
+#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/test.h"
 
@@ -113,7 +115,8 @@ struct IpcImportFdLifetimeFixture : GetMemHandlePtrTestFixture {
         NEO::SysCalls::sysCallsClose = [](int fd) { closeSink->push_back(fd); return 0; };
     }
     auto open(bool opaque = true, void *reserved = nullptr, bool host = false) {
-        return context->getMemHandlePtr(device, 42, NEO::AllocationType::buffer, host, 1234, 0, reserved, false, opaque, 0);
+        NEO::SvmAllocationData importedAllocData(device->getRootDeviceIndex());
+        return context->importMemHandle(device, 42, NEO::AllocationType::buffer, host, 1234, 0, reserved, false, opaque, 0, importedAllocData);
     }
     DebugManagerStateRestore restore;
     VariableBackup<decltype(NEO::SysCalls::sysCallsPidfdOpen)> openBackup{&NEO::SysCalls::sysCallsPidfdOpen};
@@ -1541,6 +1544,87 @@ TEST_F(IsOpaqueHandleSupportedTest, givenDRMDriverAndPidfdOpenSucceedsThenPidfdI
     NEO::SysCalls::sysCallsPidfdOpen = pidfdOpenOrig;
 }
 
+TEST_F(IsOpaqueHandleSupportedTest, givenDRMDriverAndPidfdGetfdBlockedWithEPERMAndSocketFallbackEnabledThenSocketsIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableIpcSocketFallback.set(1);
+    debugManager.flags.ForceIpcSocketFallback.set(0);
+
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPrctl)> prctlBackup{&NEO::SysCalls::sysCallsPrctl, mockPrctl};
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPidfdGetfd)> pidfdGetfdBackup{&NEO::SysCalls::sysCallsPidfdGetfd, [](int, int, unsigned int) -> int {
+                                                                                     errno = EPERM;
+                                                                                     return -1;
+                                                                                 }};
+    VariableBackup<decltype(NEO::SysCalls::pidfdgetfdCalled)> pidfdGetfdCalledBackup{&NEO::SysCalls::pidfdgetfdCalled, 0};
+
+    IpcHandleType handleType;
+    uint8_t result = callIsOpaqueHandleSupported(std::make_unique<NEO::MockDriverModelDRM>(), handleType);
+
+    EXPECT_EQ(OpaqueHandlingType::sockets, result);
+    EXPECT_EQ(IpcHandleType::fdHandle, handleType);
+    EXPECT_EQ(1, NEO::SysCalls::pidfdgetfdCalled);
+}
+
+TEST_F(IsOpaqueHandleSupportedTest, givenDRMDriverAndPidfdGetfdReturnsENOSYSAndSocketFallbackDisabledThenNoneIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableIpcSocketFallback.set(0);
+    debugManager.flags.ForceIpcSocketFallback.set(0);
+
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPrctl)> prctlBackup{&NEO::SysCalls::sysCallsPrctl, mockPrctl};
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPidfdGetfd)> pidfdGetfdBackup{&NEO::SysCalls::sysCallsPidfdGetfd, [](int, int, unsigned int) -> int {
+                                                                                     errno = ENOSYS;
+                                                                                     return -1;
+                                                                                 }};
+
+    IpcHandleType handleType;
+    uint8_t result = callIsOpaqueHandleSupported(std::make_unique<NEO::MockDriverModelDRM>(), handleType);
+
+    EXPECT_EQ(OpaqueHandlingType::none, result);
+    EXPECT_EQ(IpcHandleType::fdHandle, handleType);
+}
+
+TEST_F(IsOpaqueHandleSupportedTest, givenDRMDriverAndPidfdGetfdUnexpectedlySucceedsThenPidfdIsNotSelected) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableIpcSocketFallback.set(1);
+    debugManager.flags.ForceIpcSocketFallback.set(0);
+
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPrctl)> prctlBackup{&NEO::SysCalls::sysCallsPrctl, mockPrctl};
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPidfdGetfd)> pidfdGetfdBackup{&NEO::SysCalls::sysCallsPidfdGetfd, [](int, int, unsigned int) -> int {
+                                                                                     return 0;
+                                                                                 }};
+
+    IpcHandleType handleType;
+    uint8_t result = callIsOpaqueHandleSupported(std::make_unique<NEO::MockDriverModelDRM>(), handleType);
+
+    EXPECT_EQ(OpaqueHandlingType::sockets, result);
+}
+
+TEST_F(IsOpaqueHandleSupportedTest, givenDRMDriverAndPidfdGetfdRejectsInvalidPidfdWithEBADFThenPidfdIsReturnedAndProbeUsesInvalidArguments) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableIpcSocketFallback.set(1);
+    debugManager.flags.ForceIpcSocketFallback.set(0);
+
+    static int probedPidfd = 0;
+    static int probedTargetFd = 0;
+    static unsigned int probedFlags = 1u;
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPrctl)> prctlBackup{&NEO::SysCalls::sysCallsPrctl, mockPrctl};
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPidfdGetfd)> pidfdGetfdBackup{&NEO::SysCalls::sysCallsPidfdGetfd, [](int pidfd, int targetfd, unsigned int flags) -> int {
+                                                                                     probedPidfd = pidfd;
+                                                                                     probedTargetFd = targetfd;
+                                                                                     probedFlags = flags;
+                                                                                     errno = EBADF;
+                                                                                     return -1;
+                                                                                 }};
+
+    IpcHandleType handleType;
+    uint8_t result = callIsOpaqueHandleSupported(std::make_unique<NEO::MockDriverModelDRM>(), handleType);
+
+    EXPECT_EQ(OpaqueHandlingType::pidfd, result);
+    EXPECT_EQ(IpcHandleType::fdHandle, handleType);
+    EXPECT_EQ(-1, probedPidfd);
+    EXPECT_EQ(-1, probedTargetFd);
+    EXPECT_EQ(0u, probedFlags);
+}
+
 TEST_F(GetMemHandlePtrTest, givenProcessIdZeroWhenCallingGetMemHandlePtrThenOpaqueHandlePathIsSkipped) {
     DebugManagerStateRestore restorer;
 
@@ -1888,7 +1972,8 @@ TEST_F(GetMemHandlePtrTest, givenSuccessfulOpaqueImportWhenReservedHandleDataIsP
     ipcData.reservedHandleData[0] = 0xAA; // Make it non-empty
     void *reservedHandleData = static_cast<void *>(ipcData.reservedHandleData);
 
-    auto result = context->getMemHandlePtr(device, handle, NEO::AllocationType::buffer, false, processId, 0, reservedHandleData, false, true, 0u);
+    NEO::SvmAllocationData importedAllocData(device->getRootDeviceIndex());
+    auto result = context->importMemHandle(device, handle, NEO::AllocationType::buffer, false, processId, 0, reservedHandleData, false, true, 0u, importedAllocData);
 
     EXPECT_NE(nullptr, result.second);
     EXPECT_EQ(nullptr, reservedMock->lastReservedHandleData);
@@ -1938,6 +2023,28 @@ TEST_F(GetMemHandlePtrTest, givenValidImportHandleFromReservedDataThenPidfdPathI
     EXPECT_EQ(1, static_cast<int>(NEO::SysCalls::pidfdopenCalled));
     EXPECT_EQ(reservedHandleData, reservedMock->lastReservedHandleData);
     EXPECT_EQ(device->getNEODevice()->getRootDeviceIndex(), reservedMock->lastRootDeviceIndex);
+}
+
+using ContextLockableMemoryForHostMapping = Test<DeviceFixture>;
+TEST_F(ContextLockableMemoryForHostMapping, whenCallingIsLockableMemoryRequiredForHostMappingThenTrueIsReturnedForWddmAndL3FlushAfterPostSyncSupportOtherwise) {
+    auto &rootDeviceEnvironment = *neoDevice->executionEnvironment->rootDeviceEnvironments[neoDevice->getRootDeviceIndex()];
+    RAIIProductHelperFactory<MockProductHelper> raii(rootDeviceEnvironment);
+    rootDeviceEnvironment.osInterface.reset();
+    raii.mockProductHelper->isL3FlushAfterPostSyncSupportedResult = false;
+    EXPECT_FALSE(context->isLockableMemoryRequiredForHostMapping(neoDevice));
+    raii.mockProductHelper->isL3FlushAfterPostSyncSupportedResult = true;
+    EXPECT_TRUE(context->isLockableMemoryRequiredForHostMapping(neoDevice));
+
+    rootDeviceEnvironment.osInterface.reset(new NEO::OSInterface());
+    rootDeviceEnvironment.osInterface->setDriverModel(std::make_unique<NEO::MockDriverModelDRM>());
+    raii.mockProductHelper->isL3FlushAfterPostSyncSupportedResult = false;
+    EXPECT_FALSE(context->isLockableMemoryRequiredForHostMapping(neoDevice));
+    raii.mockProductHelper->isL3FlushAfterPostSyncSupportedResult = true;
+    EXPECT_TRUE(context->isLockableMemoryRequiredForHostMapping(neoDevice));
+
+    rootDeviceEnvironment.osInterface->setDriverModel(std::make_unique<NEO::MockDriverModelWDDM>());
+    raii.mockProductHelper->isL3FlushAfterPostSyncSupportedResult = false;
+    EXPECT_TRUE(context->isLockableMemoryRequiredForHostMapping(neoDevice));
 }
 
 } // namespace ult

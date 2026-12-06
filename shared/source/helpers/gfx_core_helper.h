@@ -145,7 +145,7 @@ class GfxCoreHelper {
     virtual void encodeImageSurfaceState(void *outMemory, const ImageSurfaceStateInputs &inputs) const = 0;
     virtual void applyImageSurfaceStateMipAndMediaBlock(void *outMemory,
                                                         const ImageInfo &imageInfo,
-                                                        Gmm *gmm,
+                                                        const Gmm &gmm,
                                                         uint32_t mipLevel,
                                                         bool isMediaBlockImage,
                                                         const RootDeviceEnvironment &rootDeviceEnvironment) const = 0;
@@ -232,10 +232,7 @@ class GfxCoreHelperHw : public GfxCoreHelper {
 
     size_t getScratchSurfaceStateSize(const RootDeviceEnvironment &rootDeviceEnvironment) const override;
 
-    size_t getSamplerStateSize() const override {
-        using SAMPLER_STATE = typename GfxFamily::SAMPLER_STATE;
-        return sizeof(SAMPLER_STATE);
-    }
+    size_t getSamplerStateSize() const override;
 
     uint32_t getBindlessSurfaceExtendedMessageDescriptorValue(uint32_t surfStateOffset) const override {
         using DataPortBindlessSurfaceExtendedMessageDescriptor = typename GfxFamily::DataPortBindlessSurfaceExtendedMessageDescriptor;
@@ -386,7 +383,7 @@ class GfxCoreHelperHw : public GfxCoreHelper {
     void encodeImageSurfaceState(void *outMemory, const ImageSurfaceStateInputs &inputs) const override;
     void applyImageSurfaceStateMipAndMediaBlock(void *outMemory,
                                                 const ImageInfo &imageInfo,
-                                                Gmm *gmm,
+                                                const Gmm &gmm,
                                                 uint32_t mipLevel,
                                                 bool isMediaBlockImage,
                                                 const RootDeviceEnvironment &rootDeviceEnvironment) const override;
@@ -456,6 +453,7 @@ class GfxCoreHelperHw : public GfxCoreHelper {
   protected:
     aub_stream::EngineType hpCopyEngineType = aub_stream::EngineType::NUM_ENGINES;
     bool secondaryContextsEnabled = false;
+    bool dedicatedHpCopyEngineSupported = false;
 
     static const AuxTranslationMode defaultAuxTranslationMode;
 };

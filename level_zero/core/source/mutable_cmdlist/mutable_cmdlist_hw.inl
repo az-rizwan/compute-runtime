@@ -26,6 +26,7 @@
 #include "level_zero/core/source/mutable_cmdlist/mcl_kernel_ext.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_cmdlist_hw.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_command_walker_hw.h"
+#include "level_zero/core/source/mutable_cmdlist/mutable_kernel_argument.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_kernel_dispatch.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_load_register_imm_hw.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_pipe_control_hw.h"
@@ -66,7 +67,7 @@ MutableKernelGroup *MutableCommandListCoreFamily<gfxCoreFamily>::getKernelGroupF
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-size_t MutableCommandListCoreFamily<gfxCoreFamily>::ensureCmdBufferSpaceForPrefetch() {
+size_t MutableCommandListCoreFamily<gfxCoreFamily>::ensureCmdBufferSpaceForPrefetch(const NEO::GraphicsAllocation &iohAllocation, size_t iohOffset) {
     if (!CommandListCoreFamily<gfxCoreFamily>::kernelMemoryPrefetchEnabled()) {
         return 0;
     }
@@ -75,10 +76,23 @@ size_t MutableCommandListCoreFamily<gfxCoreFamily>::ensureCmdBufferSpaceForPrefe
         return 0;
     }
 
-    auto groupMaxIsaSizeToPrefetch = this->device->getProductHelper().getIsaPrefetchSize(kernelGroup->getMaxIsaSize());
+    auto &rootDeviceEnvironment = this->device->getNEODevice()->getRootDeviceEnvironment();
+    auto &productHelper = this->device->getProductHelper();
 
-    auto expectedSize = NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForMemoryPrefetch(kernelGroup->getMaxAppendIndirectHeapSize(), this->device->getNEODevice()->getRootDeviceEnvironment()) +
-                        NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForMemoryPrefetch(groupMaxIsaSizeToPrefetch, this->device->getNEODevice()->getRootDeviceEnvironment());
+    auto groupMaxIsaSizeToPrefetch = productHelper.getIsaPrefetchSize(kernelGroup->getMaxIsaSize());
+
+    auto expectedSize = NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForMemoryPrefetch(kernelGroup->getMaxAppendIndirectHeapSize(), rootDeviceEnvironment) +
+                        NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForMemoryPrefetch(groupMaxIsaSizeToPrefetch, rootDeviceEnvironment) +
+                        NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForAdditionalMemoryPrefetch(iohAllocation, kernelGroup->getMaxAppendIndirectHeapSize(), iohOffset, rootDeviceEnvironment);
+
+    size_t maxIsaAdditionalPrefetchSize = 0;
+    for (auto &mutableKernel : kernelGroup->getKernelsInGroup()) {
+        auto groupKernel = mutableKernel->getKernel();
+        auto isaSizeToPrefetch = productHelper.getIsaPrefetchSize(groupKernel->getImmutableData()->getIsaSizeWithoutPadding());
+        maxIsaAdditionalPrefetchSize = std::max(maxIsaAdditionalPrefetchSize, NEO::EncodeMemoryPrefetch<GfxFamily>::getSizeForAdditionalMemoryPrefetch(*groupKernel->getIsaAllocation(), isaSizeToPrefetch, groupKernel->getIsaOffsetInParentAllocation(), rootDeviceEnvironment));
+    }
+    expectedSize += maxIsaAdditionalPrefetchSize;
+
     this->commandContainer.getCommandStream()->ensureContinuousSpace(expectedSize);
 
     return expectedSize;
@@ -136,6 +150,24 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::initialize(Device *devi
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
+inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::validateKernelGroupLaunchParams(Kernel *kernel, const ze_group_count_t &threadGroupDimensions) {
+    auto kernelGroup = this->kernelMutations[(nextCommandId - 1)].kernelGroup;
+    if (kernelGroup == nullptr) {
+        return ZE_RESULT_SUCCESS;
+    }
+    for (auto &mutableViewKernel : kernelGroup->getKernelsInGroup()) {
+        if (mutableViewKernel->getKernel() == kernel) {
+            continue;
+        }
+        auto result = this->validateLaunchParams(*mutableViewKernel->getKernel(), CmdListKernelLaunchParams{}, threadGroupDimensions);
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
 inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendLaunchKernel(ze_kernel_handle_t kernelHandle,
                                                                                    const ze_group_count_t &threadGroupDimensions,
                                                                                    ze_event_handle_t hEvent, uint32_t numWaitEvents,
@@ -144,6 +176,12 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendLaunchKern
     MutableAppendEvents mutableEventParams = {};
 
     if (this->nextAppendKernelMutable) {
+        auto result = validateKernelGroupLaunchParams(Kernel::fromHandle(kernelHandle), threadGroupDimensions);
+        if (result != ZE_RESULT_SUCCESS) {
+            clearMutableAppendData();
+            return result;
+        }
+
         if (kernelInstructionMutationEnabled(this->nextMutationFlags) && CommandListCoreFamily<gfxCoreFamily>::kernelMemoryPrefetchEnabled()) {
             this->appendCmdsToPatch.makeCommandView = CommandListCoreFamily<gfxCoreFamily>::isPatchPreambleEnabled();
             launchParams.outListCommands = &this->appendCmdsToPatch;
@@ -212,7 +250,7 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendLaunchKern
                                                                     signalPipeControl);
             NEO::GraphicsAllocation *eventAlloc = signalEventVariableDesc.event->getAllocation(this->device);
             if (eventAlloc) {
-                addToResidencyContainer(eventAlloc, false);
+                addToResidencyContainer(eventAlloc, nullptr);
             }
         }
         if (mutableEventParams.waitEvents) {
@@ -296,7 +334,7 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendLaunchKern
             launchParams.omitAddingKernelArgumentResidency = true;
             auto &residencyContainer = kernel->getArgumentsResidencyContainer();
             for (auto resource : residencyContainer) {
-                addToResidencyContainer(resource, false);
+                addToResidencyContainer(resource, nullptr);
             }
         }
     }
@@ -335,7 +373,7 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendLaunchKern
 
             auto &residencyContainer = mutableCmdlistAppendLaunchParams.currentMutableKernel->getKernelResidencySnapshotContainer();
             for (auto resource : residencyContainer) {
-                addToResidencyContainer(resource, false);
+                addToResidencyContainer(resource, nullptr);
             }
 
             mutableCmdlistAppendLaunchParams.currentMutableKernel->setComputeWalker(this->appendKernelMutableComputeWalker);
@@ -513,11 +551,13 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::close() {
         this->calculateAsyncPatchlistPatchSize();
         this->calculateActiveScratchPatchElemsPatchSize();
         this->calculateTotalNoopSpacePatchSize();
-        if (this->copyOffloadSubCmdList != nullptr) {
-            // when this->updatedCommandList == false, it means it is a first closure, handled by the base class - base class close will call on copyOffloadSubCmdList->close() and this is not needed here
-            if (this->updatedCommandList) {
-                static_cast<MutableCommandListCoreFamily<gfxCoreFamily> *>(this->copyOffloadSubCmdList)->toggleCommandListUpdated();
-                this->copyOffloadSubCmdList->close();
+        // when this->updatedCommandList == false, it means it is a first closure, handled by the base class - base class close will call on copyOffloadSubCmdList->close() and this is not needed here
+        if (this->updatedCommandList) {
+            for (auto copyOffloadSubCmdList : this->copyOffloadSubCmdLists) {
+                if (copyOffloadSubCmdList != nullptr) {
+                    static_cast<MutableCommandListCoreFamily<gfxCoreFamily> *>(copyOffloadSubCmdList)->toggleCommandListUpdated();
+                    copyOffloadSubCmdList->close();
+                }
             }
         }
         this->updatedCommandList = false;
@@ -575,10 +615,10 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::reset() {
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void MutableCommandListCoreFamily<gfxCoreFamily>::switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, Event *newEvent, bool apiRequiredExternalGraphEvent) {
+void MutableCommandListCoreFamily<gfxCoreFamily>::switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, uint32_t inOrderHostCounterSlot, Event *newEvent, bool apiRequiredExternalGraphEvent) {
     newEvent->setApiRequiredGraphExternalEvent(apiRequiredExternalGraphEvent);
     newEvent->setIsSignalledAsGraphInternalEvent(this->getIsGraphInstantiationTarget());
-    newEvent->updateInOrderExecState(CommandList::inOrderExecInfo, inOrderExecBaseSignalValue, inOrderAllocationOffset);
+    newEvent->updateInOrderExecState(CommandList::inOrderExecInfo, inOrderExecBaseSignalValue, inOrderAllocationOffset, inOrderHostCounterSlot);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -596,7 +636,7 @@ void MutableCommandListCoreFamily<gfxCoreFamily>::captureExternalCounterBasedWai
                                                                                    loadRegImmCmdToPatch->pDestination,
                                                                                    static_cast<uint32_t>(loadRegImmCmdToPatch->offset),
                                                                                    MutableLoadRegisterImm::cbEventWaitLoadPatchPreambleCounter,
-                                                                                   this->isCopyOnly(mutableEventParams.copyOffloadActive));
+                                                                                   this->isCopyOnly(mutableEventParams.copyOffloadSubCmdList != nullptr));
         mutableLoadRegisterImmCmds.emplace_back(std::move(loadRegImmPtr));
         auto loadRegImmCmd = (*mutableLoadRegisterImmCmds.rbegin()).get();
         variableLoadRegisterImmList.emplace_back(loadRegImmCmd);
@@ -611,7 +651,7 @@ void MutableCommandListCoreFamily<gfxCoreFamily>::captureExternalCounterBasedWai
                                                                               loadRegImmCmdToPatch2->pDestination,
                                                                               static_cast<uint32_t>(loadRegImmCmdToPatch2->offset),
                                                                               MutableLoadRegisterImm::cbEventWaitLoadPatchPreambleCounter,
-                                                                              this->isCopyOnly(mutableEventParams.copyOffloadActive));
+                                                                              this->isCopyOnly(mutableEventParams.copyOffloadSubCmdList != nullptr));
         mutableLoadRegisterImmCmds.emplace_back(std::move(loadRegImmPtr));
         loadRegImmCmd = (*mutableLoadRegisterImmCmds.rbegin()).get();
         variableLoadRegisterImmList.emplace_back(loadRegImmCmd);
@@ -652,7 +692,7 @@ void MutableCommandListCoreFamily<gfxCoreFamily>::captureCounterBasedWaitEventCo
                                                                                    loadRegImmCmdToPatch->pDestination,
                                                                                    static_cast<uint32_t>(loadRegImmCmdToPatch->offset),
                                                                                    MutableLoadRegisterImm::cbEventWaitLoadCounter,
-                                                                                   this->isCopyOnly(mutableEventParams.copyOffloadActive));
+                                                                                   this->isCopyOnly(mutableEventParams.copyOffloadSubCmdList != nullptr));
         mutableLoadRegisterImmCmds.emplace_back(std::move(loadRegImmPtr));
         auto loadRegImmCmd = (*mutableLoadRegisterImmCmds.rbegin()).get();
         variableLoadRegisterImmList.emplace_back(loadRegImmCmd);
@@ -667,7 +707,7 @@ void MutableCommandListCoreFamily<gfxCoreFamily>::captureCounterBasedWaitEventCo
                                                                               loadRegImmCmdToPatch2->pDestination,
                                                                               static_cast<uint32_t>(loadRegImmCmdToPatch2->offset),
                                                                               MutableLoadRegisterImm::cbEventWaitLoadCounter,
-                                                                              this->isCopyOnly(mutableEventParams.copyOffloadActive));
+                                                                              this->isCopyOnly(mutableEventParams.copyOffloadSubCmdList != nullptr));
         mutableLoadRegisterImmCmds.emplace_back(std::move(loadRegImmPtr));
         loadRegImmCmd = (*mutableLoadRegisterImmCmds.rbegin()).get();
         variableLoadRegisterImmList.emplace_back(loadRegImmCmd);
@@ -800,21 +840,10 @@ void MutableCommandListCoreFamily<gfxCoreFamily>::storeKernelArgumentAndDispatch
         for (const auto &arg : kernelArgs) {
             KernelArgumentVariableDescriptor mutableKernelArgumentDesc = {};
             mutableKernelArgumentDesc.argIndex = argCount;
-            bool captureArgument = false;
-            bool slmArgument = false;
-            bool immediateArgument = arg.type == NEO::ArgDescriptor::argTValue;
-            bool isBufferArg = false;
-            if (arg.type == NEO::ArgDescriptor::argTPointer) {
-                captureArgument = arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrGlobal ||
-                                  arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrConstant ||
-                                  arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrUnknown ||
-                                  arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrLocal;
-
-                slmArgument = arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrLocal;
-                isBufferArg = !slmArgument;
-            }
-            captureArgument |= immediateArgument;
-            if (captureArgument) {
+            if (isMutableKernelArgument(arg)) {
+                const bool immediateArgument = arg.is<NEO::ArgDescriptor::argTValue>();
+                const bool slmArgument = isSlmKernelArgument(arg);
+                const bool isBufferArg = (false == immediateArgument) && (false == slmArgument);
                 Variable *variable = nullptr;
                 InterfaceVariableDescriptor varDesc = {};
 
@@ -1169,10 +1198,10 @@ inline void MutableCommandListCoreFamily<gfxCoreFamily>::processWaitEventVariabl
             }
         }
 
-        mutableWaitEvent.eventVariable->getDesc().copyOffloadActive = mutableEventParams.copyOffloadActive;
-        addToResidencyContainer(eventPoolAlloc, mutableEventParams.copyOffloadActive);
-        addToResidencyContainer(getDeviceCounterAllocForResidency(deviceCounterAlloc), mutableEventParams.copyOffloadActive);
-        addToResidencyContainer(deviceCounterPatchPreambleAlloc, mutableEventParams.copyOffloadActive);
+        mutableWaitEvent.eventVariable->getDesc().copyOffloadSubCmdList = mutableEventParams.copyOffloadSubCmdList;
+        addToResidencyContainer(eventPoolAlloc, mutableEventParams.copyOffloadSubCmdList);
+        addToResidencyContainer(getDeviceCounterAllocForResidency(deviceCounterAlloc), mutableEventParams.copyOffloadSubCmdList);
+        addToResidencyContainer(deviceCounterPatchPreambleAlloc, mutableEventParams.copyOffloadSubCmdList);
 
         auto &variableSemWaitCmdList = mutableWaitEvent.eventVariable->getSemWaitList();
         auto &variableLoadRegImmCmdList = mutableWaitEvent.eventVariable->getLoadRegImmList();
@@ -1314,7 +1343,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemo
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1349,7 +1378,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendImageCopyToMemory
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1383,7 +1412,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(z
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1416,7 +1445,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1485,7 +1514,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyFromCon
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1523,7 +1552,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyRegion(
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1557,7 +1586,7 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendMemoryFill(void *
     }
 
     if (this->nextAppendKernelMutable) {
-        mutableEventParams.copyOffloadActive = memoryCopyParams.copyOffloadStreamRecordingActive;
+        mutableEventParams.copyOffloadSubCmdList = memoryCopyParams.copyOffloadSubCmdList;
         UNRECOVERABLE_IF(!mutableEventParams.waitEvents);
         processWaitEventVariables(numWaitEvents, mutableEventParams);
         clearMutableAppendData();
@@ -1662,15 +1691,15 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendHostFunction(ze_h
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void MutableCommandListCoreFamily<gfxCoreFamily>::ensureCopyOffloadSubCmdList() {
-    if (this->copyOffloadSubCmdList == nullptr) {
+void MutableCommandListCoreFamily<gfxCoreFamily>::ensureCopyOffloadSubCmdList(size_t queueIndex) {
+    if (this->copyOffloadSubCmdLists[queueIndex] == nullptr) {
         ze_result_t returnValue = ZE_RESULT_SUCCESS;
-        this->copyOffloadSubCmdList = MutableCommandList::create(this->device, NEO::EngineGroupType::copy, 0, returnValue, true);
+        this->copyOffloadSubCmdLists[queueIndex] = MutableCommandList::create(this->device, NEO::EngineGroupType::copy, 0, returnValue, true);
         UNRECOVERABLE_IF(returnValue != ZE_RESULT_SUCCESS);
 
-        this->copyOffloadSubCmdList->setupPatchPreambleEnabled(this->patchPreambleEnabled);
+        this->copyOffloadSubCmdLists[queueIndex]->setupPatchPreambleEnabled(this->patchPreambleEnabled);
     }
-    CommandListCoreFamily<gfxCoreFamily>::ensureCopyOffloadSubCmdList();
+    CommandListCoreFamily<gfxCoreFamily>::ensureCopyOffloadSubCmdList(queueIndex);
 }
 
 } // namespace MCL

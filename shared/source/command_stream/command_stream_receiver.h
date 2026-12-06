@@ -80,7 +80,6 @@ class ReleaseHelper;
 class HostFunctionWorker;
 enum class WaitStatus;
 struct AubSubCaptureStatus;
-struct DeferredFreeContext;
 class SharedPoolAllocation;
 
 template <typename TSize, uint32_t packetCount>
@@ -209,6 +208,9 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
     TaskCountType peekLatestSentTaskCount() const { return latestSentTaskCount; }
 
     TaskCountType peekLatestFlushedTaskCount() const { return latestFlushedTaskCount; }
+
+    TaskCountType peekHostObservedCompletedTaskCount() const { return hostObservedCompletedTaskCount; }
+    void updateHostObservedCompletedTaskCount(TaskCountType completedTaskCount);
 
     void enableNTo1SubmissionModel() { this->nTo1SubmissionModelEnabled = true; }
     bool isNTo1SubmissionModelEnabled() const { return this->nTo1SubmissionModelEnabled; }
@@ -452,6 +454,7 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
     }
 
     virtual void stopDirectSubmission(bool blocking, bool needsLock) {}
+    virtual bool isDirectSubmissionRingRunning() const = 0;
     virtual void unregisterDirectSubmissionFromController() {};
     virtual void resetDirectSubmission() {};
 
@@ -568,6 +571,7 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
         return this->numClients.load();
     }
     void registerClient(void *client);
+    void registerClient(void *client, std::atomic<bool> &clientRegistered);
     void unregisterClient(void *client);
 
     void retainQueueOwnership() {
@@ -641,8 +645,6 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
     void preallocateAllocation(AllocationType type, size_t size);
     void preallocateCommandBuffer();
     void preallocateInternalHeap();
-
-    DeferredFreeContext createDeferredFreeContext() const;
 
     bool isInitialized() const {
         return this->resourcesInitialized;
@@ -757,7 +759,13 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
 
     [[nodiscard]] MOCKABLE_VIRTUAL std::unique_lock<MutexType> obtainHostPtrSurfaceCreationLock();
 
-    std::vector<void *> registeredClients;
+    void registerClientImpl(void *client, std::atomic<bool> *clientRegistered);
+
+    struct RegisteredClient {
+        void *client = nullptr;
+        std::atomic<bool> *clientRegistered = nullptr;
+    };
+    std::vector<RegisteredClient> registeredClients;
 
     std::unique_ptr<FlushStampTracker> flushStamp;
     std::unique_ptr<SubmissionAggregator> submissionAggregator;
@@ -827,6 +835,7 @@ class CommandStreamReceiver : NEO::NonCopyableAndNonMovableClass {
     std::atomic<TaskCountType> taskLevel{0};
     std::atomic<TaskCountType> latestSentTaskCount{0};
     std::atomic<TaskCountType> latestFlushedTaskCount{0};
+    std::atomic<TaskCountType> hostObservedCompletedTaskCount{0};
     // taskCount - # of tasks submitted
     std::atomic<TaskCountType> taskCount{0};
     TaskCountType latestTaskCountUpdateOnlyFlushTaskCount = 0;

@@ -10,18 +10,74 @@
 #include "shared/source/helpers/product_config_helper.h"
 #include "shared/source/helpers/string.h"
 
+#include <bit>
 #include <cstring>
 #include <optional>
+#include <string_view>
+#include <tuple>
 
 namespace NEO {
-void searchForBinary(Ar::Ar &archiveData, const ConstStringRef filter, Ar::ArFileEntryHeaderAndData *&matched) {
+namespace {
+struct ArEntryName {
+    ConstStringRef baseName;
+    std::optional<IgcaTarget> igcaTarget;
+};
+
+// ocloc concat names entries with IR <name>.igca_<target>; an invalid target gives std::nullopt.
+ArEntryName splitArEntryName(ConstStringRef entryName) {
+    const std::string_view name(entryName.data(), entryName.size());
+    const std::string_view igcaTargetTag(Ar::SpecialFileNames::igcaTargetTag.data(), Ar::SpecialFileNames::igcaTargetTag.size());
+    const auto igcaTargetTagPosition = name.find(igcaTargetTag);
+    if (std::string_view::npos == igcaTargetTagPosition) {
+        return {entryName, IgcaTarget{}};
+    }
+    const auto igcaTarget = ProductConfigHelper::parseIgcaTarget(name.substr(igcaTargetTagPosition + igcaTargetTag.size()));
+    return {ConstStringRef(entryName.data(), igcaTargetTagPosition), (0u != igcaTarget.target) ? std::optional(igcaTarget) : std::nullopt};
+}
+
+IgcaTarget getEntryIgcaTarget(const Ar::ArFileEntryHeaderAndData &entry) {
+    return splitArEntryName(entry.fileName).igcaTarget.value_or(IgcaTarget{});
+}
+
+bool isMoreSpecific(const IgcaTarget &lhs, const IgcaTarget &rhs) {
+    auto specificity = [](const IgcaTarget &igcaTarget) {
+        return std::tuple(igcaTarget.target, 0u != (igcaTarget.featureSets & IgcaFeatureSet::exact), std::popcount(igcaTarget.featureSets));
+    };
+    return specificity(lhs) > specificity(rhs);
+}
+
+std::optional<IgcaTarget> getDeviceIgcaTarget(const TargetDevice &targetDevice) {
+    IgcaTarget igcaTarget{};
+    if (false == ProductConfigHelper::getIgcaTarget(targetDevice.aotConfig, igcaTarget)) {
+        return std::nullopt;
+    }
+    return igcaTarget;
+}
+
+// IGCA target only filters out incompatible entries and chooses between variants of the first matching entry.
+Ar::ArFileEntryHeaderAndData *searchForBinary(Ar::Ar &archiveData, const ConstStringRef filter, const std::optional<IgcaTarget> &deviceIgcaTarget) {
+    Ar::ArFileEntryHeaderAndData *matched = nullptr;
+    ArEntryName matchedName;
     for (auto &file : archiveData.files) {
-        if (file.fileName.startsWith(filter.str().c_str())) {
+        const auto entryName = splitArEntryName(file.fileName);
+        if (false == entryName.baseName.startsWith(filter)) {
+            continue;
+        }
+        if (false == deviceIgcaTarget.has_value()) {
+            return &file;
+        }
+        if ((false == entryName.igcaTarget.has_value()) || (false == ProductConfigHelper::isIgcaTargetCompatible(*entryName.igcaTarget, *deviceIgcaTarget))) {
+            continue;
+        }
+        if ((nullptr == matched) || ((entryName.baseName == matchedName.baseName) && isMoreSpecific(*entryName.igcaTarget, *matchedName.igcaTarget))) {
             matched = &file;
-            return;
+            matchedName = entryName;
         }
     }
+    return matched;
 }
+} // namespace
+
 template <>
 bool isDeviceBinaryFormat<NEO::DeviceBinaryFormat::archive>(const ArrayRef<const uint8_t> binary) {
     return NEO::Ar::isAr(binary);
@@ -38,11 +94,12 @@ SingleDeviceBinary unpackSingleDeviceBinary<NEO::DeviceBinaryFormat::archive>(co
         return {};
     }
 
-    ConstStringRef filterGenericIrFileName{"generic_ir"};
-    Ar::ArFileEntryHeaderAndData *matchedGenericIr = nullptr;
-    searchForBinary(archiveData, filterGenericIrFileName, matchedGenericIr);
+    const auto deviceIgcaTarget = getDeviceIgcaTarget(requestedTargetDevice);
+
+    auto matchedGenericIr = searchForBinary(archiveData, Ar::SpecialFileNames::genericIr, deviceIgcaTarget);
 
     SingleDeviceBinary binaryForRecompilation{};
+    IgcaTarget binaryForRecompilationIgcaTarget{};
 
     auto tryPlatform = [&](ConstStringRef platformAbbreviation) -> std::optional<SingleDeviceBinary> {
         std::string pointerSize = ((requestedTargetDevice.maxPointerSizeInBytes == 8) ? "64" : "32");
@@ -57,10 +114,10 @@ SingleDeviceBinary unpackSingleDeviceBinary<NEO::DeviceBinaryFormat::archive>(co
         Ar::ArFileEntryHeaderAndData *&matchedPointerSizeAndMajorMinor = matchedFiles[2];
         Ar::ArFileEntryHeaderAndData *&matchedPointerSizeAndPlatform = matchedFiles[3];
 
-        searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndMajorMinorRevision), matchedPointerSizeAndMajorMinorRevision);
-        searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndPlatformAndStepping), matchedPointerSizeAndPlatformAndStepping);
-        searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndMajorMinor), matchedPointerSizeAndMajorMinor);
-        searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndPlatform), matchedPointerSizeAndPlatform);
+        matchedPointerSizeAndMajorMinorRevision = searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndMajorMinorRevision), deviceIgcaTarget);
+        matchedPointerSizeAndPlatformAndStepping = searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndPlatformAndStepping), deviceIgcaTarget);
+        matchedPointerSizeAndMajorMinor = searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndMajorMinor), deviceIgcaTarget);
+        matchedPointerSizeAndPlatform = searchForBinary(archiveData, ConstStringRef(filterPointerSizeAndPlatform), deviceIgcaTarget);
 
         std::string unpackErrors;
         std::string unpackWarnings;
@@ -83,7 +140,8 @@ SingleDeviceBinary unpackSingleDeviceBinary<NEO::DeviceBinaryFormat::archive>(co
                                                                     requestedTargetDevice, irErrors, irWarnings);
                     if (!genericIrResult.intermediateRepresentation.empty()) {
                         unpacked.intermediateRepresentation = genericIrResult.intermediateRepresentation;
-                        unpacked.intermediateRepresentationCodeType = IGC::CodeType::spirV;
+                        unpacked.intermediateRepresentationCodeType = genericIrResult.intermediateRepresentationCodeType;
+                        unpacked.isIntermediateRepresentationFromGenericIr = true;
                     }
                 }
                 unpacked.packedTargetDeviceBinary =
@@ -91,9 +149,14 @@ SingleDeviceBinary unpackSingleDeviceBinary<NEO::DeviceBinaryFormat::archive>(co
                 return unpacked;
             }
 
-            if (binaryForRecompilation.intermediateRepresentation.empty() &&
-                !unpacked.intermediateRepresentation.empty()) {
+            if (unpacked.intermediateRepresentation.empty()) {
+                continue;
+            }
+            const auto igcaTarget = getEntryIgcaTarget(*matchedFile);
+            if (binaryForRecompilation.intermediateRepresentation.empty() ||
+                (deviceIgcaTarget.has_value() && isMoreSpecific(igcaTarget, binaryForRecompilationIgcaTarget))) {
                 binaryForRecompilation = unpacked;
+                binaryForRecompilationIgcaTarget = igcaTarget;
             }
         }
         return std::nullopt;
@@ -116,17 +179,22 @@ SingleDeviceBinary unpackSingleDeviceBinary<NEO::DeviceBinaryFormat::archive>(co
         }
     }
 
-    if (!binaryForRecompilation.intermediateRepresentation.empty()) {
-        return binaryForRecompilation;
-    }
-
-    if (matchedGenericIr) {
+    const bool isGenericIrPreferred = (nullptr != matchedGenericIr) &&
+                                      (binaryForRecompilation.intermediateRepresentation.empty() ||
+                                       (deviceIgcaTarget.has_value() && isMoreSpecific(getEntryIgcaTarget(*matchedGenericIr), binaryForRecompilationIgcaTarget)));
+    if (isGenericIrPreferred) {
         std::string irErrors, irWarnings;
         auto genericIrResult = unpackSingleDeviceBinary(matchedGenericIr->fileData, requestedProductAbbreviation,
                                                         requestedTargetDevice, irErrors, irWarnings);
         if (!genericIrResult.intermediateRepresentation.empty()) {
+            // generic_ir holds only IR, even if its ELF passes the target check, e.g. with ForceCompatibilityMode
+            genericIrResult.deviceBinary = {};
             return genericIrResult;
         }
+    }
+
+    if (!binaryForRecompilation.intermediateRepresentation.empty()) {
+        return binaryForRecompilation;
     }
 
     outErrReason = "Couldn't find matching binary in AR archive";

@@ -6,6 +6,7 @@
  */
 
 #pragma once
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
@@ -100,7 +101,7 @@ class Image : public MemObj {
                                     cl_mem_flags flags, cl_mem_flags_intel flagsIntel, const ClSurfaceFormatInfo *surfaceFormat, ImageInfo &imgInfo, uint32_t cubeFaceIndex, uint32_t baseMipLevel, uint32_t mipCount, bool hasUnifiedMcsSurface,
                                     cl_int *errcodeRet);
 
-    static bool isMultisampleConfigurationSupported(const NEO::Device &device, const ImageInfo &imgInfo,
+    static bool isMultisampleConfigurationSupported(const NEO::Device &device, const ImageInfo &imgInfo, const GraphicsAllocation &imageAllocation,
                                                     const GraphicsAllocation *mcsAllocation, bool hasUnifiedMcsSurface);
 
     static cl_int validate(Context *context,
@@ -354,7 +355,7 @@ class ImageHw : public Image {
     void setImageArg(void *memory, bool setAsMediaBlockImage, uint32_t mipLevel, uint32_t rootDeviceIndex) override;
     void setAuxParamsForMultisamples(RENDER_SURFACE_STATE *surfaceState, uint32_t rootDeviceIndex);
     void appendSurfaceStateParams(RENDER_SURFACE_STATE *surfaceState, uint32_t rootDeviceIndex);
-    void appendSurfaceStateDepthParams(RENDER_SURFACE_STATE *surfaceState, Gmm *gmm);
+    void appendSurfaceStateDepthParams(RENDER_SURFACE_STATE *surfaceState, const Gmm &gmm);
     void appendSurfaceStateExt(void *memory);
     static void adjustDepthLimitations(RENDER_SURFACE_STATE *surfaceState, uint32_t minArrayElement, uint32_t renderTargetViewExtent, uint32_t depth, uint32_t mipCount, bool is3DUavOrRtv);
     static Image *create(Context *context,

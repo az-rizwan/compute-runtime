@@ -45,50 +45,16 @@ TEST_F(MetricStreamerTest, givenInvalidMetricGroupTypeWhenZetMetricStreamerOpenI
 
     metricGroup.getPropertiesOutProperties = &metricGroupProperties;
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_OCL;
-    metricsSetParams.QueryReportSize = 0;
-    metricsSetParams.MetricsCount = 11;
-
-    Mock<IMetric_1_13> metric;
-    MetricsDiscovery::TMetricParams_1_13 metricParams = {};
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_OCL;
+    oaConcurrentGroup.metricSetParams.QueryReportSize = 0;
+    oaConcurrentGroup.metricSetParams.MetricsCount = 11;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsSet.GetMetricResult = &metric;
-
-    metric.GetParamsResult = &metricParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric streamer open.
     EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandle, &streamerDesc, eventHandle, &streamerHandle), ZE_RESULT_ERROR_INVALID_ARGUMENT);
@@ -113,47 +79,15 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerOpenIsCalledT
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     mockMetricsLibrary->initializationState = ZE_RESULT_SUCCESS;
 
@@ -172,9 +106,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerOpenIsCalledT
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
 
@@ -203,47 +137,15 @@ TEST_F(MetricStreamerTest, givenRawReportSizeAsZeroWhenZetMetricStreamerOpenIsCa
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 0;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 0;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     mockMetricsLibrary->initializationState = ZE_RESULT_SUCCESS;
 
@@ -262,9 +164,9 @@ TEST_F(MetricStreamerTest, givenRawReportSizeAsZeroWhenZetMetricStreamerOpenIsCa
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
 
@@ -292,47 +194,15 @@ TEST_F(MetricStreamerTest, givenValidArgumentsAndMetricGroupsIsNotActivatedWhenZ
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     uint32_t metricGroupCount = 0;
     EXPECT_EQ(zetMetricGroupGet(metricDeviceHandle, &metricGroupCount, nullptr), ZE_RESULT_SUCCESS);
@@ -351,49 +221,18 @@ TEST_F(MetricStreamerTest, givenInValidOaInformationSymbolNameWhenZetMetricGroup
     auto &metricOaSource = device->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 1;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "Invalid";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.ioEquationElement.ImmediateUInt64 = 1;
+    oaConcurrentGroup.ioMeasurementParams.SymbolName = "Invalid";
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
+    addConcurrentGroup(oaConcurrentGroup);
 
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    metricsConcurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
+    oaConcurrentGroup.concurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -409,50 +248,18 @@ TEST_F(MetricStreamerTest, givenInValidInformationElementCountWhenZetMetricGroup
     auto &metricOaSource = device->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    ioReadEquation.getEquationElementsCount = 0u;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 1;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.ioReadEquation.getEquationElementsCount = 0u;
+    oaConcurrentGroup.ioEquationElement.ImmediateUInt64 = 1;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
+    addConcurrentGroup(oaConcurrentGroup);
 
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    metricsConcurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
+    oaConcurrentGroup.concurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -468,49 +275,18 @@ TEST_F(MetricStreamerTest, givenInValidInformationElementTypeWhenZetMetricGroupG
     auto &metricOaSource = device->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_LAST_1_0;
-    ioEquationElement.ImmediateUInt64 = 1;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_LAST_1_0;
+    oaConcurrentGroup.ioEquationElement.ImmediateUInt64 = 1;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
+    addConcurrentGroup(oaConcurrentGroup);
 
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    metricsConcurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
+    oaConcurrentGroup.concurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -541,50 +317,15 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerOpenIsCalledT
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -600,9 +341,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerOpenIsCalledT
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -619,60 +360,425 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerOpenIsCalledT
     EXPECT_NE(firstStreamerHandle, nullptr);
 }
 
-TEST_F(MetricStreamerTest, givenCorrectArgumentsWhenZetMetricQueryPoolCreateExtIsCalledThenMetricStreamerIsNotAvailable) {
+TEST_F(MetricStreamerTest, givenMetricGroupsFromDifferentDomainsWhenZetMetricStreamerOpenIsCalledForEachThenBothStreamersAreOpenedConcurrently) {
 
-    // One api: device handle.
-    zet_device_handle_t metricDevice = device->toHandle();
-
-    // One api: event handle.
+    zet_device_handle_t metricDeviceHandle = device->toHandle();
     ze_event_handle_t eventHandle = {};
-
-    // One api: streamer handle.
-    zet_metric_streamer_handle_t streamerHandle = {};
+    zet_metric_streamer_handle_t streamerHandles[2] = {};
+    zet_metric_streamer_handle_t secondStreamerHandle = {};
     zet_metric_streamer_desc_t streamerDesc = {};
 
     streamerDesc.stype = ZET_STRUCTURE_TYPE_METRIC_STREAMER_DESC;
     streamerDesc.notifyEveryNReports = 32768;
     streamerDesc.samplingPeriod = 1000;
 
-    // One api: metric group handle.
-    auto &metricOaSource = device->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
-    Mock<OaMetricGroupImp> metricGroup(metricOaSource);
-    zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
-    zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
-    metricGroupProperties.samplingType = ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_EVENT_BASED;
+    metricsDeviceParams.ConcurrentGroupsCount = 2;
 
-    // One api: query pool handle.
-    zet_metric_query_pool_handle_t poolHandle = {};
-    zet_metric_query_pool_desc_t poolDesc = {};
-    poolDesc.stype = ZET_STRUCTURE_TYPE_METRIC_QUERY_POOL_DESC;
-    poolDesc.count = 1;
-    poolDesc.type = ZET_METRIC_QUERY_POOL_TYPE_PERFORMANCE;
+    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup0;
+    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup1;
+    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams0 = {};
+    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams1 = {};
+    metricsConcurrentGroupParams0.MetricSetsCount = 1;
+    metricsConcurrentGroupParams1.MetricSetsCount = 1;
+    metricsConcurrentGroupParams0.SymbolName = "OA";
+    metricsConcurrentGroupParams1.SymbolName = "OA";
+    metricsConcurrentGroupParams0.IoMeasurementInformationCount = 1;
+    metricsConcurrentGroupParams1.IoMeasurementInformationCount = 1;
+
+    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
+    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
+    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
+    ioEquationElement.ImmediateUInt64 = 0;
+
+    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
+
+    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
+    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
+    oaInformation.SymbolName = "BufferOverflow";
+    oaInformation.IoReadEquation = &ioReadEquation;
+    ioMeasurement.GetParamsResult = &oaInformation;
+
+    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
+    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
+    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    metricsSetParams.MetricsCount = 0;
+    metricsSetParams.SymbolName = "Metric set name";
+    metricsSetParams.ShortName = "Metric set description";
+    metricsSetParams.RawReportSize = 256;
+    metricsSet.GetParamsResult = &metricsSetParams;
+
+    ze_result_t returnValue;
+    std::unique_ptr<L0::CommandList> commandList(CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
 
     TypedValue_1_0 value = {};
     value.Type = ValueType::Uint32;
     value.ValueUInt32 = 64;
 
-    QueryHandle_1_0 queryHandle = {&value};
     ContextHandle_1_0 contextHandle = {&value};
 
-    metricGroup.getPropertiesOutProperties = &metricGroupProperties;
+    CommandBufferSize_1_0 commandBufferSize = {};
+    commandBufferSize.GpuMemorySize = 100;
+
+    uint32_t markerValue = 0x12345678;
+
+    openMetricsAdapter();
 
     mockMetricsLibrary->g_mockApi->contextCreateOutHandle = contextHandle;
-    mockMetricsLibrary->g_mockApi->queryCreateOutHandle = queryHandle;
-    mockMetricsLibrary->g_mockApi->getParameterOutValue = value;
+    mockMetricsLibrary->g_mockApi->commandBufferGetSizeOutSize = commandBufferSize;
 
-    // Metric query pool create.
-    EXPECT_EQ(zetMetricQueryPoolCreate(context->toHandle(), metricDevice, metricGroup.toHandle(), &poolDesc, &poolHandle), ZE_RESULT_SUCCESS);
+    setupDefaultMocksForMetricDevice(metricsDevice);
+
+    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup0);
+    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup1);
+
+    for (auto concurrentGroup : {&metricsConcurrentGroup0, &metricsConcurrentGroup1}) {
+        concurrentGroup->getMetricSetResult = &metricsSet;
+        concurrentGroup->GetIoMeasurementInformationResult = &ioMeasurement;
+    }
+    metricsConcurrentGroup0.GetParamsResult = &metricsConcurrentGroupParams0;
+    metricsConcurrentGroup1.GetParamsResult = &metricsConcurrentGroupParams1;
+
+    zet_metric_group_handle_t metricGroupHandles[2] = {};
+    uint32_t metricGroupCount = 2;
+    EXPECT_EQ(zetMetricGroupGet(metricDeviceHandle, &metricGroupCount, metricGroupHandles), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(metricGroupCount, 2u);
+
+    for (uint32_t i = 0; i < 2; i++) {
+        zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
+        EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandles[i], &metricGroupProperties), ZE_RESULT_SUCCESS);
+        EXPECT_EQ(metricGroupProperties.domain, i);
+        EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
+    }
+
+    EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 2, metricGroupHandles), ZE_RESULT_SUCCESS);
+
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandles[0], &streamerDesc, eventHandle, &streamerHandles[0]), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandles[0], nullptr);
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandles[1], &streamerDesc, eventHandle, &streamerHandles[1]), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandles[1], nullptr);
+
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandles[0], &streamerDesc, eventHandle, &secondStreamerHandle), ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
+    EXPECT_EQ(secondStreamerHandle, nullptr);
+
+    EXPECT_EQ(zetCommandListAppendMetricStreamerMarker(commandList->toHandle(), streamerHandles[1], markerValue), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandles[0]), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandles[1], &streamerDesc, eventHandle, &secondStreamerHandle), ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandles[1]), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_ERROR_UNINITIALIZED);
+
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDeviceHandle, metricGroupHandles[0], &streamerDesc, eventHandle, &streamerHandles[0]), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandles[0], nullptr);
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandles[0]), ZE_RESULT_SUCCESS);
+}
+
+class MetricStreamerAndQueryTest : public MetricStreamerTest,
+                                   public ::testing::WithParamInterface<const char *> {
+  public:
+    // Enumerates an event based metric group from the OA concurrent group (used by query)
+    // and a time based metric group from the concurrent group passed as test parameter (used by streamer).
+    void enumerateMetricGroups() {
+        metricsDeviceParams.ConcurrentGroupsCount = 2;
+
+        queryConcurrentGroupParams.MetricSetsCount = 1;
+        queryConcurrentGroupParams.SymbolName = "OA";
+        queryConcurrentGroupParams.IoMeasurementInformationCount = 1;
+        streamerConcurrentGroupParams.MetricSetsCount = 1;
+        streamerConcurrentGroupParams.SymbolName = GetParam();
+        streamerConcurrentGroupParams.IoMeasurementInformationCount = 1;
+
+        ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
+        ioEquationElement.ImmediateUInt64 = 0;
+        ioReadEquation.getEquationElement.push_back(&ioEquationElement);
+
+        oaInformation.SymbolName = "BufferOverflow";
+        oaInformation.IoReadEquation = &ioReadEquation;
+        ioMeasurement.GetParamsResult = &oaInformation;
+
+        queryMetricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_OCL;
+        queryMetricsSetParams.SymbolName = "Query metric set name";
+        queryMetricsSetParams.ShortName = "Query metric set description";
+        queryMetricsSetParams.QueryReportSize = 256;
+        queryMetricsSet.GetParamsResult = &queryMetricsSetParams;
+
+        streamerMetricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+        streamerMetricsSetParams.SymbolName = "Streamer metric set name";
+        streamerMetricsSetParams.ShortName = "Streamer metric set description";
+        streamerMetricsSetParams.RawReportSize = 256;
+        streamerMetricsSet.GetParamsResult = &streamerMetricsSetParams;
+
+        openMetricsAdapter();
+
+        setupDefaultMocksForMetricDevice(metricsDevice);
+
+        metricsDevice.getConcurrentGroupResults.push_back(&queryConcurrentGroup);
+        metricsDevice.getConcurrentGroupResults.push_back(&streamerConcurrentGroup);
+
+        queryConcurrentGroup.GetParamsResult = &queryConcurrentGroupParams;
+        queryConcurrentGroup.getMetricSetResult = &queryMetricsSet;
+        queryConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
+        streamerConcurrentGroup.GetParamsResult = &streamerConcurrentGroupParams;
+        streamerConcurrentGroup.getMetricSetResult = &streamerMetricsSet;
+        streamerConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
+
+        metricsLibraryValue.Type = ValueType::Uint32;
+        metricsLibraryValue.ValueUInt32 = 64;
+
+        mockMetricsLibrary->g_mockApi->contextCreateOutHandle = {&metricsLibraryValue};
+        mockMetricsLibrary->g_mockApi->queryCreateOutHandle = {&metricsLibraryValue};
+        mockMetricsLibrary->g_mockApi->getParameterOutValue = metricsLibraryValue;
+        mockMetricsLibrary->g_mockApi->commandBufferGetSizeOutSize.GpuMemorySize = 100;
+
+        zet_metric_group_handle_t metricGroupHandles[2] = {};
+        uint32_t metricGroupCount = 2;
+        EXPECT_EQ(zetMetricGroupGet(device->toHandle(), &metricGroupCount, metricGroupHandles), ZE_RESULT_SUCCESS);
+        EXPECT_EQ(metricGroupCount, 2u);
+
+        queryMetricGroupHandle = metricGroupHandles[0];
+        streamerMetricGroupHandle = metricGroupHandles[1];
+
+        zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
+        EXPECT_EQ(zetMetricGroupGetProperties(queryMetricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
+        EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_EVENT_BASED);
+        EXPECT_EQ(zetMetricGroupGetProperties(streamerMetricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
+        EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
+
+        EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), device->toHandle(), 1, &streamerMetricGroupHandle), ZE_RESULT_SUCCESS);
+    }
+
+    ze_result_t openStreamer() {
+        zet_metric_streamer_desc_t streamerDesc = {ZET_STRUCTURE_TYPE_METRIC_STREAMER_DESC, nullptr};
+        streamerDesc.notifyEveryNReports = 32768;
+        streamerDesc.samplingPeriod = 1000;
+        return zetMetricStreamerOpen(context->toHandle(), device->toHandle(), streamerMetricGroupHandle, &streamerDesc, nullptr, &streamerHandle);
+    }
+
+    ze_result_t createQueryPool() {
+        zet_metric_query_pool_desc_t poolDesc = {ZET_STRUCTURE_TYPE_METRIC_QUERY_POOL_DESC, nullptr};
+        poolDesc.count = 1;
+        poolDesc.type = ZET_METRIC_QUERY_POOL_TYPE_PERFORMANCE;
+        return zetMetricQueryPoolCreate(context->toHandle(), device->toHandle(), queryMetricGroupHandle, &poolDesc, &poolHandle);
+    }
+
+    ze_result_t appendStreamerMarker() {
+        ze_result_t returnValue = ZE_RESULT_SUCCESS;
+        std::unique_ptr<L0::CommandList> commandList(CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
+        EXPECT_EQ(returnValue, ZE_RESULT_SUCCESS);
+        return zetCommandListAppendMetricStreamerMarker(commandList->toHandle(), streamerHandle, 0x12345678);
+    }
+
+    Mock<IConcurrentGroup_1_13> queryConcurrentGroup;
+    Mock<IConcurrentGroup_1_13> streamerConcurrentGroup;
+    TConcurrentGroupParams_1_13 queryConcurrentGroupParams = {};
+    TConcurrentGroupParams_1_13 streamerConcurrentGroupParams = {};
+    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
+    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
+    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
+    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
+    Mock<MetricsDiscovery::IMetricSet_1_13> queryMetricsSet;
+    Mock<MetricsDiscovery::IMetricSet_1_13> streamerMetricsSet;
+    MetricsDiscovery::TMetricSetParams_1_11 queryMetricsSetParams = {};
+    MetricsDiscovery::TMetricSetParams_1_11 streamerMetricsSetParams = {};
+    TypedValue_1_0 metricsLibraryValue = {};
+    zet_metric_group_handle_t queryMetricGroupHandle = nullptr;
+    zet_metric_group_handle_t streamerMetricGroupHandle = nullptr;
+    zet_metric_streamer_handle_t streamerHandle = nullptr;
+    zet_metric_query_pool_handle_t poolHandle = nullptr;
+};
+
+class MetricStreamerAndQueryOaOrOaMertConcurrentGroupTest : public MetricStreamerAndQueryTest {};
+
+TEST_P(MetricStreamerAndQueryOaOrOaMertConcurrentGroupTest, givenOpenStreamerForOaOrOaMertConcurrentGroupWhenZetMetricQueryPoolCreateIsCalledThenInvalidArgumentIsReturned) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(openStreamer(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandle, nullptr);
+
+    EXPECT_EQ(createQueryPool(), ZE_RESULT_ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(poolHandle, nullptr);
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandle), ZE_RESULT_SUCCESS);
+}
+
+TEST_P(MetricStreamerAndQueryOaOrOaMertConcurrentGroupTest, givenActiveQueryWhenZetMetricStreamerOpenIsCalledForOaOrOaMertConcurrentGroupThenInvalidArgumentIsReturned) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(createQueryPool(), ZE_RESULT_SUCCESS);
     EXPECT_NE(poolHandle, nullptr);
 
-    // Metric streamer open.
-    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), metricDevice, metricGroupHandle, &streamerDesc, eventHandle, &streamerHandle), ZE_RESULT_ERROR_NOT_AVAILABLE);
+    EXPECT_EQ(openStreamer(), ZE_RESULT_ERROR_INVALID_ARGUMENT);
     EXPECT_EQ(streamerHandle, nullptr);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
 
-    // Metric query pool destroy.
     EXPECT_EQ(zetMetricQueryPoolDestroy(poolHandle), ZE_RESULT_SUCCESS);
 }
+
+TEST_P(MetricStreamerAndQueryOaOrOaMertConcurrentGroupTest, givenOpenStreamerForOaOrOaMertConcurrentGroupWhenStreamerMarkerIsAppendedThenMetricsLibraryContextIsCreatedWithTbsEnabled) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(openStreamer(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandle, nullptr);
+    EXPECT_FALSE(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled.has_value());
+
+    EXPECT_EQ(appendStreamerMarker(), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled, std::optional<bool>{true});
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandle), ZE_RESULT_SUCCESS);
+}
+
+INSTANTIATE_TEST_SUITE_P(parameterizedMetricStreamerAndQueryOaOrOaMertConcurrentGroupTest, MetricStreamerAndQueryOaOrOaMertConcurrentGroupTest,
+                         ::testing::Values("OA", "OAMERT"),
+                         [](const ::testing::TestParamInfo<const char *> &info) { return std::string(info.param); });
+
+class MetricStreamerAndQueryOtherOaMConcurrentGroupTest : public MetricStreamerAndQueryTest {};
+
+TEST_P(MetricStreamerAndQueryOtherOaMConcurrentGroupTest, givenOpenStreamerForOtherOaMConcurrentGroupWhenZetMetricQueryPoolCreateIsCalledThenQueryPoolIsCreatedAndClosingStreamerKeepsMetricsLibrary) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(openStreamer(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandle, nullptr);
+
+    EXPECT_EQ(createQueryPool(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(poolHandle, nullptr);
+    EXPECT_EQ(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled, std::optional<bool>{false});
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
+
+    EXPECT_EQ(zetMetricQueryPoolDestroy(poolHandle), ZE_RESULT_SUCCESS);
+}
+
+TEST_P(MetricStreamerAndQueryOtherOaMConcurrentGroupTest, givenActiveQueryWhenStreamerForOtherOaMConcurrentGroupIsOpenedAndClosedThenMetricsLibraryIsKept) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(createQueryPool(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(poolHandle, nullptr);
+    EXPECT_EQ(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled, std::optional<bool>{false});
+
+    EXPECT_EQ(openStreamer(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandle, nullptr);
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
+
+    EXPECT_EQ(zetMetricQueryPoolDestroy(poolHandle), ZE_RESULT_SUCCESS);
+}
+
+TEST_P(MetricStreamerAndQueryOtherOaMConcurrentGroupTest, givenOpenStreamerForOtherOaMConcurrentGroupWhenStreamerMarkerIsAppendedThenMetricsLibraryContextIsCreatedWithTbsDisabled) {
+    enumerateMetricGroups();
+
+    EXPECT_EQ(openStreamer(), ZE_RESULT_SUCCESS);
+    EXPECT_NE(streamerHandle, nullptr);
+    EXPECT_FALSE(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled.has_value());
+
+    EXPECT_EQ(appendStreamerMarker(), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->g_mockApi->contextCreateTbsEnabled, std::optional<bool>{false});
+
+    EXPECT_EQ(zetMetricStreamerClose(streamerHandle), ZE_RESULT_SUCCESS);
+}
+
+INSTANTIATE_TEST_SUITE_P(parameterizedMetricStreamerAndQueryOtherOaMConcurrentGroupTest, MetricStreamerAndQueryOtherOaMConcurrentGroupTest,
+                         ::testing::Values("OAM0", "OAM1", "OAMG"),
+                         [](const ::testing::TestParamInfo<const char *> &info) { return std::string(info.param); });
+
+class MetricStreamerOaOrOaMertAndOtherOaMConcurrentGroupsTest : public MetricStreamerTest,
+                                                                public ::testing::WithParamInterface<std::tuple<const char *, const char *>> {};
+
+TEST_P(MetricStreamerOaOrOaMertAndOtherOaMConcurrentGroupsTest, givenOpenStreamersForOaOrOaMertAndOtherOaMConcurrentGroupsWhenOaOrOaMertStreamerIsClosedThenMetricsLibraryIsReleased) {
+    metricsDeviceParams.ConcurrentGroupsCount = 2;
+
+    Mock<IConcurrentGroup_1_13> oaConcurrentGroup;
+    Mock<IConcurrentGroup_1_13> otherOaMConcurrentGroup;
+    TConcurrentGroupParams_1_13 oaConcurrentGroupParams = {};
+    TConcurrentGroupParams_1_13 otherOaMConcurrentGroupParams = {};
+    oaConcurrentGroupParams.MetricSetsCount = 1;
+    oaConcurrentGroupParams.SymbolName = std::get<0>(GetParam());
+    oaConcurrentGroupParams.IoMeasurementInformationCount = 1;
+    otherOaMConcurrentGroupParams.MetricSetsCount = 1;
+    otherOaMConcurrentGroupParams.SymbolName = std::get<1>(GetParam());
+    otherOaMConcurrentGroupParams.IoMeasurementInformationCount = 1;
+
+    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
+    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
+    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
+    ioEquationElement.ImmediateUInt64 = 0;
+    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
+
+    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
+    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
+    oaInformation.SymbolName = "BufferOverflow";
+    oaInformation.IoReadEquation = &ioReadEquation;
+    ioMeasurement.GetParamsResult = &oaInformation;
+
+    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
+    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
+    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    metricsSetParams.SymbolName = "Metric set name";
+    metricsSetParams.ShortName = "Metric set description";
+    metricsSetParams.RawReportSize = 256;
+    metricsSet.GetParamsResult = &metricsSetParams;
+
+    openMetricsAdapter();
+
+    setupDefaultMocksForMetricDevice(metricsDevice);
+
+    metricsDevice.getConcurrentGroupResults.push_back(&oaConcurrentGroup);
+    metricsDevice.getConcurrentGroupResults.push_back(&otherOaMConcurrentGroup);
+
+    for (auto concurrentGroup : {&oaConcurrentGroup, &otherOaMConcurrentGroup}) {
+        concurrentGroup->getMetricSetResult = &metricsSet;
+        concurrentGroup->GetIoMeasurementInformationResult = &ioMeasurement;
+    }
+    oaConcurrentGroup.GetParamsResult = &oaConcurrentGroupParams;
+    otherOaMConcurrentGroup.GetParamsResult = &otherOaMConcurrentGroupParams;
+
+    TypedValue_1_0 metricsLibraryValue = {};
+    metricsLibraryValue.Type = ValueType::Uint32;
+    metricsLibraryValue.ValueUInt32 = 64;
+    mockMetricsLibrary->g_mockApi->contextCreateOutHandle = {&metricsLibraryValue};
+    mockMetricsLibrary->g_mockApi->commandBufferGetSizeOutSize.GpuMemorySize = 100;
+
+    zet_metric_group_handle_t metricGroupHandles[2] = {};
+    uint32_t metricGroupCount = 2;
+    EXPECT_EQ(zetMetricGroupGet(device->toHandle(), &metricGroupCount, metricGroupHandles), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(metricGroupCount, 2u);
+    zet_metric_group_handle_t oaMetricGroupHandle = metricGroupHandles[0];
+    zet_metric_group_handle_t otherOaMMetricGroupHandle = metricGroupHandles[1];
+
+    EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), device->toHandle(), 2, metricGroupHandles), ZE_RESULT_SUCCESS);
+
+    zet_metric_streamer_desc_t streamerDesc = {ZET_STRUCTURE_TYPE_METRIC_STREAMER_DESC, nullptr};
+    streamerDesc.notifyEveryNReports = 32768;
+    streamerDesc.samplingPeriod = 1000;
+
+    zet_metric_streamer_handle_t oaStreamerHandle = nullptr;
+    zet_metric_streamer_handle_t otherOaMStreamerHandle = nullptr;
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), device->toHandle(), oaMetricGroupHandle, &streamerDesc, nullptr, &oaStreamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_NE(oaStreamerHandle, nullptr);
+    EXPECT_EQ(zetMetricStreamerOpen(context->toHandle(), device->toHandle(), otherOaMMetricGroupHandle, &streamerDesc, nullptr, &otherOaMStreamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_NE(otherOaMStreamerHandle, nullptr);
+
+    ze_result_t returnValue = ZE_RESULT_SUCCESS;
+    std::unique_ptr<L0::CommandList> commandList(CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, returnValue, false));
+    EXPECT_EQ(returnValue, ZE_RESULT_SUCCESS);
+    EXPECT_EQ(zetCommandListAppendMetricStreamerMarker(commandList->toHandle(), oaStreamerHandle, 0x12345678), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_SUCCESS);
+
+    EXPECT_EQ(zetMetricStreamerClose(oaStreamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_ERROR_UNINITIALIZED);
+
+    EXPECT_EQ(zetMetricStreamerClose(otherOaMStreamerHandle), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(mockMetricsLibrary->getInitializationState(), ZE_RESULT_ERROR_UNINITIALIZED);
+}
+
+INSTANTIATE_TEST_SUITE_P(parameterizedMetricStreamerOaOrOaMertAndOtherOaMConcurrentGroupsTest, MetricStreamerOaOrOaMertAndOtherOaMConcurrentGroupsTest,
+                         ::testing::Combine(::testing::Values("OA", "OAMERT"), ::testing::Values("OAM0", "OAM1", "OAMG")),
+                         [](const ::testing::TestParamInfo<std::tuple<const char *, const char *>> &info) {
+                             return std::string(std::get<0>(info.param)) + "And" + std::get<1>(info.param);
+                         });
 
 TEST_F(MetricStreamerTest, givenInvalidArgumentsWhenZetMetricStreamerReadDataIsCalledThenReturnsFail) {
 
@@ -696,49 +802,14 @@ TEST_F(MetricStreamerTest, givenInvalidArgumentsWhenZetMetricStreamerReadDataIsC
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -754,9 +825,9 @@ TEST_F(MetricStreamerTest, givenInvalidArgumentsWhenZetMetricStreamerReadDataIsC
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -791,50 +862,15 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
-    ioMeasurement.GetParamsResult = &oaInformation;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -850,9 +886,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -897,49 +933,17 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 1;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.ioEquationElement.ImmediateUInt64 = 1;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
+    addConcurrentGroup(oaConcurrentGroup);
 
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    metricsConcurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
+    oaConcurrentGroup.concurrentGroup.readIoStreamResult = TCompletionCode::CC_READ_PENDING;
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -955,9 +959,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1002,49 +1006,17 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 1;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.ioEquationElement.ImmediateUInt64 = 1;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
+    addConcurrentGroup(oaConcurrentGroup);
 
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsSet.GetParamsResult = &metricsSetParams;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    metricsConcurrentGroup.readIoStreamResult = TCompletionCode::CC_ERROR_GENERAL;
+    oaConcurrentGroup.concurrentGroup.readIoStreamResult = TCompletionCode::CC_ERROR_GENERAL;
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -1060,9 +1032,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1101,46 +1073,15 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
-    ioMeasurement.GetParamsResult = &oaInformation;
+    addConcurrentGroup(oaConcurrentGroup);
 
     uint32_t metricGroupCount = 0;
     EXPECT_EQ(zetMetricGroupGet(metricDeviceHandle, &metricGroupCount, nullptr), ZE_RESULT_SUCCESS);
@@ -1153,9 +1094,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
 
@@ -1165,7 +1106,7 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetMetricStreamerReadDataIsCal
     size_t rawSize = 0;
     uint32_t reportCount = 2 * streamerDesc.notifyEveryNReports + 1;
     EXPECT_EQ(zetMetricStreamerReadData(streamerHandle, reportCount, &rawSize, nullptr), ZE_RESULT_SUCCESS);
-    EXPECT_EQ(rawSize, 2 * streamerDesc.notifyEveryNReports * metricsSetParams.RawReportSize);
+    EXPECT_EQ(rawSize, 2 * streamerDesc.notifyEveryNReports * oaConcurrentGroup.metricSetParams.RawReportSize);
 
     std::vector<uint8_t> rawData;
     rawData.resize(rawSize);
@@ -1198,50 +1139,15 @@ TEST_F(MetricStreamerTest, givenInvalidArgumentsWhenZetCommandListAppendMetricSt
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -1257,9 +1163,9 @@ TEST_F(MetricStreamerTest, givenInvalidArgumentsWhenZetCommandListAppendMetricSt
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1298,37 +1204,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetCommandListAppendMetricStre
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     TypedValue_1_0 value = {};
     value.Type = ValueType::Uint32;
@@ -1348,14 +1226,7 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetCommandListAppendMetricStre
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -1371,9 +1242,9 @@ TEST_F(MetricStreamerTest, givenValidArgumentsWhenZetCommandListAppendMetricStre
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1411,34 +1282,9 @@ TEST_F(MetricStreamerTest, givenImmediateCommandListWithLowAvailableSpaceWhenZet
 
     zet_metric_group_handle_t metricGroupHandle = {};
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     TypedValue_1_0 value = {};
     value.Type = ValueType::Uint32;
@@ -1458,14 +1304,7 @@ TEST_F(MetricStreamerTest, givenImmediateCommandListWithLowAvailableSpaceWhenZet
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     uint32_t metricGroupCount = 1;
     ASSERT_EQ(zetMetricGroupGet(metricDeviceHandle, &metricGroupCount, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1519,37 +1358,9 @@ TEST_F(MetricStreamerTest, givenMultipleMarkerInsertionsWhenZetCommandListAppend
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
     zet_metric_group_properties_t metricGroupProperties = {ZET_STRUCTURE_TYPE_METRIC_GROUP_PROPERTIES, nullptr};
 
-    // Metrics Discovery device.
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    // Metrics Discovery concurrent group.
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    // Metrics Discovery metric set.
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     TypedValue_1_0 value = {};
     value.Type = ValueType::Uint32;
@@ -1567,14 +1378,7 @@ TEST_F(MetricStreamerTest, givenMultipleMarkerInsertionsWhenZetCommandListAppend
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     // Metric group count.
     uint32_t metricGroupCount = 0;
@@ -1590,9 +1394,9 @@ TEST_F(MetricStreamerTest, givenMultipleMarkerInsertionsWhenZetCommandListAppend
     EXPECT_EQ(zetMetricGroupGetProperties(metricGroupHandle, &metricGroupProperties), ZE_RESULT_SUCCESS);
     EXPECT_EQ(metricGroupProperties.domain, 0u);
     EXPECT_EQ(metricGroupProperties.samplingType, ZET_METRIC_GROUP_SAMPLING_TYPE_FLAG_TIME_BASED);
-    EXPECT_EQ(metricGroupProperties.metricCount, metricsSetParams.MetricsCount);
-    EXPECT_EQ(strcmp(metricGroupProperties.description, metricsSetParams.ShortName), 0);
-    EXPECT_EQ(strcmp(metricGroupProperties.name, metricsSetParams.SymbolName), 0);
+    EXPECT_EQ(metricGroupProperties.metricCount, oaConcurrentGroup.metricSetParams.MetricsCount);
+    EXPECT_EQ(strcmp(metricGroupProperties.description, oaConcurrentGroup.metricSetParams.ShortName), 0);
+    EXPECT_EQ(strcmp(metricGroupProperties.name, oaConcurrentGroup.metricSetParams.SymbolName), 0);
 
     // Metric group activation.
     EXPECT_EQ(zetContextActivateMetricGroups(context->toHandle(), metricDeviceHandle, 1, &metricGroupHandle), ZE_RESULT_SUCCESS);
@@ -1621,47 +1425,15 @@ TEST_F(MetricStreamerTest, WhenStreamerOpenIsCalledWithNotificationEventThenNoti
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     mockMetricsLibrary->initializationState = ZE_RESULT_SUCCESS;
 
@@ -1714,47 +1486,15 @@ TEST_F(MetricStreamerTest, WhenStreamerOpenIsCalledWithoutNotificationEventThenM
     Mock<OaMetricGroupImp> metricGroup(metricOaSource);
     zet_metric_group_handle_t metricGroupHandle = metricGroup.toHandle();
 
-    metricsDeviceParams.ConcurrentGroupsCount = 1;
-
-    Mock<IConcurrentGroup_1_13> metricsConcurrentGroup;
-    TConcurrentGroupParams_1_13 metricsConcurrentGroupParams = {};
-    metricsConcurrentGroupParams.MetricSetsCount = 1;
-    metricsConcurrentGroupParams.SymbolName = "OA";
-    metricsConcurrentGroupParams.Description = "OA description";
-    metricsConcurrentGroupParams.IoMeasurementInformationCount = 1;
-
-    Mock<MetricsDiscovery::IEquation_1_0> ioReadEquation;
-    MetricsDiscovery::TEquationElement_1_0 ioEquationElement = {};
-    ioEquationElement.Type = MetricsDiscovery::EQUATION_ELEM_IMM_UINT64;
-    ioEquationElement.ImmediateUInt64 = 0;
-
-    ioReadEquation.getEquationElement.push_back(&ioEquationElement);
-
-    Mock<MetricsDiscovery::IInformation_1_0> ioMeasurement;
-    MetricsDiscovery::TInformationParams_1_0 oaInformation = {};
-    oaInformation.SymbolName = "BufferOverflow";
-    oaInformation.IoReadEquation = &ioReadEquation;
-
-    Mock<MetricsDiscovery::IMetricSet_1_13> metricsSet;
-    MetricsDiscovery::TMetricSetParams_1_11 metricsSetParams = {};
-    metricsSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
-    metricsSetParams.MetricsCount = 0;
-    metricsSetParams.SymbolName = "Metric set name";
-    metricsSetParams.ShortName = "Metric set description";
-    metricsSetParams.RawReportSize = 256;
+    MockOaConcurrentGroup oaConcurrentGroup;
+    oaConcurrentGroup.metricSetParams.ApiMask = MetricsDiscovery::API_TYPE_IOSTREAM;
+    oaConcurrentGroup.metricSetParams.RawReportSize = 256;
 
     openMetricsAdapter();
 
     setupDefaultMocksForMetricDevice(metricsDevice);
 
-    metricsDevice.getConcurrentGroupResults.push_back(&metricsConcurrentGroup);
-
-    metricsConcurrentGroup.GetParamsResult = &metricsConcurrentGroupParams;
-    metricsConcurrentGroup.getMetricSetResult = &metricsSet;
-    metricsConcurrentGroup.GetIoMeasurementInformationResult = &ioMeasurement;
-    ioMeasurement.GetParamsResult = &oaInformation;
-
-    metricsSet.GetParamsResult = &metricsSetParams;
+    addConcurrentGroup(oaConcurrentGroup);
 
     mockMetricsLibrary->initializationState = ZE_RESULT_SUCCESS;
 

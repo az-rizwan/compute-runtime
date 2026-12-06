@@ -20,11 +20,6 @@ if(NOT NEO_SKIP_MT_UNIT_TESTS)
   ADD_SUPPORTED_TEST_PRODUCT_FAMILIES_DEFINITION()
 
   add_executable(${TARGET_NAME} EXCLUDE_FROM_ALL
-                 ${NEO_SOURCE_DIR}/level_zero/core/source/dll/disallow_deferred_deleter.cpp
-
-  )
-
-  target_sources(${TARGET_NAME} PRIVATE
                  ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                  ${NEO_SOURCE_DIR}/level_zero/core/test/unit_tests/mock.h
                  ${NEO_SOURCE_DIR}/level_zero/core/test/unit_tests/white_box.h
@@ -34,7 +29,6 @@ if(NOT NEO_SKIP_MT_UNIT_TESTS)
                  ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/mock_sip_listener.cpp
                  ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/virtual_file_system_listener.cpp
                  ${NEO_SHARED_TEST_DIRECTORY}/common/tests_configuration.h
-                 ${NEO_SOURCE_DIR}/level_zero/core/test/common/test_modules/gen_kernel.cmake
                  ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_specific_config_l0.cpp
                  ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_config_listener_l0.cpp
                  ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_config_listener_l0.h
@@ -77,13 +71,8 @@ if(NOT NEO_SKIP_MT_UNIT_TESTS)
                  $<TARGET_OBJECTS:mock_gmm>
                  $<TARGET_OBJECTS:${TARGET_NAME_L0}_fixtures>
                  $<TARGET_OBJECTS:${TARGET_NAME_L0}_mocks>
-                 $<TARGET_OBJECTS:${BUILTINS_BINARIES_LIB_NAME}>
+                 $<TARGET_OBJECTS:${BUILTINS_SOURCES_LIB_NAME}>
   )
-  if(TARGET ${BUILTINS_SPIRV_LIB_NAME})
-    target_sources(${TARGET_NAME} PRIVATE
-                   $<TARGET_OBJECTS:${BUILTINS_SPIRV_LIB_NAME}>
-    )
-  endif()
 
   option(L0_ULT_VERBOSE "Use the default/verbose test output" OFF)
   if(NOT L0_ULT_VERBOSE)

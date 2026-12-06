@@ -18,6 +18,7 @@
 #include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/driver/driver.h"
 #include "level_zero/core/source/driver/driver_handle.h"
+#include "level_zero/core/source/event/event.h"
 #include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
 #include "level_zero/tools/source/metrics/metric_ip_sampling_source.h"
 #include "level_zero/tools/source/metrics/metric_oa_source.h"
@@ -791,7 +792,7 @@ ze_result_t MetricDeviceContext::calcOperationCreate(zet_context_handle_t hConte
     filteredCalculationDesc.metricScopesCount = static_cast<uint32_t>(phMetricScopes.size());
     filteredCalculationDesc.phMetricScopes = phMetricScopes.empty() ? nullptr : phMetricScopes.data();
 
-    MetricSource &metricSource = (metricGroupImp) ? metricGroupImp->getMetricSource() : metricImp->getMetricSource(); // NOLINT(clang-analyzer-core.CallAndMessage)
+    MetricSource &metricSource = (metricGroupImp) ? metricGroupImp->getMetricSource() : metricImp->getMetricSource();
     ze_result_t status = metricSource.calcOperationCreate(*this, &filteredCalculationDesc, phCalculationOperation);
     if (status == ZE_INTEL_RESULT_WARNING_TIME_PARAMS_IGNORED_EXP) {
         pCalculationDesc->timeWindowsCount = filteredCalculationDesc.timeWindowsCount;
@@ -1343,6 +1344,15 @@ ze_result_t getMetricSupportedScopes(
 
     auto metricImp = static_cast<MetricImp *>(Metric::fromHandle(hMetric));
     return metricImp->getScopes(pScopesCount, phMetricScopes);
+}
+
+ze_result_t metricTypeIpBitsGet(
+    zet_metric_group_handle_t hMetricGroup,
+    uint32_t *pApiCount,
+    zet_intel_metric_type_ip_bits_exp_t *pMetricTypeIpBits) {
+
+    auto metricGroupImp = static_cast<MetricGroupImp *>(L0::MetricGroup::fromHandle(hMetricGroup));
+    return metricGroupImp->getMetricSource().getMetricTypeIpBits(pApiCount, pMetricTypeIpBits);
 }
 
 MetricGroupDescription::MetricGroupDescription(const char inMetricGroupNamePrefix[ZET_INTEL_MAX_METRIC_GROUP_NAME_PREFIX_EXP], const char inDescription[ZET_MAX_METRIC_GROUP_DESCRIPTION]) {

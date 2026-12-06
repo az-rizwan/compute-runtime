@@ -156,6 +156,22 @@ HWTEST2_F(DebugApiTest, givenDeviceWhenDebugAttachIsAvaialbleThenGetPropertiesRe
     EXPECT_EQ(ZET_DEVICE_DEBUG_PROPERTY_FLAG_ATTACH, debugProperties.flags);
 }
 
+HWTEST2_F(DebugApiTest, givenSipExternalLibRequiredButNotAvailableWhenGettingDebugPropertiesThenAttachFlagIsNotReturned, isDebugSupportedProduct) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+    neoDevice->getRootDeviceEnvironmentRef().sipExternalLibLookupDone = true;
+
+    zet_device_debug_properties_t debugProperties = {};
+    debugProperties.flags = ZET_DEVICE_DEBUG_PROPERTY_FLAG_FORCE_UINT32;
+
+    neoDevice->executionEnvironment->rootDeviceEnvironments[0]->osInterface.reset(new OsInterfaceWithDebugAttach);
+
+    auto result = zetDeviceGetDebugProperties(device->toHandle(), &debugProperties);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_EQ(0u, debugProperties.flags);
+}
+
 using isDebugNotSupportedProduct = IsAtMostProduct<IGFX_ALDERLAKE_N>;
 HWTEST2_F(DebugApiTest, givenDeviceWhenDebugIsNotSupportedThenGetPropertiesReturnsCorrectFlag, isDebugNotSupportedProduct) {
     zet_device_debug_properties_t debugProperties = {};
@@ -401,7 +417,7 @@ HWTEST2_F(DebugApiTest, givenGetRegisterSetPropertiesCalledWithV3HeaderCorrectPr
 }
 
 TEST_F(DebugApiTest, givenGetRegisterSetPropertiesCalledWithV5HeaderCorrectPropertiesReturned) {
-    MockSipExternalLib *sipExternalLib = new MockSipExternalLib(); // DeviceFixture takes ownership
+    setUpV5Header();
     sipExternalLib->getRegsetDescExtMap = {
         {NEO::SipRegisterType::eGRF, {.num = 128, .bytes = 64}},
         {NEO::SipRegisterType::eAddress, {.num = 1, .bytes = 32}},
@@ -421,7 +437,6 @@ TEST_F(DebugApiTest, givenGetRegisterSetPropertiesCalledWithV5HeaderCorrectPrope
         {NEO::SipRegisterType::eRandom, {.num = 1, .bytes = 16}},
         {NEO::SipRegisterType::eDirect, {.num = 1, .bytes = 8}},
     };
-    setUpV5Header(sipExternalLib);
     uint32_t count = 0;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zetDebugGetRegisterSetProperties(device->toHandle(), &count, nullptr));
     EXPECT_EQ(20u, count);

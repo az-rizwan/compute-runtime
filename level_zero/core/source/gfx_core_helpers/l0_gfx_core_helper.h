@@ -73,6 +73,7 @@ class L0GfxCoreHelper : public NEO::ApiGfxCoreHelper {
     static bool useImmediateComputeFlushTask(const NEO::RootDeviceEnvironment &rootDeviceEnvironment);
     static ze_mutable_command_ext_flags_t getCmdListUpdateCapabilities(const NEO::RootDeviceEnvironment &rootDeviceEnvironment);
     static ze_record_replay_graph_ext_flags_t getRecordReplayGraphCapabilities(const NEO::RootDeviceEnvironment &rootDeviceEnvironment);
+    static ze_mutable_graph_node_exp_flags_t getMutableGraphCapabilities(const NEO::RootDeviceEnvironment &rootDeviceEnvironment);
 
     uint64_t getCounterBasedEventMaxValue() const {
         return (getCmdListWaitOnMemoryDataSize() == sizeof(uint64_t)) ? std::numeric_limits<uint64_t>::max()
@@ -106,14 +107,17 @@ class L0GfxCoreHelper : public NEO::ApiGfxCoreHelper {
     virtual uint32_t getImmediateWritePostSyncOffset() const = 0;
     virtual ze_mutable_command_ext_flags_t getPlatformCmdListUpdateCapabilities() const = 0;
     virtual ze_record_replay_graph_ext_flags_t getPlatformRecordReplayGraphCapabilities() const = 0;
+    virtual ze_mutable_graph_node_exp_flags_t getPlatformMutableGraphCapabilities() const = 0;
+    virtual bool isGraphPatchPreambleBarrierSupported(bool patchPreambleCrossSync) const = 0;
     virtual std::vector<std::pair<const char *, const char *>> getStallSamplingReportMetrics() const = 0;
     virtual void stallSumIpDataToTypedValues(uint64_t ip, void *sumIpData, std::vector<zet_typed_value_t> &ipDataValues) = 0;
-    virtual bool stallIpDataMapUpdateFromData(const uint8_t *pRawIpData, std::map<uint64_t, void *> &stallSumIpDataMap) = 0;
+    virtual bool stallIpDataMapUpdateFromData(const uint8_t *pRawIpData, std::map<uint64_t, void *> &stallSumIpDataMap, bool shiftIP) = 0;
     virtual void stallIpDataMapUpdateFromMap(std::map<uint64_t, void *> &sourceMap, std::map<uint64_t, void *> &stallSumIpDataMap) = 0;
     virtual void stallIpDataMapDeleteSumData(std::map<uint64_t, void *> &stallSumIpDataMap) = 0;
     virtual void stallIpDataMapDeleteSumDataEntry(std::map<uint64_t, void *>::iterator it) = 0;
     virtual uint32_t getIpSamplingMetricCount() = 0;
     virtual uint64_t getIpSamplingIpMask() const = 0;
+    virtual uint32_t getIpSamplingIpBitShift() const = 0;
     virtual bool synchronizedDispatchSupported() const = 0;
     virtual bool implicitSynchronizedDispatchForCooperativeKernelsAllowed() const = 0;
     virtual bool implicitCounterBasedEventPromotionAllowed() const = 0;
@@ -123,7 +127,6 @@ class L0GfxCoreHelper : public NEO::ApiGfxCoreHelper {
     virtual CopyOffloadMode getDefaultCopyOffloadMode(bool additionalBlitPropertiesSupported) const = 0;
     virtual bool isDefaultCmdListWithCopyOffloadSupported(bool additionalBlitPropertiesSupported) const = 0;
     virtual bool isCopyOffloadForOutOfOrderImmediateCmdListSupported() const = 0;
-    virtual bool bcsSplitAggregatedModeEnabled() const = 0;
     virtual bool supportMetricsAggregation() const = 0;
     virtual size_t getMaxFillPatternSizeForCopyEngine() const = 0;
     virtual uint64_t getSupportedCustomOperations1() const = 0;
@@ -169,14 +172,17 @@ class L0GfxCoreHelperHw : public L0GfxCoreHelper {
     uint32_t getImmediateWritePostSyncOffset() const override;
     ze_mutable_command_ext_flags_t getPlatformCmdListUpdateCapabilities() const override;
     ze_record_replay_graph_ext_flags_t getPlatformRecordReplayGraphCapabilities() const override;
+    ze_mutable_graph_node_exp_flags_t getPlatformMutableGraphCapabilities() const override;
+    bool isGraphPatchPreambleBarrierSupported(bool patchPreambleCrossSync) const override;
     std::vector<std::pair<const char *, const char *>> getStallSamplingReportMetrics() const override;
     void stallSumIpDataToTypedValues(uint64_t ip, void *sumIpData, std::vector<zet_typed_value_t> &ipDataValues) override;
-    bool stallIpDataMapUpdateFromData(const uint8_t *pRawIpData, std::map<uint64_t, void *> &stallSumIpDataMap) override;
+    bool stallIpDataMapUpdateFromData(const uint8_t *pRawIpData, std::map<uint64_t, void *> &stallSumIpDataMap, bool shiftIP) override;
     void stallIpDataMapUpdateFromMap(std::map<uint64_t, void *> &sourceMap, std::map<uint64_t, void *> &stallSumIpDataMap) override;
     void stallIpDataMapDeleteSumData(std::map<uint64_t, void *> &stallSumIpDataMap) override;
     void stallIpDataMapDeleteSumDataEntry(std::map<uint64_t, void *>::iterator it) override;
     uint32_t getIpSamplingMetricCount() override;
     uint64_t getIpSamplingIpMask() const override;
+    uint32_t getIpSamplingIpBitShift() const override;
     bool synchronizedDispatchSupported() const override;
     bool implicitSynchronizedDispatchForCooperativeKernelsAllowed() const override;
     bool implicitCounterBasedEventPromotionAllowed() const override;
@@ -186,7 +192,6 @@ class L0GfxCoreHelperHw : public L0GfxCoreHelper {
     CopyOffloadMode getDefaultCopyOffloadMode(bool additionalBlitPropertiesSupported) const override;
     bool isDefaultCmdListWithCopyOffloadSupported(bool additionalBlitPropertiesSupported) const override;
     bool isCopyOffloadForOutOfOrderImmediateCmdListSupported() const override;
-    bool bcsSplitAggregatedModeEnabled() const override;
     bool supportMetricsAggregation() const override;
     size_t getMaxFillPatternSizeForCopyEngine() const override;
     uint64_t getSupportedCustomOperations1() const override;

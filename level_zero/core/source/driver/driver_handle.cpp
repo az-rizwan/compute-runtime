@@ -15,6 +15,7 @@
 #include "shared/source/helpers/debug_helpers.h"
 #include "shared/source/helpers/driver_model_type.h"
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/helpers/sleep.h"
 #include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/memory_manager/unified_memory_manager.h"
@@ -29,6 +30,7 @@
 #include "level_zero/core/source/context/context.h"
 #include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/driver/driver.h"
+#include "level_zero/core/source/driver/experimental_extensions.h"
 #include "level_zero/core/source/driver/extension_function_address.h"
 #include "level_zero/core/source/driver/extension_injector.h"
 #include "level_zero/core/source/driver/host_pointer_manager.h"
@@ -42,6 +44,9 @@
 #include "driver_version.h"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
+#include <thread>
 #include <vector>
 
 namespace L0 {
@@ -58,12 +63,16 @@ ze_result_t DriverHandle::createContext(const ze_context_desc_t *desc,
     }
 
     if (desc->pNext) {
-        const ze_base_desc_t *expDesc = reinterpret_cast<const ze_base_desc_t *>(desc->pNext);
-        if (expDesc->stype == ZE_STRUCTURE_TYPE_POWER_SAVING_HINT_EXP_DESC) {
-            const ze_context_power_saving_hint_exp_desc_t *powerHintExpDesc =
-                reinterpret_cast<const ze_context_power_saving_hint_exp_desc_t *>(expDesc);
-            if (powerHintExpDesc->hint <= ZE_POWER_SAVING_HINT_TYPE_MAX) {
-                context->setPowerHint(static_cast<uint8_t>(powerHintExpDesc->hint));
+        const ze_base_desc_t *extendedDesc = reinterpret_cast<const ze_base_desc_t *>(desc->pNext);
+        std::optional<uint32_t> powerHint;
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_POWER_SAVING_HINT_EXP_DESC) {
+            powerHint = reinterpret_cast<const ze_context_power_saving_hint_exp_desc_t *>(extendedDesc)->hint;
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_POWER_SAVING_HINT_EXT_DESC) {
+            powerHint = reinterpret_cast<const ze_context_power_saving_hint_ext_desc_t *>(extendedDesc)->hint;
+        }
+        if (powerHint.has_value()) {
+            if (powerHint.value() <= ZE_POWER_SAVING_HINT_TYPE_MAX) {
+                context->setPowerHint(static_cast<uint8_t>(powerHint.value()));
             } else {
                 delete context;
                 return ZE_RESULT_ERROR_INVALID_ENUMERATION;
@@ -93,6 +102,7 @@ ze_result_t DriverHandle::createContext(const ze_context_desc_t *desc,
                                              neoDevice->getDeviceBitfield());
         }
     }
+    context->registerDeferredDeleterClient();
 
     return ZE_RESULT_SUCCESS;
 }
@@ -163,58 +173,64 @@ ze_result_t DriverHandle::getExtensionFunctionAddress(const char *pFuncName, voi
     return ZE_RESULT_ERROR_INVALID_ARGUMENT;
 }
 
-ze_result_t DriverHandle::getExtensionProperties(uint32_t *pCount,
-                                                 ze_driver_extension_properties_t *pExtensionProperties) {
+std::vector<std::pair<std::string, uint32_t>> DriverHandle::getStandardExtensions() const {
+    auto extensions = this->standardExtensions;
 
-    std::vector<std::pair<std::string, uint32_t>> additionalExtensions;
-
-    bool isBfloat16Supported = false;
-    bool isBindlessHeapsSupported = false;
-    for (const auto device : devices) {
-        const auto &rootDeviceEnvironment = device->getNEODevice()->getRootDeviceEnvironment();
-        const auto &hwInfo = device->getNEODevice()->getHardwareInfo();
-        if (hwInfo.caps.bFloat16ConversionSupported) {
-            isBfloat16Supported = true;
-        }
-        if (rootDeviceEnvironment.getBindlessHeapsHelper()) {
-            isBindlessHeapsSupported = true;
-        }
-        if (isBfloat16Supported && isBindlessHeapsSupported) {
+    for (const auto device : this->devices) {
+        if (device->getNEODevice()->getHardwareInfo().caps.bFloat16ConversionSupported) {
+            extensions.emplace_back(ZE_BFLOAT16_CONVERSIONS_EXT_NAME, ZE_BFLOAT16_CONVERSIONS_EXT_VERSION_1_0);
             break;
         }
     }
 
-    if (isBindlessHeapsSupported) {
-        additionalExtensions.emplace_back(ZE_BINDLESS_IMAGE_EXP_NAME, ZE_BINDLESS_IMAGE_EXP_VERSION_1_0);
-    }
-
-    if (isBfloat16Supported) {
-        additionalExtensions.emplace_back(ZE_BFLOAT16_CONVERSIONS_EXT_NAME, ZE_BFLOAT16_CONVERSIONS_EXT_VERSION_1_0);
-    }
-
-    if (devices[0]->getL0GfxCoreHelper().synchronizedDispatchSupported() && devices[0]->isImplicitScalingCapable()) {
-        additionalExtensions.emplace_back(ZE_SYNCHRONIZED_DISPATCH_EXP_NAME, ZE_SYNCHRONIZED_DISPATCH_EXP_VERSION_1_0);
-    }
-
-    const auto &rootDeviceEnvironment = devices[0]->getNEODevice()->getRootDeviceEnvironment();
-    if (devices[0]->getProductHelper().isInterruptSupported(rootDeviceEnvironment)) {
-        additionalExtensions.emplace_back(ZEX_INTEL_EVENT_SYNC_MODE_EXP_NAME, ZEX_INTEL_EVENT_SYNC_MODE_EXP_VERSION_1_0);
-    }
-
-    NEO::OSInterface *osInterface = devices[0]->getOsInterface();
+    NEO::OSInterface *osInterface = this->devices[0]->getOsInterface();
     if (osInterface && osInterface->getDriverModel()->getDriverModelType() == NEO::DriverModelType::drm) {
-        additionalExtensions.emplace_back(ZE_CACHE_RESERVATION_EXT_NAME, ZE_CACHE_RESERVATION_EXT_VERSION_1_0);
+        extensions.emplace_back(ZE_CACHE_RESERVATION_EXT_NAME, ZE_CACHE_RESERVATION_EXT_VERSION_1_0);
         // Range IPC is implemented on drm only; wddm has no working transport yet.
-        additionalExtensions.emplace_back(ZE_IPC_PHYS_MEM_HANDLE_RANGE_EXT_NAME, ZE_IPC_PHYS_MEM_HANDLE_RANGE_EXT_VERSION_1_0);
+        extensions.emplace_back(ZE_IPC_PHYS_MEM_HANDLE_RANGE_EXT_NAME, ZE_IPC_PHYS_MEM_HANDLE_RANGE_EXT_VERSION_1_0);
     }
 
     if (Device::isIgcaTargetPropertiesEnabled()) {
-        additionalExtensions.emplace_back(ZE_DEVICE_IGCA_TARGET_EXT_NAME, ZE_DEVICE_IGCA_TARGET_EXT_VERSION_1_0);
+        extensions.emplace_back(ZE_DEVICE_IGCA_TARGET_EXT_NAME, ZE_DEVICE_IGCA_TARGET_EXT_VERSION_1_0);
+        extensions.emplace_back(ZE_MODULE_IGCA_TARGET_EXT_NAME, ZE_MODULE_IGCA_TARGET_EXT_VERSION_1_0);
     }
 
-    ExtensionInjectorHelper::addAdditionalExtensions(additionalExtensions, devices[0]);
+    return extensions;
+}
 
-    auto extensionCount = static_cast<uint32_t>(this->extensionsSupported.size() + additionalExtensions.size());
+std::vector<std::pair<std::string, uint32_t>> DriverHandle::getExperimentalExtensions() const {
+    auto extensions = this->experimentalExtensions;
+
+    for (const auto device : this->devices) {
+        if (device->getNEODevice()->getRootDeviceEnvironment().getBindlessHeapsHelper()) {
+            extensions.emplace_back(ZE_BINDLESS_IMAGE_EXP_NAME, ZE_BINDLESS_IMAGE_EXP_VERSION_1_0);
+            break;
+        }
+    }
+
+    if (this->devices[0]->getL0GfxCoreHelper().synchronizedDispatchSupported() && this->devices[0]->isImplicitScalingCapable()) {
+        extensions.emplace_back(ZE_SYNCHRONIZED_DISPATCH_EXP_NAME, ZE_SYNCHRONIZED_DISPATCH_EXP_VERSION_1_0);
+    }
+
+    const auto &rootDeviceEnvironment = this->devices[0]->getNEODevice()->getRootDeviceEnvironment();
+    if (this->devices[0]->getProductHelper().isInterruptSupported(rootDeviceEnvironment)) {
+        extensions.emplace_back(ZEX_INTEL_EVENT_SYNC_MODE_EXP_NAME, ZEX_INTEL_EVENT_SYNC_MODE_EXP_VERSION_1_0);
+    }
+
+    ExtensionInjectorHelper::addAdditionalExtensions(extensions, this->devices[0]);
+
+    return extensions;
+}
+
+ze_result_t DriverHandle::getExtensionProperties(uint32_t *pCount,
+                                                 ze_driver_extension_properties_t *pExtensionProperties) {
+    auto extensions = getStandardExtensions();
+    if (!ExperimentalExtensions::areDisabled()) {
+        auto experimental = getExperimentalExtensions();
+        extensions.insert(extensions.end(), experimental.begin(), experimental.end());
+    }
+
+    auto extensionCount = static_cast<uint32_t>(extensions.size());
 
     if (nullptr == pExtensionProperties) {
         *pCount = extensionCount;
@@ -224,7 +240,7 @@ ze_result_t DriverHandle::getExtensionProperties(uint32_t *pCount,
     *pCount = std::min(extensionCount, *pCount);
 
     for (uint32_t i = 0; i < *pCount; i++) {
-        const auto &extension = (i < this->extensionsSupported.size()) ? this->extensionsSupported[i] : additionalExtensions[i - this->extensionsSupported.size()];
+        const auto &extension = extensions[i];
         strncpy_s(pExtensionProperties[i].name, ZE_MAX_EXTENSION_NAME,
                   extension.first.c_str(), extension.first.length());
         pExtensionProperties[i].version = extension.second;
@@ -344,7 +360,7 @@ ze_result_t DriverHandle::initialize(std::vector<std::unique_ptr<NEO::Device>> n
         return ZE_RESULT_ERROR_UNINITIALIZED;
     }
 
-    this->svmAllocsManager->initUsmAllocationsCaches(*this->devices[0]->getNEODevice(), this->numDevices == 1);
+    this->svmAllocsManager->initUsmAllocationsCaches(*this->devices[0]->getNEODevice());
     if (this->numDevices == 1) {
         this->imageAllocationCache = ImageAllocationCache::create(*this->devices[0]->getNEODevice());
     } else {
@@ -372,8 +388,14 @@ ze_result_t DriverHandle::initialize(std::vector<std::unique_ptr<NEO::Device>> n
     for (auto &deviceToExpose : this->devicesToExpose) {
         Device::fromHandle(deviceToExpose)->setIdentifier(deviceIdentifier++);
     }
-    createContext(&DefaultDescriptors::contextDesc, static_cast<uint32_t>(this->devicesToExpose.size()), this->devicesToExpose.data(), &defaultContext);
+    this->createContext(&DefaultDescriptors::contextDesc, static_cast<uint32_t>(this->devicesToExpose.size()), this->devicesToExpose.data(), &defaultContext);
     this->stagingBufferManager = std::make_unique<NEO::StagingBufferManager>(svmAllocsManager, this->rootDeviceIndices, this->deviceBitfields, false);
+
+    if (ExperimentalExtensions::areDisabled()) {
+        for (const auto &extension : getExperimentalExtensions()) {
+            ExperimentalExtensions::printBlocked("extension", extension.first.c_str());
+        }
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -441,6 +463,46 @@ NEO::PeerAllocationsFn DriverHandle::getPeerAllocationsFn() {
     };
 }
 
+uint64_t DriverHandle::getRecycledDeviceMemorySize(NEO::Device &device) {
+    return this->svmAllocsManager->getRecycledDeviceMemorySize(device) + device.getDeviceUsmMemAllocPoolFacade().getEmptyPoolsSize();
+}
+
+static std::chrono::milliseconds getRecycledDeviceMemoryReleaseTimeout() {
+    constexpr std::chrono::milliseconds defaultTimeout{100};
+    const auto timeoutMs = NEO::debugManager.flags.RecycledDeviceMemoryReleaseTimeoutMs.get();
+    return timeoutMs >= 0 ? std::chrono::milliseconds{timeoutMs} : defaultTimeout;
+}
+
+bool DriverHandle::releaseRecycledDeviceMemory(NEO::Device &device) {
+    auto &rootDevice = *device.getRootDevice();
+    const bool imagesCached = this->imageAllocationCache && !this->imageAllocationCache->isEmpty();
+    if (this->getRecycledDeviceMemorySize(rootDevice) == 0u && this->svmAllocsManager->getNumDeferFreeAllocs() == 0u && !imagesCached) {
+        return false;
+    }
+    auto &poolsFacade = rootDevice.getDeviceUsmMemAllocPoolFacade();
+    constexpr uint32_t yieldsBeforeSleeping = 64u;
+    constexpr auto sleepDuration = std::chrono::microseconds(100);
+    const auto releaseDeadline = std::chrono::steady_clock::now() + getRecycledDeviceMemoryReleaseTimeout();
+    for (uint32_t attempt = 0u;; attempt++) {
+        poolsFacade.trimAllEmptyPools();
+        this->svmAllocsManager->trimUSMDeviceAllocCacheOfRootDevice(rootDevice.getRootDeviceIndex());
+        this->svmAllocsManager->freeSVMAllocDeferImpl();
+        const bool released = this->getRecycledDeviceMemorySize(rootDevice) == 0u && this->svmAllocsManager->getNumInFlightDeferFreeAllocs() == 0u;
+        if (released || std::chrono::steady_clock::now() >= releaseDeadline) {
+            break;
+        }
+        if (attempt < yieldsBeforeSleeping) {
+            std::this_thread::yield();
+        } else {
+            NEO::sleep(sleepDuration);
+        }
+    }
+    if (imagesCached) {
+        this->imageAllocationCache->trim();
+    }
+    return true;
+}
+
 void DriverHandle::initDeviceUsmAllocPoolOnce() {
     std::call_once(this->deviceUsmPoolOnceFlag, [this]() {
         for (auto &device : this->devices) {
@@ -454,8 +516,7 @@ void DriverHandle::initHostUsmAllocPool(bool multiDevice) {
     for (auto device : this->devices) {
         usmHostAllocPoolingEnabled &= device->getNEODevice()->getProductHelper().isHostUsmPoolAllocatorSupported() &&
                                       nullptr == device->getL0Debugger() &&
-                                      NEO::DeviceFactory::isHwModeSelected() &&
-                                      !multiDevice;
+                                      NEO::DeviceFactory::isHwModeSelected();
     }
     usmHostAllocPoolingEnabled = NEO::UsmMemAllocPoolsFacade::poolingEnabled(InternalMemoryType::hostUnifiedMemory, usmHostAllocPoolingEnabled);
     if (usmHostAllocPoolingEnabled) {
@@ -474,8 +535,7 @@ void DriverHandle::initDeviceUsmAllocPool(NEO::Device &device, bool multiDevice)
                                                                      NEO::ApiSpecificConfig::isDeviceUsmPoolingEnabled() &&
                                                                          device.getProductHelper().isDeviceUsmPoolAllocatorSupported() &&
                                                                          nullptr == device.getL0Debugger() &&
-                                                                         NEO::DeviceFactory::isHwModeSelected() &&
-                                                                         !multiDevice);
+                                                                         NEO::DeviceFactory::isHwModeSelected());
 
     if (enabled) {
         const bool uncompressedPool = isAccessedByAnyPeer(this->devices, device);
@@ -721,7 +781,7 @@ void *DriverHandle::importFdHandle(NEO::Device *neoDevice,
                                    bool isHostIpcAllocation,
                                    void *basePointer,
                                    NEO::GraphicsAllocation **pAlloc,
-                                   NEO::SvmAllocationData &mappedPeerAllocData,
+                                   NEO::SvmAllocationData &importedAllocData,
                                    bool compressedMemory,
                                    uint64_t physicalOffset) {
     const bool uncachedBias = ((flags & ZE_DEVICE_MEM_ALLOC_FLAG_BIAS_UNCACHED) != 0) ||
@@ -733,13 +793,13 @@ void *DriverHandle::importFdHandle(NEO::Device *neoDevice,
                                                     isHostIpcAllocation,
                                                     basePointer,
                                                     pAlloc,
-                                                    mappedPeerAllocData,
+                                                    importedAllocData,
                                                     compressedMemory,
                                                     uncachedBias,
                                                     physicalOffset);
 }
 
-void *DriverHandle::importFdHandles(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, const std::vector<NEO::osHandle> &handles, void *basePtr, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory, const std::vector<uint64_t> &physicalOffsets) {
+void *DriverHandle::importFdHandles(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, const std::vector<NEO::osHandle> &handles, void *basePtr, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &importedAllocData, bool compressedMemory, const std::vector<uint64_t> &physicalOffsets) {
     const bool uncachedBias = (flags & (static_cast<ze_ipc_memory_flags_t>(ZE_DEVICE_MEM_ALLOC_FLAG_BIAS_UNCACHED) |
                                         static_cast<ze_ipc_memory_flags_t>(ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED))) != 0;
     return this->getMemoryManager()->importFdHandles(neoDevice,
@@ -747,7 +807,7 @@ void *DriverHandle::importFdHandles(NEO::Device *neoDevice, ze_ipc_memory_flags_
                                                      handles,
                                                      basePtr,
                                                      pAlloc,
-                                                     mappedPeerAllocData,
+                                                     importedAllocData,
                                                      compressedMemory,
                                                      uncachedBias,
                                                      physicalOffsets);
@@ -838,17 +898,17 @@ NEO::GraphicsAllocation *DriverHandle::getPeerAllocation(Device *device,
 
     deps.importFd = [this](NEO::Device *peerDevice, uint64_t handle, NEO::AllocationType allocationType,
                            void *basePointer, NEO::GraphicsAllocation **pAlloc,
-                           NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory) {
+                           NEO::SvmAllocationData &importedAllocData, bool compressedMemory) {
         ze_ipc_memory_flags_t flags = {};
         return this->importFdHandle(peerDevice, flags, handle, allocationType, false,
-                                    basePointer, pAlloc, mappedPeerAllocData, compressedMemory, 0u);
+                                    basePointer, pAlloc, importedAllocData, compressedMemory, 0u);
     };
     deps.importFds = [this](NEO::Device *peerDevice, const std::vector<NEO::osHandle> &handles,
                             void *basePointer, NEO::GraphicsAllocation **pAlloc,
-                            NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory) {
+                            NEO::SvmAllocationData &importedAllocData, bool compressedMemory) {
         ze_ipc_memory_flags_t flags = {};
         return this->importFdHandles(peerDevice, flags, handles, basePointer, pAlloc,
-                                     mappedPeerAllocData, compressedMemory, {});
+                                     importedAllocData, compressedMemory, {});
     };
     deps.decompressP2P = [device, this](NEO::GraphicsAllocation *alloc) {
         auto &l0GfxCoreHelper = device->getNEODevice()->getRootDeviceEnvironment().getHelper<L0GfxCoreHelper>();
@@ -881,19 +941,19 @@ NEO::GraphicsAllocation *DriverHandle::resolveMemoryAllocation(Device *device, v
     if (allocation != nullptr) {
         return allocation;
     }
-    allocation = this->findPeerAllocation(device, ptr);
-    if (allocation != nullptr || !allowImport) {
+    NEO::SvmAllocationData *allocData = nullptr;
+    void *basePtr = ptr;
+    if (this->findAllocationDataForRange(ptr, size, allocData)) {
+        basePtr = reinterpret_cast<void *>(allocData->gpuAllocations.getDefaultGraphicsAllocation()->getGpuAddress());
+    }
+    allocation = this->findPeerAllocation(device, basePtr);
+    if (allocation != nullptr || !allowImport || allocData == nullptr) {
         return allocation;
     }
-    NEO::SvmAllocationData *allocData = nullptr;
-    if (this->findAllocationDataForRange(ptr, size, allocData)) {
-        uintptr_t alignedPtr = reinterpret_cast<uintptr_t>(ptr);
-        allocation = this->getPeerAllocation(device, allocData, ptr, &alignedPtr, nullptr, false);
-    }
-    return allocation;
+    return this->getPeerAllocation(device, allocData, basePtr, nullptr, nullptr, false);
 }
 
-std::pair<NEO::GraphicsAllocation *, void *> DriverHandle::importNTHandle(ze_device_handle_t hDevice, void *handle, const void *name, NEO::ExternalMemoryType type, size_t size, NEO::AllocationType allocationType, bool isHostIpcAllocation, uint32_t parentProcessId, bool compressedMemory, uint64_t physicalOffset) {
+std::pair<NEO::GraphicsAllocation *, void *> DriverHandle::importNTHandle(ze_device_handle_t hDevice, void *handle, const void *name, NEO::ExternalMemoryType type, size_t size, NEO::AllocationType allocationType, bool isHostIpcAllocation, uint32_t parentProcessId, bool compressedMemory, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData) {
     auto neoDevice = Device::fromHandle(hDevice)->getNEODevice();
 
     NEO::MemoryManager::OsHandleData osHandleData{handle};
@@ -916,19 +976,16 @@ std::pair<NEO::GraphicsAllocation *, void *> DriverHandle::importNTHandle(ze_dev
         return {nullptr, nullptr};
     }
 
-    NEO::SvmAllocationData allocData(neoDevice->getRootDeviceIndex());
-    allocData.gpuAllocations.addAllocation(alloc);
-    allocData.cpuAllocation = nullptr;
-    allocData.size = alloc->getUnderlyingBufferSize();
-    allocData.memoryType =
+    importedAllocData.gpuAllocations.addAllocation(alloc);
+    importedAllocData.cpuAllocation = nullptr;
+    importedAllocData.size = alloc->getUnderlyingBufferSize();
+    importedAllocData.memoryType =
         isHostIpcAllocation ? InternalMemoryType::hostUnifiedMemory : InternalMemoryType::deviceUnifiedMemory;
-    allocData.device = neoDevice;
-    allocData.isImportedAllocation = true;
+    importedAllocData.device = neoDevice;
+    importedAllocData.isImportedAllocation = true;
     alloc->setIsImported();
 
-    allocData.setAllocId(++this->getSvmAllocsManager()->allocationsCounter);
-
-    this->getSvmAllocsManager()->insertSVMAlloc(allocData);
+    importedAllocData.setAllocId(++this->getSvmAllocsManager()->allocationsCounter);
 
     return {alloc, reinterpret_cast<void *>(alloc->getGpuAddress())};
 }

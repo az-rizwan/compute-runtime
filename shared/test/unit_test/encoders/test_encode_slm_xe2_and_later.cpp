@@ -51,6 +51,9 @@ HWTEST2_F(CommandEncodeStatesSlmTestXe2AndLater, GivenSlmSizePerSubsliceAboveAva
     uint32_t previousProgrammedValue = 0;
 
     for (uint32_t availableSlmSizeKb : {16u, 32u, 64u, 96u}) {
+        if (availableSlmSizeKb >= hwInfo.capabilityTable.maxProgrammableSlmSize) {
+            break;
+        }
         hwInfo.gtSystemInfo.SLMSizeInKb = availableSlmSizeKb;
 
         const uint32_t availableSlmSizePerSubslice = rootDeviceEnvironment.getProductHelper().getAvailableSlmSizePerSubslice(rootDeviceEnvironment) * MemoryConstants::kiloByte;
@@ -194,4 +197,21 @@ HWTEST2_F(CommandEncodeStatesSlmTestXe2AndLater, GivenSlmPoliciesWhenCallingEnco
 
 HWTEST2_F(CommandEncodeStatesSlmTestXe2AndLater, GivenSlmSizePerSubsliceAtPreferredSlmRangeLimitsWhenCallingEncodeSlmSizePerSubSliceThenProgramsValueOfTheMatchingRange, IsAtLeastXe2HpgCore) {
     verifyPreferredSlmValueRanges<FamilyType>();
+}
+
+HWTEST2_F(CommandEncodeStatesSlmTestXe2AndLater, GivenNoSlmOrLargeDataPolicyWhenCallingEncodeSlmSizePerSubSliceThenThreadGroupCountSharingSubsliceSlmIsNotComputed, IsAtLeastXe2HpgCore) {
+    auto &rootDeviceEnvironment = getRootDeviceEnvironment();
+
+    for (auto [slmTotalSizePerThreadGroup, slmPolicy] : {std::pair{0u, NEO::SlmPolicy::slmPolicyNone},
+                                                         std::pair{0u, NEO::SlmPolicy::slmPolicyLargeSlm},
+                                                         std::pair{static_cast<uint32_t>(MemoryConstants::kiloByte), NEO::SlmPolicy::slmPolicyLargeData}}) {
+        NEO::EncodeSlmSizePerSubSliceArgs slmArgs{
+            .threadsPerThreadGroup = 0,
+            .workloadThreadGroupCount = 1,
+            .slmTotalSizePerThreadGroup = slmTotalSizePerThreadGroup,
+            .grfCount = GrfConfig::defaultGrfNumber,
+            .slmPolicy = slmPolicy};
+
+        EXPECT_NO_THROW(encodePreferredSlm<FamilyType>(rootDeviceEnvironment, slmArgs));
+    }
 }

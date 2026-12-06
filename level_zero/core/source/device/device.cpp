@@ -93,7 +93,7 @@ Device::Device() {
 };
 
 void Device::bcsSplitReleaseResources() {
-    bcsSplit->releaseResources();
+    bcsSplit->releaseResources(true);
 }
 
 void Device::setDriverHandle(DriverHandle *driverHandle) {
@@ -186,6 +186,7 @@ ze_result_t Device::createCommandList(const ze_command_list_desc_t *desc,
 
     if (copyOffloadHint && copyOffloadAllowed) {
         cmdList->enableCopyOperationOffload();
+        cmdList->enableBcsSplit();
     }
 
     if (returnValue != ZE_RESULT_SUCCESS) {
@@ -275,6 +276,9 @@ ze_result_t Device::createCommandQueue(const ze_command_queue_desc_t *desc,
 
     ze_result_t returnValue = ZE_RESULT_SUCCESS;
     *commandQueue = CommandQueue::create(this, csr, &commandQueueDesc, isCopyOnly, false, false, returnValue);
+    if (*commandQueue != nullptr) {
+        CommandQueue::fromHandle(*commandQueue)->setQueueThrottle(queueProperties.throttle);
+    }
     if (queueOwnershipTaken) {
         if (*commandQueue != nullptr) {
             CommandQueue::fromHandle(*commandQueue)->takeCsrQueueOwnership(queueProperties.priorityLevel, powerHint);
@@ -497,6 +501,18 @@ NEO::EngineGroupType Device::getInternalEngineGroupType() {
     return gfxCoreHelper.getEngineGroupType(internalEngineType, internalEngineUsage, getHwInfo());
 }
 
+CommandList *Device::getPageFaultCommandList() {
+    std::lock_guard<std::mutex> lock(this->pageFaultCommandListMutex);
+    if (this->pageFaultCommandList == nullptr && this->pageFaultDevice != nullptr) {
+        ze_command_queue_desc_t cmdQueueDesc = {};
+        cmdQueueDesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        cmdQueueDesc.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
+        ze_result_t resultValue = ZE_RESULT_SUCCESS;
+        this->pageFaultCommandList = CommandList::createImmediate(this->pageFaultDevice, &cmdQueueDesc, true, NEO::EngineGroupType::copy, resultValue, 0u);
+    }
+    return this->pageFaultCommandList;
+}
+
 void Device::getP2PPropertiesDirectFabricConnection(Device *peerDevice,
                                                     ze_device_p2p_bandwidth_exp_properties_t *bandwidthPropertiesDesc) {
 
@@ -524,7 +540,7 @@ void Device::getP2PPropertiesDirectFabricConnection(Device *peerDevice,
                 ze_fabric_edge_exp_properties_t edgeProperties{};
                 fabricEdge->getProperties(&edgeProperties);
 
-                if (fabricEdgeModelSupportsBandwidthAndLatency(edgeProperties.model)) {
+                if (fabricEdgeSupportsBandwidthAndLatency(*fabricEdge)) {
                     bandwidthPropertiesDesc->logicalBandwidth = edgeProperties.bandwidth;
                     bandwidthPropertiesDesc->physicalBandwidth = edgeProperties.bandwidth;
                     bandwidthPropertiesDesc->bandwidthUnit = edgeProperties.bandwidthUnit;
@@ -1137,11 +1153,14 @@ ze_result_t Device::getProperties(ze_device_properties_t *pDeviceProperties) {
             } else if (extendedProperties->stype == ZE_STRUCTURE_TYPE_RECORD_REPLAY_GRAPH_EXT_PROPERTIES) {
                 auto recordReplayGraphProperties = reinterpret_cast<ze_record_replay_graph_ext_properties_t *>(extendedProperties);
                 recordReplayGraphProperties->graphFlags = getL0GfxCoreHelper().getRecordReplayGraphCapabilities(this->getNEODevice()->getRootDeviceEnvironment());
+            } else if (extendedProperties->stype == ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_EXP_PROPERTIES) {
+                auto mutableGraphProperties = reinterpret_cast<ze_mutable_graph_exp_properties_t *>(extendedProperties);
+                mutableGraphProperties->flags = getL0GfxCoreHelper().getMutableGraphCapabilities(this->getNEODevice()->getRootDeviceEnvironment());
             } else if (extendedProperties->stype == ZE_STRUCTURE_TYPE_INTEL_XE_DEVICE_EXP_PROPERTIES) {
                 getIntelXeDeviceProperties(extendedProperties);
             } else if (extendedProperties->stype == ZE_STRUCTURE_TYPE_DEVICE_USABLEMEM_SIZE_EXT_PROPERTIES) {
                 ze_device_usablemem_size_ext_properties_t *usableMemProperties = reinterpret_cast<ze_device_usablemem_size_ext_properties_t *>(extendedProperties);
-                usableMemProperties->currUsableMemSize = this->neoDevice->getUsableMemorySize();
+                usableMemProperties->currUsableMemSize = this->neoDevice->getUsableMemorySize(this->getDriverHandle()->getRecycledDeviceMemorySize(*this->neoDevice));
             } else if (static_cast<uint32_t>(extendedProperties->stype) == ZE_STRUCTURE_TYPE_DEVICE_READONLY_MEMORY_EXT_PROPERTIES) {
                 getReadonlyMemoryExtProperties(extendedProperties);
             }
@@ -1409,7 +1428,7 @@ ze_result_t Device::getDeviceImageProperties(ze_device_image_properties_t *pDevi
         pDeviceImageProperties->maxImageDims1D = static_cast<uint32_t>(deviceInfo.image2DMaxWidth);
         pDeviceImageProperties->maxImageDims2D = static_cast<uint32_t>(deviceInfo.image2DMaxHeight);
         pDeviceImageProperties->maxImageDims3D = static_cast<uint32_t>(deviceInfo.image3DMaxDepth);
-        pDeviceImageProperties->maxImageBufferSize = deviceInfo.imageMaxBufferSize;
+        pDeviceImageProperties->maxImageBufferSize = std::min(deviceInfo.maxMemAllocSize, Image::maxBufferImageSizeInBytes);
         pDeviceImageProperties->maxImageArraySlices = static_cast<uint32_t>(deviceInfo.imageMaxArraySize);
         pDeviceImageProperties->maxSamplers = deviceInfo.maxSamplers;
         pDeviceImageProperties->maxReadImageArgs = deviceInfo.maxReadImageArgs;
@@ -1451,9 +1470,11 @@ ze_result_t Device::getDebugProperties(zet_device_debug_properties_t *pDebugProp
         isDebugAttachAvailable = false;
     }
     if (isDebugAttachAvailable) {
-        auto &stateSaveAreaHeader = NEO::SipKernel::getDebugSipKernel(*this->getNEODevice()).getStateSaveAreaHeader();
+        auto debugSipKernel = NEO::SipKernel::getDebugSipKernelPtr(*this->getNEODevice());
 
-        if (stateSaveAreaHeader.size() == 0) {
+        if (debugSipKernel == nullptr) {
+            PRINT_DEBUGGER_INFO_LOG("Debug SIP kernel not available", "");
+        } else if (debugSipKernel->getStateSaveAreaHeader().size() == 0) {
             PRINT_DEBUGGER_INFO_LOG("Context state save area header missing", "");
         } else {
             bool tileAttach = NEO::debugManager.flags.ExperimentalEnableTileAttach.get();
@@ -1559,7 +1580,7 @@ Device *Device::create(DriverHandle *driverHandle, NEO::Device *neoDevice, bool 
     auto &rootDeviceEnvironment = neoDevice->getRootDeviceEnvironment();
     auto &gfxCoreHelper = rootDeviceEnvironment.getHelper<NEO::GfxCoreHelper>();
 
-    device->allocationsForReuse = std::make_unique<NEO::AllocationsList>();
+    device->allocationsForReuse = std::make_unique<NEO::AllocationsList>(NEO::AllocationsList::ReuseOrder::newestFirst);
     bool platformImplicitScaling = gfxCoreHelper.platformSupportsImplicitScaling(rootDeviceEnvironment);
     device->implicitScalingCapable = NEO::ImplicitScalingHelper::isImplicitScalingEnabled(neoDevice->getDeviceBitfield(), platformImplicitScaling);
     device->metricContext = MetricDeviceContext::create(*device);
@@ -1644,21 +1665,7 @@ Device *Device::create(DriverHandle *driverHandle, NEO::Device *neoDevice, bool 
     }
 
     if (supportDualStorageSharedMemory) {
-        ze_command_queue_desc_t cmdQueueDesc = {};
-        cmdQueueDesc.ordinal = 0;
-        cmdQueueDesc.index = 0;
-        cmdQueueDesc.flags = 0;
-        cmdQueueDesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
-        cmdQueueDesc.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
-        ze_result_t resultValue = ZE_RESULT_SUCCESS;
-
-        Device *pageFaultDevice = device;
-        if (device->implicitScalingCapable) {
-            pageFaultDevice = device->subDevices[0];
-        }
-
-        device->pageFaultCommandList =
-            CommandList::createImmediate(pageFaultDevice, &cmdQueueDesc, true, NEO::EngineGroupType::copy, resultValue, 0u);
+        device->pageFaultDevice = device->implicitScalingCapable ? device->subDevices[0] : device;
     }
 
     if (osInterface) {
@@ -1701,7 +1708,7 @@ void Device::releaseResources() {
 
     getNEODevice()->getMemoryManager()->freeGraphicsMemory(syncDispatchTokenAllocation);
 
-    this->bcsSplit->releaseResources();
+    this->bcsSplit->releaseResources(false);
 
     if (neoDevice->getExecutionEnvironment()->rootDeviceEnvironments[neoDevice->getRootDeviceIndex()]->debugger.get()) {
         neoDevice->getExecutionEnvironment()->rootDeviceEnvironments[neoDevice->getRootDeviceIndex()]->debugger.reset(nullptr);
@@ -1715,9 +1722,13 @@ void Device::releaseResources() {
         debugSession->closeConnection();
     }
 
-    if (this->pageFaultCommandList) {
-        this->pageFaultCommandList->destroy();
-        this->pageFaultCommandList = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(this->pageFaultCommandListMutex);
+        this->pageFaultDevice = nullptr;
+        if (this->pageFaultCommandList) {
+            this->pageFaultCommandList->destroy();
+            this->pageFaultCommandList = nullptr;
+        }
     }
 
     for (uint32_t i = 0; i < this->numSubDevices; i++) {
@@ -1904,7 +1915,7 @@ NEO::GraphicsAllocation *Device::obtainReusableAllocation(size_t requiredSize, N
 }
 
 void Device::storeReusableAllocation(NEO::GraphicsAllocation &alloc) {
-    allocationsForReuse->pushFrontOne(alloc);
+    allocationsForReuse->pushTailOne(alloc);
 }
 
 bool Device::isQueueGroupOrdinalValid(uint32_t ordinal) {
@@ -2006,7 +2017,8 @@ ze_result_t Device::getCsrForReassignment(NEO::CommandStreamReceiver **csr, uint
 ze_result_t Device::selectCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr, uint32_t ordinal, uint32_t index, ze_command_queue_priority_t priority, std::optional<int> priorityLevel, uint8_t powerHint,
                                                 bool sharedContextPriorityOverrideAllowed, bool *queueOwnershipTaken) {
     *queueOwnershipTaken = false;
-    auto &engineGroups = getActiveDevice()->getRegularEngineGroups();
+    auto activeDevice = getActiveDevice();
+    auto &engineGroups = activeDevice->getRegularEngineGroups();
     uint32_t numEngineGroups = static_cast<uint32_t>(engineGroups.size());
 
     if (!this->isQueueGroupOrdinalValid(ordinal)) {
@@ -2034,6 +2046,9 @@ ze_result_t Device::selectCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr
 
     auto selectedDevice = this;
     if (ordinal < numEngineGroups) {
+        if (copyOnly && activeDevice != this->neoDevice) {
+            selectedDevice = activeDevice->getSpecializedDevice<Device>();
+        }
 
         if (powerHint == NEO::OsContext::getUmdPowerHintMax()) {
             auto result = getCsrForPowerHint(csr, copyOnly);
@@ -2042,17 +2057,20 @@ ze_result_t Device::selectCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr
             }
         }
 
-        if (contextPriority == NEO::EngineUsage::lowPriority) {
-            auto result = getCsrForLowPriority(csr, copyOnly);
-            DEBUG_BREAK_IF(result != ZE_RESULT_SUCCESS);
-            return result;
-        }
-
         auto &engines = engineGroups[ordinal].engines;
         if (index >= engines.size()) {
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
-        *csr = engines[index].commandStreamReceiver;
+
+        if (contextPriority == NEO::EngineUsage::lowPriority) {
+            auto result = getCsrForLowPriority(csr, engines[index].getEngineType());
+            DEBUG_BREAK_IF(result != ZE_RESULT_SUCCESS);
+            if (result != ZE_RESULT_SUCCESS) {
+                return result;
+            }
+        } else {
+            *csr = engines[index].commandStreamReceiver;
+        }
 
     } else {
         auto subDeviceOrdinal = ordinal - numEngineGroups;
@@ -2061,20 +2079,21 @@ ze_result_t Device::selectCsrForOrdinalAndIndex(NEO::CommandStreamReceiver **csr
         }
         *csr = this->subDeviceCopyEngineGroups[subDeviceOrdinal].engines[index].commandStreamReceiver;
         selectedDevice = this->subDevices[subDeviceOrdinal];
-    }
 
-    if (copyOnly) {
-
-        if (contextPriority == NEO::EngineUsage::highPriority) {
-            selectedDevice->getCsrForHighPriority(csr, copyOnly);
-        } else if (contextPriority == NEO::EngineUsage::lowPriority) {
-            if (selectedDevice->getCsrForLowPriority(csr, copyOnly) == ZE_RESULT_SUCCESS) {
-                return ZE_RESULT_SUCCESS;
-            }
+        if (contextPriority == NEO::EngineUsage::lowPriority && selectedDevice->getCsrForLowPriority(csr, (*csr)->getOsContext().getEngineType()) != ZE_RESULT_SUCCESS) {
+            contextPriority = NEO::EngineUsage::regular;
         }
     }
 
+    if (copyOnly && contextPriority == NEO::EngineUsage::highPriority) {
+        selectedDevice->getCsrForHighPriority(csr, copyOnly);
+    }
+
     auto &osContext = (*csr)->getOsContext();
+
+    if (osContext.isLowPriority() && !osContext.isPartOfContextGroup()) {
+        return ZE_RESULT_SUCCESS;
+    }
 
     if (secondaryContextsEnabled &&
         neoDevice->areSecondaryEnginesAvailable() &&
@@ -2107,13 +2126,27 @@ bool Device::tryAssignSecondaryContext(aub_stream::EngineType engineType, NEO::E
     return false;
 }
 
-ze_result_t Device::getCsrForLowPriority(NEO::CommandStreamReceiver **csr, bool copyOnly) {
+ze_result_t Device::getCsrForLowPriority(NEO::CommandStreamReceiver **csr, aub_stream::EngineType engineType) {
+    const bool copyOnly = NEO::EngineHelpers::isBcs(engineType);
+    NEO::CommandStreamReceiver *lowPriorityCsrOfEngineClass = nullptr;
     for (auto &it : getActiveDevice()->getAllEngines()) {
-        bool engineTypeMatch = NEO::EngineHelpers::isBcs(it.osContext->getEngineType()) == copyOnly;
-        if (it.osContext->isLowPriority() && engineTypeMatch) {
+        auto lowPriorityEngineType = it.osContext->getEngineType();
+        bool engineClassMatch = NEO::EngineHelpers::isBcs(lowPriorityEngineType) == copyOnly;
+        if (!it.osContext->isLowPriority() || !engineClassMatch) {
+            continue;
+        }
+        if (lowPriorityEngineType == engineType) {
             *csr = it.commandStreamReceiver;
             return ZE_RESULT_SUCCESS;
         }
+        if (lowPriorityCsrOfEngineClass == nullptr) {
+            lowPriorityCsrOfEngineClass = it.commandStreamReceiver;
+        }
+    }
+
+    if (lowPriorityCsrOfEngineClass != nullptr) {
+        *csr = lowPriorityCsrOfEngineClass;
+        return ZE_RESULT_SUCCESS;
     }
 
     // if the code falls through, we have no low priority context created by neoDevice.
@@ -2463,6 +2496,7 @@ bool Device::isIgcaTargetPropertiesEnabled() {
 ze_result_t Device::getIgcaTargetExtProperties(ze_base_desc_t *extendedProperties) const {
     static_assert(ZE_IGCA_FEATURE_SET_EXT_FLAG_COMPUTE == IgcaFeatureSet::compute, "Mismatch between internal and API - specific IGCA feature sets.");
     static_assert(ZE_IGCA_FEATURE_SET_EXT_FLAG_RENDER == IgcaFeatureSet::render, "Mismatch between internal and API - specific IGCA feature sets.");
+    static_assert(ZE_IGCA_FEATURE_SET_EXT_FLAG_EXACT == IgcaFeatureSet::exact, "Mismatch between internal and API - specific IGCA feature sets.");
 
     IgcaTarget igcaTarget{};
     const auto ipVersion = neoDevice->getCompilerProductHelper().getHwIpVersion(neoDevice->getHardwareInfo());
@@ -2489,7 +2523,7 @@ uint32_t Device::getAggregatedCopyOffloadIncrementValue() {
         if (bcsSplit->cmdLists.empty()) {
             auto csr = getNEODevice()->tryGetRegularEngineGroup(NEO::EngineGroupType::copy)->engines[0].commandStreamReceiver;
             UNRECOVERABLE_IF(!csr);
-            bcsSplit->setupDevice(csr, false);
+            bcsSplit->setupDevice(csr, false, false);
             UNRECOVERABLE_IF(bcsSplit->cmdLists.empty());
         }
         bcsSplitEngines = static_cast<uint32_t>(bcsSplit->cmdLists.size());

@@ -289,7 +289,8 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
     cmd.setPredicateEnable(args.isPredicate);
 
     auto threadGroupCount = cmd.getThreadGroupIdXDimension() * cmd.getThreadGroupIdYDimension() * cmd.getThreadGroupIdZDimension();
-    EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(idd, *args.device, hwInfo, threadGroupDims, threadGroupCount, 0, kernelDescriptor.kernelAttributes.numGrfRequired, numThreadsPerThreadGroup, cmd);
+    EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(idd, *args.device, hwInfo, threadGroupDims, threadGroupCount, 0, kernelDescriptor.kernelAttributes.numGrfRequired, numThreadsPerThreadGroup,
+                                                            args.dispatchInterface->getSlmTotalSizePerThreadGroup() > 0, cmd);
 
     EncodeWalkerArgs walkerArgs{
         .kernelExecutionType = KernelExecutionType::defaultType,
@@ -309,7 +310,7 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
         const auto pauseSize = EncodeDebugPause<Family>::getSize(args.device->getRootDeviceEnvironment(), false);
         void *pauseCommands = listCmdBufferStream->getSpace(pauseSize);
         memset(pauseCommands, 0, pauseSize);
-        args.additionalCommands->push_back(pauseCommands);
+        args.outPauseBeforeWorkloadPtr = pauseCommands;
     }
 
     auto buffer = listCmdBufferStream->getSpaceForCmd<DefaultWalkerType>();
@@ -326,7 +327,7 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
         const auto pauseSize = EncodeDebugPause<Family>::getSize(args.device->getRootDeviceEnvironment(), false);
         void *pauseCommands = listCmdBufferStream->getSpace(pauseSize);
         memset(pauseCommands, 0, pauseSize);
-        args.additionalCommands->push_back(pauseCommands);
+        args.outPauseAfterWorkloadPtr = pauseCommands;
     }
     return true;
 }
@@ -552,8 +553,8 @@ inline void EncodeWA<GfxFamily>::adjustCompressionFormatForPlanarImage(uint32_t 
 }
 
 template <typename Family>
-void EncodeSurfaceState<Family>::setCoherencyType(R_SURFACE_STATE *surfaceState, COHERENCY_TYPE coherencyType) {
-    surfaceState->setCoherencyType(coherencyType);
+void EncodeSurfaceState<Family>::setCoherencyType(R_SURFACE_STATE *surfaceState, bool cpuCoherent) {
+    surfaceState->setCoherencyType(cpuCoherent ? R_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT : R_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);
 }
 
 template <typename Family>
@@ -682,7 +683,7 @@ template <typename Family>
 template <typename WalkerType, typename InterfaceDescriptorType>
 void EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(InterfaceDescriptorType &interfaceDescriptor, const Device &device, const HardwareInfo &hwInfo,
                                                              const uint32_t *threadGroupDimensions, const uint32_t threadGroupCount, const uint32_t requiredThreadGroupDispatchSize,
-                                                             const uint32_t grfCount, const uint32_t threadsPerThreadGroup, WalkerType &walkerCmd) {
+                                                             const uint32_t grfCount, const uint32_t threadsPerThreadGroup, const bool usesSlm, WalkerType &walkerCmd) {
 }
 
 template <typename Family>
@@ -709,6 +710,12 @@ template <typename CommandType>
 void EncodePostSync<Family>::adjustTimestampPacket(CommandType &cmd, const EncodePostSyncArgs &args) {}
 
 template <>
+size_t EncodeMemoryPrefetch<Family>::getSizeForAdditionalMemoryPrefetch(const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment) { return 0u; }
+
+template <>
+void EncodeMemoryPrefetch<Family>::programAdditionalMemoryPrefetch(LinearStream &commandStream, const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment) {}
+
+template <>
 size_t EncodeWA<Family>::getAdditionalPipelineSelectSize(Device &device, bool isRcs) {
     size_t size = 0;
     const auto &productHelper = device.getProductHelper();
@@ -724,12 +731,12 @@ void EncodeComputeMode<Family>::programComputeModeCommand(LinearStream &csr, Sta
     using FORCE_NON_COHERENT = typename STATE_COMPUTE_MODE::FORCE_NON_COHERENT;
 
     STATE_COMPUTE_MODE stateComputeMode = Family::cmdInitStateComputeMode;
-    auto maskBits = stateComputeMode.getMaskBits();
+    auto maskBits = stateComputeMode.getMask();
 
     stateComputeMode.setForceNonCoherent(FORCE_NON_COHERENT::FORCE_NON_COHERENT_FORCE_GPU_NON_COHERENT);
     maskBits |= Family::stateComputeModeForceNonCoherentMask;
 
-    stateComputeMode.setMaskBits(maskBits);
+    stateComputeMode.setMask(maskBits);
 
     auto buffer = csr.getSpace(sizeof(STATE_COMPUTE_MODE));
     *reinterpret_cast<STATE_COMPUTE_MODE *>(buffer) = stateComputeMode;
@@ -775,7 +782,7 @@ void EncodeStoreMMIO<Family>::appendFlags(MI_STORE_REGISTER_MEM *storeRegMem, bo
 
 template <>
 void EncodeSurfaceState<Family>::appendImageCompressionParams(R_SURFACE_STATE *surfaceState, GraphicsAllocation *allocation,
-                                                              GmmHelper *gmmHelper, bool imageFromBuffer, ImagePlane plane) {
+                                                              bool imageFromBuffer, ImagePlane plane) {
 }
 
 template <>

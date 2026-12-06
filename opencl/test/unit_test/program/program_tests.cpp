@@ -40,6 +40,7 @@
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_ail_configuration.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_compiler_interface.h"
 #include "shared/test/common/mocks/mock_compilers.h"
 #include "shared/test/common/mocks/mock_debugger.h"
@@ -110,6 +111,12 @@ class SucceedingGenBinaryProgram : public MockProgram {
   public:
     using MockProgram::MockProgram;
     cl_int processGenBinary(ClDevice &clDevice) override { return CL_SUCCESS; }
+};
+
+class OutOfResourcesGenBinaryProgram : public MockProgram {
+  public:
+    using MockProgram::MockProgram;
+    cl_int processGenBinary(ClDevice &clDevice) override { return CL_OUT_OF_RESOURCES; }
 };
 
 using ProgramFromBinaryTest = ProgramFromBinaryFixture;
@@ -646,6 +653,93 @@ TEST_F(ProgramFromBinaryTest, GivenUsmPoolAnd2MBAlignmentEnabledWhenProgramIsBei
     EXPECT_EQ(1u, usmGlobalSurfaceAllocPool->freeSVMAllocCalled);
 }
 
+class ProgramFromBinaryGlobalSurfacesUsedByGpuTest : public ProgramFromBinaryTest {
+  public:
+    void SetUp() override {
+        ProgramFromBinaryFixture::SetUp();
+        this->svmAllocsManager = this->pContext->getSVMAllocsManager();
+        ASSERT_NE(nullptr, this->svmAllocsManager);
+
+        pProgram->build(pProgram->getDevices(), nullptr);
+
+        this->usmConstantSurfaceAllocPool = new MockUsmMemAllocPool;
+        this->usmGlobalSurfaceAllocPool = new MockUsmMemAllocPool;
+
+        pClDevice->getDevice().resetUsmConstantSurfaceAllocPool(this->usmConstantSurfaceAllocPool);
+        pClDevice->getDevice().resetUsmGlobalSurfaceAllocPool(this->usmGlobalSurfaceAllocPool);
+
+        auto mockProductHelper = new MockProductHelper;
+        pClDevice->getDevice().getRootDeviceEnvironmentRef().productHelper.reset(mockProductHelper);
+        mockProductHelper->is2MBLocalMemAlignmentEnabledResult = true;
+
+        this->linkerInput.traits.exportsGlobalConstants = true;
+        this->linkerInput.traits.exportsGlobalVariables = true;
+
+        auto &device = pClDevice->getDevice();
+        auto &buildInfo = pProgram->buildInfos[pClDevice->getRootDeviceIndex()];
+        buildInfo.constantSurface.reset(allocateGlobalsSurface(this->svmAllocsManager, device, this->initData.size(), 0u, true, &this->linkerInput, this->initData.data()));
+        buildInfo.globalSurface.reset(allocateGlobalsSurface(this->svmAllocsManager, device, this->initData.size(), 0u, false, &this->linkerInput, this->initData.data()));
+        ASSERT_NE(nullptr, buildInfo.constantSurface);
+        ASSERT_NE(nullptr, buildInfo.globalSurface);
+        this->releasedConstantAddress = buildInfo.constantSurface->getGpuAddress();
+        this->releasedGlobalAddress = buildInfo.globalSurface->getGpuAddress();
+        EXPECT_TRUE(this->usmConstantSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(this->releasedConstantAddress)));
+        EXPECT_TRUE(this->usmGlobalSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(this->releasedGlobalAddress)));
+
+        this->csr = device.getDefaultEngine().commandStreamReceiver;
+        this->notReadyTaskCount = *this->csr->getTagAddress() + 1;
+        buildInfo.constantSurface->getGraphicsAllocation()->updateTaskCount(this->notReadyTaskCount, this->csr->getOsContext().getContextId());
+        buildInfo.globalSurface->getGraphicsAllocation()->updateTaskCount(this->notReadyTaskCount, this->csr->getOsContext().getContextId());
+    }
+
+    void expectReleasedPoolChunksAreNotReusedUntilGpuWorkCompletes() {
+        auto &device = pClDevice->getDevice();
+        std::unique_ptr<SharedPoolAllocation> newConstantSurface(allocateGlobalsSurface(this->svmAllocsManager, device, this->initData.size(), 0u, true, &this->linkerInput, this->initData.data()));
+        std::unique_ptr<SharedPoolAllocation> newGlobalSurface(allocateGlobalsSurface(this->svmAllocsManager, device, this->initData.size(), 0u, false, &this->linkerInput, this->initData.data()));
+        ASSERT_NE(nullptr, newConstantSurface);
+        ASSERT_NE(nullptr, newGlobalSurface);
+        EXPECT_TRUE(this->usmConstantSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(newConstantSurface->getGpuAddress())));
+        EXPECT_TRUE(this->usmGlobalSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(newGlobalSurface->getGpuAddress())));
+        EXPECT_NE(this->releasedConstantAddress, newConstantSurface->getGpuAddress());
+        EXPECT_NE(this->releasedGlobalAddress, newGlobalSurface->getGpuAddress());
+
+        EXPECT_EQ(1u, this->usmConstantSurfaceAllocPool->deferredFreeChunks.size());
+        EXPECT_EQ(1u, this->usmGlobalSurfaceAllocPool->deferredFreeChunks.size());
+
+        *this->csr->getTagAddress() = this->notReadyTaskCount;
+        this->usmConstantSurfaceAllocPool->reclaimDeferredFreeChunks();
+        this->usmGlobalSurfaceAllocPool->reclaimDeferredFreeChunks();
+        EXPECT_TRUE(this->usmConstantSurfaceAllocPool->deferredFreeChunks.empty());
+        EXPECT_TRUE(this->usmGlobalSurfaceAllocPool->deferredFreeChunks.empty());
+    }
+
+    SVMAllocsManager *svmAllocsManager = nullptr;
+    MockUsmMemAllocPool *usmConstantSurfaceAllocPool = nullptr;
+    MockUsmMemAllocPool *usmGlobalSurfaceAllocPool = nullptr;
+    std::vector<unsigned char> initData = std::vector<unsigned char>(1024, 0x5B);
+    WhiteBox<NEO::LinkerInput> linkerInput;
+    uint64_t releasedConstantAddress = 0;
+    uint64_t releasedGlobalAddress = 0;
+    CommandStreamReceiver *csr = nullptr;
+    TagAddressType notReadyTaskCount = 0;
+};
+
+TEST_F(ProgramFromBinaryGlobalSurfacesUsedByGpuTest, GivenUsmPoolAnd2MBAlignmentEnabledAndGlobalBuffersUsedByGpuWhenProgramIsBeingRebuildThenTheirPoolChunksAreNotReusedUntilGpuWorkCompletes) {
+    auto &buildInfo = pProgram->buildInfos[pClDevice->getRootDeviceIndex()];
+    pProgram->processGenBinary(*pClDevice);
+    EXPECT_EQ(nullptr, buildInfo.constantSurface);
+    EXPECT_EQ(nullptr, buildInfo.globalSurface);
+
+    this->expectReleasedPoolChunksAreNotReusedUntilGpuWorkCompletes();
+}
+
+TEST_F(ProgramFromBinaryGlobalSurfacesUsedByGpuTest, GivenUsmPoolAnd2MBAlignmentEnabledAndGlobalBuffersUsedByGpuWhenProgramIsDestroyedThenTheirPoolChunksAreNotReusedUntilGpuWorkCompletes) {
+    pProgram->release();
+    pProgram = nullptr;
+
+    this->expectReleasedPoolChunksAreNotReusedUntilGpuWorkCompletes();
+}
+
 TEST_F(ProgramFromBinaryTest, GivenExportedGlobalsAllocatedAsSvmWhenProgramIsBeingRebuildThenOutdatedGlobalBuffersAreFreedViaSvmManager) {
     auto svmAllocsManager = this->pContext->getSVMAllocsManager();
     ASSERT_NE(nullptr, svmAllocsManager);
@@ -974,7 +1068,7 @@ HWTEST_F(ProgramFromBinaryTest, givenProgramWhenCleanCurrentKernelInfoIsCalledBu
     pProgram->cleanCurrentKernelInfo(rootDeviceIndex);
     if (!isIsaPooled) {
         EXPECT_FALSE(csr.getDeferredAllocations().peekIsEmpty());
-        EXPECT_EQ(csr.getDeferredAllocations().peekHead(), kernelAllocation);
+        EXPECT_EQ(MockAllocationsList::whiteboxCast(csr.getDeferredAllocations()).peekFront(), kernelAllocation);
     } else {
         EXPECT_TRUE(csr.getDeferredAllocations().peekIsEmpty());
     }
@@ -1768,13 +1862,25 @@ TEST_F(ProgramFromSourceTest, GivenSpecificParamatersWhenLinkingProgramThenSucce
     // fail linking - linked code is corrupted and cannot be postprocessed
     auto p2 = std::make_unique<FailingGenBinaryProgram>(pProgram->getDevices());
     retVal = p2->link(p2->getDevices(), nullptr, 1, &program);
-    EXPECT_EQ(CL_INVALID_BINARY, retVal);
+    EXPECT_EQ(CL_LINK_PROGRAM_FAILURE, retVal);
     p2.reset(nullptr);
 
     // link successfully
     zebinPtr->setAsMockCompilerReturnedBinary();
     retVal = pProgram->link(pProgram->getDevices(), nullptr, 1, &program);
     EXPECT_EQ(CL_SUCCESS, retVal);
+}
+
+TEST_F(ProgramFromSourceTest, GivenProcessGenBinaryFailsWithOtherErrorThanInvalidBinaryWhenLinkingProgramThenThisErrorIsReturned) {
+    zebinPtr->setAsMockCompilerReturnedBinary();
+    cl_program program = pProgram;
+
+    retVal = pProgram->compile(pProgram->getDevices(), nullptr, 0, nullptr, nullptr);
+    EXPECT_EQ(CL_SUCCESS, retVal);
+
+    auto failingProgram = std::make_unique<OutOfResourcesGenBinaryProgram>(pProgram->getDevices());
+    retVal = failingProgram->link(failingProgram->getDevices(), nullptr, 1, &program);
+    EXPECT_EQ(CL_OUT_OF_RESOURCES, retVal);
 }
 
 TEST_F(ProgramFromSourceTest, GivenLinkFailureWhenCreatingLibraryThenCorrectErrorIsReturned) {
@@ -1951,14 +2057,6 @@ HWTEST2_F(ProgramTests, givenDebugFlagSetToWbWhenGetInternalOptionsThenCorrectBu
     EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=7 -cl-load-cache-default=4"));
 }
 
-HWTEST2_F(ProgramTests, givenDebugFlagSetToWbpWhenGetInternalOptionsThenCorrectBuildOptionIsSet, IsAtLeastXe3pCore) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.OverrideL1CachePolicyInSurfaceStateAndStateless.set(0);
-    MockProgram program(pContext, false, toClDeviceVector(*pClDevice));
-    auto internalOptions = program.getInternalOptions();
-    EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=18 -cl-load-cache-default=25"));
-}
-
 HWTEST2_F(ProgramTests, givenDebugFlagSetForceAllResourcesUncachedWhenGetInternalOptionsThenCorrectBuildOptionIsSet, IsWithinXeCoreAndXe3Core) {
     DebugManagerStateRestore restorer;
     debugManager.flags.OverrideL1CachePolicyInSurfaceStateAndStateless.set(2);
@@ -1966,15 +2064,6 @@ HWTEST2_F(ProgramTests, givenDebugFlagSetForceAllResourcesUncachedWhenGetInterna
     MockProgram program(pContext, false, toClDeviceVector(*pClDevice));
     auto internalOptions = program.getInternalOptions();
     EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=2 -cl-load-cache-default=2"));
-}
-
-HWTEST2_F(ProgramTests, givenDebugFlagSetForceAllResourcesUncachedWhenGetInternalOptionsThenCorrectBuildOptionIsSet, IsAtLeastXe3pCore) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.OverrideL1CachePolicyInSurfaceStateAndStateless.set(2);
-    debugManager.flags.ForceAllResourcesUncached.set(true);
-    MockProgram program(pContext, false, toClDeviceVector(*pClDevice));
-    auto internalOptions = program.getInternalOptions();
-    EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=18 -cl-load-cache-default=18"));
 }
 
 HWTEST2_F(ProgramTests, givenDefaultL1CachePolicyWhenGetInternalOptionsThenCorrectBuildOptionIsSet, IsWithinXeCoreAndXe3Core) {
@@ -1985,12 +2074,6 @@ HWTEST2_F(ProgramTests, givenDefaultL1CachePolicyWhenGetInternalOptionsThenCorre
     } else {
         EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=7 -cl-load-cache-default=4"));
     }
-}
-
-HWTEST2_F(ProgramTests, givenDefaultL1CachePolicyWhenGetInternalOptionsThenCorrectBuildOptionIsSet, IsAtLeastXe3pCore) {
-    MockProgram program(pContext, false, toClDeviceVector(*pClDevice));
-    auto internalOptions = program.getInternalOptions();
-    EXPECT_TRUE(CompilerOptions::contains(internalOptions, "-cl-store-cache-default=30 -cl-load-cache-default=25"));
 }
 
 TEST_F(ProgramTests, WhenCreatingProgramThenBindlessIsEnabledOnlyIfDebugFlagIsEnabled) {

@@ -7,6 +7,7 @@
 
 #include "level_zero/api/opencl/source/kernel/leo_kernel.h"
 
+#include "shared/source/command_container/cmdcontainer.h"
 #include "shared/source/command_container/implicit_scaling.h"
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/execution_environment/root_device_environment.h"
@@ -14,16 +15,21 @@
 #include "shared/source/helpers/get_info.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/kernel_helpers.h"
+#include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/source/program/kernel_info.h"
 
 #include "level_zero/api/opencl/source/cl_device/leo_cl_device.h"
+#include "level_zero/api/opencl/source/context/leo_context.h"
 #include "level_zero/api/opencl/source/helpers/l0_to_cl_return_types_mapper.h"
 #include "level_zero/api/opencl/source/helpers/leo_cl_validators.h"
 #include "level_zero/api/opencl/source/helpers/leo_get_info_status_mapper.h"
 #include "level_zero/api/opencl/source/kernel/leo_kernel_info_cl.h"
 #include "level_zero/api/opencl/source/l0_dispatch/leo_l0_dispatch.h"
 #include "level_zero/api/opencl/source/mem_obj/leo_buffer.h"
+#include "level_zero/core/source/cmdlist/cmdlist.h"
 #include "level_zero/core/source/device/device.h"
+
+#include <algorithm>
 
 namespace NEO {
 namespace LEO {
@@ -32,15 +38,17 @@ Kernel::Kernel(std::map<uint32_t, ze_kernel_handle_t> kernelHandles, Program *pr
     : argsSet(static_cast<L0::KernelImp *>(L0::Kernel::fromHandle(kernelHandles.begin()->second))->getPrivateState().kernelArgHandlers.size(), false),
       kernelHandles(std::move(kernelHandles)), program(program) {
     program->incRefInternal();
+    program->retainForKernel();
 }
 
-Kernel::Kernel(Kernel *sourceKernel) : argsSet(sourceKernel->argsSet), imageArgs(sourceKernel->imageArgs), sharedObjArgs(sourceKernel->sharedObjArgs), program(sourceKernel->program), executionType(sourceKernel->executionType) {
+Kernel::Kernel(Kernel *sourceKernel) : argsSet(sourceKernel->argsSet), imageArgs(sourceKernel->imageArgs), sharedObjArgs(sourceKernel->sharedObjArgs), svmExecInfoAllocations(sourceKernel->svmExecInfoAllocations), usmExecInfoAllocations(sourceKernel->usmExecInfoAllocations), svmExecInfoHasSharedSystemPointer(sourceKernel->svmExecInfoHasSharedSystemPointer), usmExecInfoHasSharedSystemPointer(sourceKernel->usmExecInfoHasSharedSystemPointer), program(sourceKernel->program), executionType(sourceKernel->executionType) {
     for (const auto &[rootDeviceIndex, kernelHandle] : sourceKernel->kernelHandles) {
         this->kernelHandles[rootDeviceIndex] = static_cast<L0::KernelImp *>(L0::Kernel::fromHandle(kernelHandle))->makeDependentClone().release();
     }
     this->clonedFromKernel = sourceKernel;
     this->clonedFromKernel->incRefInternal();
     program->incRefInternal();
+    program->retainForKernel();
 }
 
 Kernel::~Kernel() {
@@ -50,6 +58,7 @@ Kernel::~Kernel() {
     if (this->clonedFromKernel) {
         this->clonedFromKernel->decRefInternal();
     }
+    program->releaseForKernel();
     program->decRefInternal();
 }
 
@@ -165,6 +174,9 @@ cl_int Kernel::getWorkGroupInfo(cl_device_id device,
     }
 
     if (paramName == CL_KERNEL_LOCAL_SIZE_FOR_SUB_GROUP_COUNT) {
+        if (!inputValue || inputValueSize != sizeof(size_t)) {
+            return CL_INVALID_VALUE;
+        }
         if (!paramValue) {
             return CL_INVALID_VALUE;
         }
@@ -418,6 +430,11 @@ cl_int Kernel::setupDispatch(const ClDevice &clDevice, cl_uint workDim, const si
     uint32_t lws[3] = {1, 1, 1};
 
     if (localWorkSize) {
+        for (cl_uint i = 0; i < workDim; ++i) {
+            if (localWorkSize[i] == 0) [[unlikely]] {
+                return CL_INVALID_WORK_GROUP_SIZE;
+            }
+        }
         lws[0] = static_cast<uint32_t>(localWorkSize[0]);
         if (workDim > 1) {
             lws[1] = static_cast<uint32_t>(localWorkSize[1]);
@@ -534,6 +551,63 @@ cl_int Kernel::setIndirectAccess(cl_kernel_exec_info flag, cl_bool val) {
         }
     }
     return result;
+}
+
+void Kernel::setExecInfoAllocations(cl_kernel_exec_info paramName, void *const *pointers, size_t numPointers) {
+    auto lock = this->takeOwnership();
+    const bool isSvmList = (paramName == CL_KERNEL_EXEC_INFO_SVM_PTRS);
+    auto &execInfoAllocations = isSvmList ? this->svmExecInfoAllocations : this->usmExecInfoAllocations;
+    auto &execInfoHasSharedSystemPointer = isSvmList ? this->svmExecInfoHasSharedSystemPointer : this->usmExecInfoHasSharedSystemPointer;
+    execInfoAllocations.clear();
+    execInfoHasSharedSystemPointer = false;
+    auto svmAllocsManager = this->getContext()->getSvmAllocsManager();
+    for (const auto &[rootDeviceIndex, kernelHandle] : this->kernelHandles) {
+        std::vector<GraphicsAllocation *> rootDeviceAllocations;
+        for (size_t i = 0; i < numPointers; i++) {
+            auto allocationData = svmAllocsManager ? svmAllocsManager->getSVMAlloc(pointers[i]) : nullptr;
+            if (allocationData == nullptr) {
+                execInfoHasSharedSystemPointer = true;
+                continue;
+            }
+            if (auto graphicsAllocation = allocationData->gpuAllocations.getGraphicsAllocation(rootDeviceIndex)) {
+                rootDeviceAllocations.push_back(graphicsAllocation);
+            }
+        }
+        if (!rootDeviceAllocations.empty()) {
+            execInfoAllocations.emplace(rootDeviceIndex, std::move(rootDeviceAllocations));
+        }
+    }
+
+    for (const auto &[rootDeviceIndex, kernelHandle] : this->kernelHandles) {
+        auto &l0KernelState = this->getL0Object(rootDeviceIndex)->getPrivateState();
+        l0KernelState.execInfoUsesSystemMemory = this->svmExecInfoHasSharedSystemPointer || this->usmExecInfoHasSharedSystemPointer;
+        l0KernelState.execInfoUsesImportedAllocation = false;
+        for (const auto *allocationsPerRootDevice : {&this->svmExecInfoAllocations, &this->usmExecInfoAllocations}) {
+            auto rootDeviceAllocations = allocationsPerRootDevice->find(rootDeviceIndex);
+            if (rootDeviceAllocations == allocationsPerRootDevice->end()) {
+                continue;
+            }
+            const auto &allocations = rootDeviceAllocations->second;
+            l0KernelState.execInfoUsesSystemMemory |= L0::CommandList::containsSystemAllocation(allocations);
+            l0KernelState.execInfoUsesImportedAllocation |= std::any_of(allocations.begin(), allocations.end(), [](const auto allocation) { return allocation->getIsImported(); });
+        }
+    }
+}
+
+void Kernel::addExecInfoAllocationsToResidency(ze_command_list_handle_t commandList, uint32_t rootDeviceIndex) const {
+    if (this->svmExecInfoAllocations.empty() && this->usmExecInfoAllocations.empty()) [[likely]] {
+        return;
+    }
+    auto &commandContainer = L0::CommandList::fromHandle(commandList)->getCmdContainer();
+    for (const auto *execInfoAllocations : {&this->svmExecInfoAllocations, &this->usmExecInfoAllocations}) {
+        auto rootDeviceAllocations = execInfoAllocations->find(rootDeviceIndex);
+        if (rootDeviceAllocations == execInfoAllocations->end()) {
+            continue;
+        }
+        for (auto allocation : rootDeviceAllocations->second) {
+            commandContainer.addToResidencyContainer(allocation);
+        }
+    }
 }
 
 cl_int Kernel::setThreadArbitrationPolicy(uint32_t flag) {

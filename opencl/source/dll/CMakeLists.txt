@@ -11,7 +11,6 @@ set(RUNTIME_SRCS_DLL_BASE
     ${NEO_SHARED_DIRECTORY}/gmm_helper/resource_info.cpp
     ${NEO_SHARED_DIRECTORY}/gmm_helper/page_table_mngr.cpp
     ${NEO_SHARED_DIRECTORY}/helpers/abort.cpp
-    ${NEO_SHARED_DIRECTORY}/helpers/allow_deferred_deleter.cpp
     ${NEO_SHARED_DIRECTORY}/helpers/debug_helpers.cpp
     ${NEO_SHARED_DIRECTORY}/helpers/file_io.cpp
     ${NEO_SHARED_DIRECTORY}/utilities/cpuintrinsics.cpp
@@ -23,7 +22,6 @@ set(RUNTIME_SRCS_DLL_BASE
     ${NEO_SOURCE_DIR}/opencl/source/helpers/api_specific_config_ocl.cpp
 
     ${HW_SRC_LINK}
-    ${EXPORTS_FILENAME}
     $<TARGET_OBJECTS:neo_shared_dlls_precompiled_objects>
 )
 

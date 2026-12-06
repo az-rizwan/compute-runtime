@@ -103,6 +103,9 @@ GraphicsAllocation *MockMemoryManager::allocateGraphicsMemoryWithProperties(cons
 GraphicsAllocation *MockMemoryManager::allocateGraphicsMemoryWithProperties(const AllocationProperties &properties, const void *ptr) {
     validateAllocateProperties(properties);
     lastAllocationProperties.reset(new AllocationProperties(properties));
+    if (failAllocateGraphicsMemoryWithProperties) {
+        return nullptr;
+    }
     if (returnFakeAllocation) {
         auto *allocation{new GraphicsAllocation(properties.rootDeviceIndex, 1u /*num gmms*/, properties.allocationType, const_cast<void *>(ptr), dummyAddress, properties.size, 0, MemoryPool::system4KBPages, maxOsContextCount)};
 
@@ -204,6 +207,10 @@ GraphicsAllocation *MockMemoryManager::allocateGraphicsMemoryWithAlignment(const
     if (returnMockGAFromHostPool) {
         return mockGa;
     }
+    return OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment(allocationData);
+}
+
+GraphicsAllocation *MockMemoryManager::allocateSystemMemoryWithAlignment(const AllocationData &allocationData) {
     if (failInAllocateWithSizeAndAlignment) {
         return nullptr;
     }
@@ -212,7 +219,7 @@ GraphicsAllocation *MockMemoryManager::allocateGraphicsMemoryWithAlignment(const
         allocationCreated = true;
         alignAllocationData = allocationData;
     }
-    return OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment(allocationData);
+    return OsAgnosticMemoryManager::allocateSystemMemoryWithAlignment(allocationData);
 }
 
 GraphicsAllocation *MockMemoryManager::allocate32BitGraphicsMemory(uint32_t rootDeviceIndex, size_t size, const void *ptr, AllocationType allocationType) {
@@ -229,11 +236,6 @@ GraphicsAllocation *MockMemoryManager::allocate32BitGraphicsMemoryImpl(const All
         return nullptr;
     }
     return OsAgnosticMemoryManager::allocate32BitGraphicsMemoryImpl(allocationData);
-}
-
-void MockMemoryManager::forceLimitedRangeAllocator(uint32_t rootDeviceIndex, uint64_t range) {
-    auto &productHelper = executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->getHelper<ProductHelper>();
-    getGfxPartition(rootDeviceIndex)->init(range, 0, 0, gfxPartitions.size(), false, 0u, range + 1, &productHelper);
 }
 
 bool MockMemoryManager::hasPageFaultsEnabled(const Device &neoDevice) {
@@ -378,6 +380,9 @@ OsContext *MockMemoryManagerWithDebuggableOsContext::createAndRegisterOsContext(
 
 void MockMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation) {
     freeGraphicsMemoryCalled++;
+    if (stopFailingAllocateGraphicsMemoryWithPropertiesOnFree) {
+        failAllocateGraphicsMemoryWithProperties = false;
+    }
     OsAgnosticMemoryManager::freeGraphicsMemoryImpl(gfxAllocation);
 }
 
@@ -401,6 +406,7 @@ AddressRange MockMemoryManager::reserveGpuAddressOnHeap(const uint64_t requiredS
 
 void MockMemoryManager::freeGpuAddress(AddressRange addressRange, uint32_t rootDeviceIndex) {
     freeGpuAddressCalled++;
+    this->freeGpuAddressRootDeviceIndicesPassed.push_back(rootDeviceIndex);
     return OsAgnosticMemoryManager::freeGpuAddress(addressRange, rootDeviceIndex);
 }
 
@@ -456,7 +462,7 @@ AddressRange MockMemoryManager::reserveCpuAddress(const uint64_t requiredStartAd
 }
 
 void *MockMemoryManager::createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices,
-                                                                         AllocationProperties &properties,
+                                                                         const AllocationProperties &properties,
                                                                          MultiGraphicsAllocation &multiGraphicsAllocation) {
     if (isMockEventPoolCreateMemoryManager) {
         return nullptr;
@@ -558,26 +564,26 @@ bool MockMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllo
     return OsAgnosticMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, memoryflags, offset);
 }
 
-bool MockMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) {
+bool MockMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) {
     passedMapPhysicalHostMemoryOffset = offset;
     if (failMapPhysicalToVirtualMemory) {
         return false;
     }
-    return OsAgnosticMemoryManager::mapPhysicalHostMemoryToVirtualMemory(rootDeviceIndices, multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, offset, keepReservationPlaceholder);
+    return OsAgnosticMemoryManager::mapPhysicalHostMemoryToVirtualMemory(rootDeviceIndices, multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, offset, isSvmReservation);
 }
 
-bool MockMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) {
+bool MockMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) {
     // Need to call actual unMapPhysicalDeviceMemoryFromVirtualMemory to ensure the virtual memory is unmapped.
-    bool retVal = OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, osContext, rootDeviceIndex);
+    bool retVal = OsAgnosticMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, osContext);
     if (failUnMapPhysicalToVirtualMemory) { // Return false if unmapping is supposed to fail.
         return false;
     }
     return retVal;
 }
 
-bool MockMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) {
+bool MockMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) {
     // Need to call actual unMapPhysicalDeviceMemoryFromVirtualMemory to ensure the virtual memory is unmapped.
-    bool retVal = OsAgnosticMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, true);
+    bool retVal = OsAgnosticMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, bufferSize, isSvmReservation);
     if (failUnMapPhysicalToVirtualMemory) { // Return false if unmapping is supposed to fail.
         return false;
     }

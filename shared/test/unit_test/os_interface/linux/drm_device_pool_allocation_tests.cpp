@@ -15,6 +15,7 @@
 #include "shared/source/os_interface/linux/allocator_helper.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
 #include "shared/source/os_interface/linux/drm_buffer_object.h"
+#include "shared/source/os_interface/os_context.h"
 #include "shared/source/os_interface/product_helper.h"
 #include "shared/source/utilities/heap_allocator.h"
 #include "shared/test/common/libult/linux/drm_mock_helper.h"
@@ -46,6 +47,44 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenMemoryInfoWhenAllocateWithAlignment
     EXPECT_EQ(static_cast<int>(ioctlHelper->createGemExtHandle), allocation->getBO()->peekHandle());
 
     memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenMemoryInfoAndMultipleMemoryBanksWhenAllocateWithAlignmentThenAllocationHasDefaultGmm) {
+    debugManager.flags.EnableBOMmapCreate.set(-1);
+    setUpSingleDeviceMemoryRegion(*mock);
+
+    AllocationData allocationData;
+    allocationData.size = MemoryConstants::pageSize64k;
+    allocationData.storageInfo.memoryBanks = 0b11;
+
+    auto allocation = static_cast<DrmAllocation *>(memoryManager->allocateGraphicsMemoryWithAlignment(allocationData));
+
+    ASSERT_NE(nullptr, allocation);
+    EXPECT_EQ(1u, ioctlHelper->createGemExtCalls.size());
+    EXPECT_NE(nullptr, allocation->getDefaultGmm());
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenMemoryInfoWhenAllocatingLinearImageThenImageGmmReplacesAndFreesBufferGmm) {
+    setUpSingleDeviceMemoryRegion(*mock);
+
+    ImageDescriptor imgDesc = {};
+    imgDesc.imageType = ImageType::image1D;
+    imgDesc.imageWidth = MemoryConstants::pageSize;
+    auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
+    imgInfo.linearStorage = true;
+
+    AllocationData allocationData;
+    allocationData.imgInfo = &imgInfo;
+
+    auto allocation = makeUniqueGraphicsAllocation(memoryManager, memoryManager->allocateGraphicsMemoryForImage(allocationData));
+
+    ASSERT_NE(nullptr, allocation);
+    EXPECT_EQ(1u, ioctlHelper->createGemExtCalls.size());
+    ASSERT_NE(nullptr, allocation->getDefaultGmm());
+    auto *gmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(allocation->getDefaultGmm()->resourceParamsData.data());
+    EXPECT_EQ(GMM_RESOURCE_TYPE::RESOURCE_1D, gmmResourceParams->Type);
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenMemoryInfoAndNotUseObjectMmapPropertyWhenAllocateWithAlignmentThenUserptrIsUsed) {
@@ -129,6 +168,42 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenCpuAccessRequiredWhenAllocatingInDe
     EXPECT_NE(0u, allocation->getGpuAddress());
 
     memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenCpuAccessRequiredAndLockFailsWhenAllocatingInDevicePoolThenBoIsUnboundAndRangeIsFreedOnlyIfUnbound) {
+    setUpSingleDeviceMemoryRegion(*mock);
+    mock->setBindAvailable();
+    ioctlHelper->vmBindAvailable = true;
+    ioctlHelper->deferBackingEnabledForAllocation = true;
+    executionEnvironment->rootDeviceEnvironments[rootDeviceIndex]->memoryOperationsInterface = DrmMemoryOperationsHandler::create(*mock, rootDeviceIndex, false);
+    VariableBackup<decltype(memoryManager->mmapFunction)> mmapBackup(&memoryManager->mmapFunction, [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return MAP_FAILED; });
+
+    auto gfxPartition = new MockGfxPartition();
+    gfxPartition->callBasefreeGpuAddressRange = true;
+    gfxPartition->init(defaultHwInfo->capabilityTable.gpuAddressSpace, getSizeToReserve(), 0, 1, false, 0u, defaultHwInfo->capabilityTable.gpuAddressSpace + 1, nullptr);
+    memoryManager->overrideGfxPartition(gfxPartition);
+
+    MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Success;
+    AllocationData allocData{};
+    allocData.size = MemoryConstants::pageSize64k;
+    allocData.flags.requiresCpuAccess = true;
+    allocData.type = AllocationType::buffer;
+    allocData.rootDeviceIndex = rootDeviceIndex;
+
+    for (const bool unbindFails : {false, true}) {
+        ioctlHelper->vmBindCalled = 0u;
+        ioctlHelper->vmUnbindCalled = 0u;
+        ioctlHelper->vmUnbindResult = unbindFails ? -1 : 0;
+        gfxPartition->freeGpuAddressRangeCalled = 0u;
+
+        auto allocation = memoryManager->allocateGraphicsMemoryInDevicePool(allocData, status);
+
+        EXPECT_EQ(nullptr, allocation);
+        EXPECT_EQ(MemoryManager::AllocationStatus::Error, status);
+        EXPECT_EQ(1u, ioctlHelper->vmBindCalled);
+        EXPECT_NE(0u, ioctlHelper->vmUnbindCalled);
+        EXPECT_EQ(unbindFails ? 0u : 1u, gfxPartition->freeGpuAddressRangeCalled);
+    }
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenWriteCombinedAllocationWhenAllocatingInDevicePoolThenAllocationIsLockedAndLockedPtrIsUsedAsGpuAddress) {
@@ -216,10 +291,8 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenSupportedTypeWhenAllocatingInDevice
             auto gmmHelper = device->getGmmHelper();
             auto gfxPartition = memoryManager->getGfxPartition(0);
             if (allocation->getAllocationType() == AllocationType::svmGpu) {
-                if (!memoryManager->isLimitedRange(0)) {
-                    EXPECT_LT(gmmHelper->canonize(gfxPartition->getHeapBase(HeapIndex::heapSvm)), gpuAddress);
-                    EXPECT_GT(gmmHelper->canonize(gfxPartition->getHeapLimit(HeapIndex::heapSvm)), gpuAddress);
-                }
+                EXPECT_LT(gmmHelper->canonize(gfxPartition->getHeapBase(HeapIndex::heapSvm)), gpuAddress);
+                EXPECT_GT(gmmHelper->canonize(gfxPartition->getHeapLimit(HeapIndex::heapSvm)), gpuAddress);
             } else if (memoryManager->heapAssigners[rootDeviceIndex]->useInternal32BitHeap(allocation->getAllocationType())) {
                 EXPECT_LT(gmmHelper->canonize(gfxPartition->getHeapBase(HeapIndex::heapInternalDeviceMemory)), gpuAddress);
                 EXPECT_GT(gmmHelper->canonize(gfxPartition->getHeapLimit(HeapIndex::heapInternalDeviceMemory)), gpuAddress);
@@ -307,7 +380,7 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenAlignmentAndSizeWhenMmapReturnsUnal
     };
 
     memoryManager->munmapFunction = [](void *addr, size_t len) throw() {
-        DrmMemoryManagerLocalMemoryTest::munmapCalledCount++;
+        munmapCalledCount++;
         return 0;
     };
 
@@ -343,7 +416,7 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenAlignmentAndSizeWhenMmapReturnsAlig
     };
 
     memoryManager->munmapFunction = [](void *addr, size_t len) throw() {
-        DrmMemoryManagerLocalMemoryTest::munmapCalledCount++;
+        munmapCalledCount++;
         return 0;
     };
 
@@ -587,43 +660,144 @@ static const AllocationType allocation57Bit[] = {
     AllocationType::sharedBuffer,
 };
 
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenInvalidCacheRegionWhenMmapReturnsUnalignedPointerThenReleaseUnalignedPartsEarly) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.EnableBOMmapCreate.set(-1);
-
-    std::vector<MemoryRegion> regionInfo(2);
-    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 0};
-    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
-
-    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
-    mock->ioctlCallsCount = 0;
+TEST_F(DrmMemoryManagerDeferBackingTest, givenInvalidCacheRegionWhenAllocatingWithAlignmentThenBoIsNotBoundAndReservationIsReleased) {
+    static size_t unmappedSize;
+    VariableBackup<uint32_t> munmapCalledCountBackup(&munmapCalledCount, 0u);
+    VariableBackup<size_t> unmappedSizeBackup(&unmappedSize, 0u);
+    VariableBackup<decltype(memoryManager->mmapFunction)> mmapBackup(&memoryManager->mmapFunction, [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return addr; });
+    VariableBackup<decltype(memoryManager->munmapFunction)> munmapBackup(&memoryManager->munmapFunction, [](void *addr, size_t len) throw() {
+        munmapCalledCount++;
+        unmappedSize = len;
+        return 0; });
 
     AllocationData allocationData;
     allocationData.size = MemoryConstants::pageSize64k;
-
-    memoryManager->mmapFunction = [](void *addr, size_t len, int prot,
-                                     int flags, int fd, off_t offset) throw() {
-        if (addr == 0) {
-            return reinterpret_cast<void *>(0x12345678);
-        } else {
-            return addr;
-        }
-    };
-
-    memoryManager->munmapFunction = [](void *addr, size_t len) throw() {
-        munmapCalledCount++;
-        return 0;
-    };
-    munmapCalledCount = 0;
     allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::none);
-    auto allocation = memoryManager->createAllocWithAlignment(allocationData, MemoryConstants::pageSize, MemoryConstants::pageSize64k, MemoryConstants::pageSize64k, 0u);
+    memoryManager->releaseGpuRangeCalled = 0u;
+
+    auto allocation = memoryManager->createAllocWithAlignment(allocationData, MemoryConstants::pageSize64k, MemoryConstants::pageSize2M, MemoryConstants::pageSize64k, 0u);
 
     EXPECT_EQ(nullptr, allocation);
-    EXPECT_EQ(2u, munmapCalledCount);
-    munmapCalledCount = 0u;
+    EXPECT_EQ(0u, ioctlHelper->vmBindCalled);
+    EXPECT_EQ(1u, memoryManager->releaseGpuRangeCalled);
+    EXPECT_EQ(1u, munmapCalledCount);
+    EXPECT_EQ(MemoryConstants::pageSize64k + MemoryConstants::pageSize2M, unmappedSize);
+}
 
-    memoryManager->mmapFunction = SysCalls::mmap;
-    memoryManager->munmapFunction = SysCalls::munmap;
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenForcePinAndInvalidCacheRegionWhenAllocatingWithAlignmentThenBoIsNotPinned) {
+    setUpSingleDeviceMemoryRegion(*mock);
+    TestedDrmMemoryManager pinningMemoryManager(true, true, false, *executionEnvironment);
+    pinningMemoryManager.allRegisteredEngines[rootDeviceIndex] = EngineControlContainer{device->allEngines};
+    for (auto &engine : pinningMemoryManager.getRegisteredEngines(rootDeviceIndex)) {
+        engine.osContext->incRefInternal();
+    }
+    ASSERT_NE(nullptr, pinningMemoryManager.pinBBs[rootDeviceIndex]);
+
+    pinningMemoryManager.mmapFunction = [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return addr; };
+    pinningMemoryManager.munmapFunction = [](void *addr, size_t len) throw() { return 0; };
+
+    AllocationData allocationData;
+    allocationData.size = pinningMemoryManager.pinThreshold;
+    allocationData.flags.forcePin = true;
+    allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::none);
+
+    auto allocation = pinningMemoryManager.createAllocWithAlignment(allocationData, allocationData.size, MemoryConstants::pageSize2M, allocationData.size, 0u);
+
+    EXPECT_EQ(nullptr, allocation);
+    EXPECT_EQ(0, mock->ioctlCount.execbuffer2.load());
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenForcePinAndCacheRegionWhenAllocatingWithAlignmentThenBoIsPinnedWithItsPatIndex) {
+    if (defaultHwInfo->caps.numCacheRegions == 0) {
+        GTEST_SKIP();
+    }
+    setUpSingleDeviceMemoryRegion(*mock);
+    mock->setBindAvailable();
+    ioctlHelper->vmBindAvailable = true;
+    setUpCacheRegions();
+
+    TestedDrmMemoryManager pinningMemoryManager(true, true, false, *executionEnvironment);
+    pinningMemoryManager.allRegisteredEngines[rootDeviceIndex] = EngineControlContainer{device->allEngines};
+    for (auto &engine : pinningMemoryManager.getRegisteredEngines(rootDeviceIndex)) {
+        engine.osContext->incRefInternal();
+    }
+    ASSERT_NE(nullptr, pinningMemoryManager.pinBBs[rootDeviceIndex]);
+    pinningMemoryManager.mmapFunction = [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return addr; };
+    pinningMemoryManager.munmapFunction = [](void *addr, size_t len) throw() { return 0; };
+
+    AllocationData allocationData;
+    allocationData.size = pinningMemoryManager.pinThreshold;
+    allocationData.flags.forcePin = true;
+    allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::region1);
+
+    auto allocation = pinningMemoryManager.createAllocWithAlignment(allocationData, allocationData.size, MemoryConstants::pageSize2M, allocationData.size, 0u);
+    ASSERT_NE(nullptr, allocation);
+
+    ASSERT_TRUE(ioctlHelper->receivedVmBind.has_value());
+    EXPECT_EQ(allocation->getBO()->peekPatIndex(), ioctlHelper->receivedVmBind->patIndex);
+    EXPECT_EQ(CacheRegion::region1, allocation->getBO()->peekCacheRegion());
+    pinningMemoryManager.freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerDeferBackingTest, givenCacheRegionWhenAllocatingWithAlignmentThenBoIsBoundWithItsPatIndex) {
+    if (defaultHwInfo->caps.numCacheRegions == 0) {
+        GTEST_SKIP();
+    }
+    setUpCacheRegions();
+
+    VariableBackup<decltype(memoryManager->mmapFunction)> mmapBackup(&memoryManager->mmapFunction, [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return addr; });
+    VariableBackup<decltype(memoryManager->munmapFunction)> munmapBackup(&memoryManager->munmapFunction, [](void *addr, size_t len) throw() { return 0; });
+
+    AllocationData allocationData;
+    allocationData.size = MemoryConstants::pageSize64k;
+    allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::region1);
+
+    auto allocation = memoryManager->createAllocWithAlignment(allocationData, MemoryConstants::pageSize64k, MemoryConstants::pageSize2M, MemoryConstants::pageSize64k, 0u);
+    ASSERT_NE(nullptr, allocation);
+
+    ASSERT_TRUE(ioctlHelper->receivedVmBind.has_value());
+    EXPECT_EQ(allocation->getBO()->peekPatIndex(), ioctlHelper->receivedVmBind->patIndex);
+    EXPECT_EQ(CacheRegion::region1, allocation->getBO()->peekCacheRegion());
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerDeferBackingTest, givenCpuAccessRequiredAndInvalidCacheRegionWhenAllocatingInDevicePoolThenBoIsNotBound) {
+    MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Success;
+    AllocationData allocData{};
+    allocData.size = MemoryConstants::pageSize64k;
+    allocData.flags.requiresCpuAccess = true;
+    allocData.type = AllocationType::buffer;
+    allocData.rootDeviceIndex = rootDeviceIndex;
+    allocData.cacheRegion = static_cast<uint32_t>(CacheRegion::none);
+
+    auto allocation = memoryManager->allocateGraphicsMemoryInDevicePool(allocData, status);
+
+    EXPECT_EQ(nullptr, allocation);
+    EXPECT_EQ(MemoryManager::AllocationStatus::Error, status);
+    EXPECT_EQ(0u, ioctlHelper->vmBindCalled);
+}
+
+TEST_F(DrmMemoryManagerDeferBackingTest, givenCpuAccessRequiredAndCacheRegionWhenAllocatingInDevicePoolThenBoIsBoundWithItsPatIndex) {
+    if (defaultHwInfo->caps.numCacheRegions == 0) {
+        GTEST_SKIP();
+    }
+    setUpCacheRegions();
+
+    MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Success;
+    AllocationData allocData{};
+    allocData.size = MemoryConstants::pageSize64k;
+    allocData.flags.requiresCpuAccess = true;
+    allocData.type = AllocationType::buffer;
+    allocData.rootDeviceIndex = rootDeviceIndex;
+    allocData.cacheRegion = static_cast<uint32_t>(CacheRegion::region1);
+
+    auto allocation = static_cast<DrmAllocation *>(memoryManager->allocateGraphicsMemoryInDevicePool(allocData, status));
+    ASSERT_NE(nullptr, allocation);
+
+    ASSERT_TRUE(ioctlHelper->receivedVmBind.has_value());
+    EXPECT_EQ(allocation->getBO()->peekPatIndex(), ioctlHelper->receivedVmBind->patIndex);
+    EXPECT_EQ(CacheRegion::region1, allocation->getBO()->peekCacheRegion());
+    memoryManager->freeGraphicsMemory(allocation);
 }
 
 HWTEST2_F(DrmMemoryManagerLocalMemoryTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevicePoolIsAllocatedForBufferAndBufferCompressedThenCreateGmmWithCorrectAuxFlags, IsAtMostXeHpgCore) {
@@ -799,6 +973,27 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenDebugVariableSetWhenAllocatingThenF
     EXPECT_EQ(MemoryPool::localMemory, allocation->getMemoryPool());
 
     memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryMultiTileTest, givenChunkSizeBasedColouringPolicyWhenAllocatingInDevicePoolFailsThenNullptrIsReturnedAndAllGmmsAreFreed) {
+    MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Success;
+    AllocationData allocData;
+
+    auto &productHelper = *executionEnvironment->rootDeviceEnvironments[rootDeviceIndex]->productHelper;
+    auto alignmentSize = productHelper.is2MBLocalMemAlignmentEnabled() ? MemoryConstants::pageSize2M : MemoryConstants::pageSize64k;
+    constexpr size_t numAlignedChunks = 18u;
+    constexpr size_t colouringGranularity = 256 * MemoryConstants::kiloByte;
+    allocData.size = numAlignedChunks * alignmentSize;
+    allocData.type = AllocationType::buffer;
+    allocData.storageInfo.memoryBanks = maxNBitValue(MemoryBanks::getBankForLocalMemory(3));
+    allocData.storageInfo.multiStorage = true;
+    allocData.rootDeviceIndex = rootDeviceIndex;
+    allocData.storageInfo.colouringPolicy = ColouringPolicy::chunkSizeBased;
+    allocData.storageInfo.colouringGranularity = colouringGranularity;
+    ioctlHelper->createGemExtResult = -1;
+
+    EXPECT_EQ(nullptr, memoryManager->allocateGraphicsMemoryInDevicePool(allocData, status));
+    EXPECT_EQ(MemoryManager::AllocationStatus::Error, status);
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryMultiTileTest, givenChunkSizeBasedColouringPolicyWhenAllocatingInDevicePoolOnAllMemoryBanksThenDivideAllocationIntoEqualBufferObjectsWithGivenChunkSize) {

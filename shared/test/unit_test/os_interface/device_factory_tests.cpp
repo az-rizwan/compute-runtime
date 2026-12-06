@@ -7,6 +7,7 @@
 
 #include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/product_config_helper.h"
+#include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/os_interface/device_factory.h"
 #include "shared/source/os_interface/os_interface.h"
 #include "shared/source/release_helpers/release_helper/release_helper.h"
@@ -16,6 +17,7 @@
 #include "shared/test/common/helpers/gtest_helpers.h"
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/stream_capture.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_product_helper.h"
@@ -55,6 +57,17 @@ TEST_F(DeviceFactoryTests, givenHwIpVersionOverrideWhenPrepareDeviceEnvironments
     EXPECT_TRUE(success);
     EXPECT_EQ(config, executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->ipVersion.value);
     EXPECT_NE(0u, executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->platform.usDeviceID);
+}
+
+TEST_F(DeviceFactoryTests, givenAffinityMaskNotSelectingAnyDeviceWhenPrepareDeviceEnvironmentsForProductFamilyOverrideIsCalledThenFalseIsReturnedAndEnvironmentIsEmpty) {
+    debugManager.flags.ZE_AFFINITY_MASK.set("99");
+
+    VariableBackup<uint32_t> osContextCountBackup(&MemoryManager::maxOsContextCount);
+    ExecutionEnvironment executionEnvironment{};
+    bool success = DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(executionEnvironment);
+    EXPECT_FALSE(success);
+
+    EXPECT_EQ(0u, executionEnvironment.rootDeviceEnvironments.size());
 }
 
 TEST_F(DeviceFactoryTests, givenHwIpVersionOverrideWhenPrepareDeviceEnvironmentsForProductFamilyOverrideIsCalledWithNumberOfCcsSetToZeroThenFalseIsReturned) {
@@ -244,22 +257,39 @@ struct DeviceFactoryOverrideTest : public ::testing::Test {
 
 TEST_F(DeviceFactoryOverrideTest, givenDebugFlagSetWhenPrepareDeviceEnvironmentsIsCalledThenOverrideGpuAddressSpace) {
     DebugManagerStateRestore restore;
-    debugManager.flags.OverrideGpuAddressSpace.set(12);
+    debugManager.flags.OverrideGpuAddressSpace.set(47);
 
     bool success = DeviceFactory::prepareDeviceEnvironments(executionEnvironment);
 
     EXPECT_TRUE(success);
-    EXPECT_EQ(maxNBitValue(12), executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->capabilityTable.gpuAddressSpace);
+    EXPECT_EQ(maxNBitValue(47), executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->capabilityTable.gpuAddressSpace);
 }
 
 TEST_F(DeviceFactoryOverrideTest, givenDebugFlagSetWhenPrepareDeviceEnvironmentsForProductFamilyOverrideIsCalledThenOverrideGpuAddressSpace) {
     DebugManagerStateRestore restore;
-    debugManager.flags.OverrideGpuAddressSpace.set(12);
+    debugManager.flags.OverrideGpuAddressSpace.set(47);
 
     bool success = DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(executionEnvironment);
 
     EXPECT_TRUE(success);
-    EXPECT_EQ(maxNBitValue(12), executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->capabilityTable.gpuAddressSpace);
+    EXPECT_EQ(maxNBitValue(47), executionEnvironment.rootDeviceEnvironments[0]->getHardwareInfo()->capabilityTable.gpuAddressSpace);
+}
+
+TEST_F(DeviceFactoryOverrideTest, givenGpuAddressSpaceBelow47BitsWhenPrepareDeviceEnvironmentsIsCalledThenFalseIsReturnedAndNoRootDeviceIsCreated) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.OverrideGpuAddressSpace.set(46);
+
+    bool success = DeviceFactory::prepareDeviceEnvironments(executionEnvironment);
+
+    EXPECT_FALSE(success);
+    EXPECT_EQ(0u, executionEnvironment.rootDeviceEnvironments.size());
+}
+
+TEST_F(DeviceFactoryOverrideTest, givenGpuAddressSpaceBelow47BitsWhenPrepareDeviceEnvironmentsForProductFamilyOverrideIsCalledThenFalseIsReturned) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.OverrideGpuAddressSpace.set(46);
+
+    EXPECT_FALSE(DeviceFactory::prepareDeviceEnvironmentsForProductFamilyOverride(executionEnvironment));
 }
 
 TEST_F(DeviceFactoryOverrideTest, givenDebugFlagSetWhenPrepareDeviceEnvironmentsIsCalledThenOverrideRevision) {
@@ -474,7 +504,7 @@ HWTEST_F(DeviceFactoryOverrideTest, GivenAubModeAndDeviceCapsReaderSupportDisabl
         debugManager.flags.ProductFamilyOverride.set("unk");
         debugManager.flags.HardwareInfoOverride.set("default");
         capture.captureStderr();
-        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper));
+        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper, false));
         auto capturedStderr = capture.getCapturedStderr();
 
         EXPECT_TRUE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
@@ -484,7 +514,7 @@ HWTEST_F(DeviceFactoryOverrideTest, GivenAubModeAndDeviceCapsReaderSupportDisabl
         debugManager.flags.ProductFamilyOverride.set(defaultProductFamily);
         debugManager.flags.HardwareInfoOverride.set("default");
         capture.captureStderr();
-        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper));
+        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper, false));
         auto capturedStderr = capture.getCapturedStderr();
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
         EXPECT_TRUE(hasSubstr(capturedStderr, expectedMissingHardwareInfoStderrSubstr));
@@ -494,7 +524,7 @@ HWTEST_F(DeviceFactoryOverrideTest, GivenAubModeAndDeviceCapsReaderSupportDisabl
         debugManager.flags.ProductFamilyOverride.set("unk");
         debugManager.flags.HardwareInfoOverride.set("1x1x1");
         capture.captureStderr();
-        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper));
+        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper, false));
         auto capturedStderr = capture.getCapturedStderr();
         EXPECT_TRUE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingHardwareInfoStderrSubstr));
@@ -505,7 +535,7 @@ HWTEST_F(DeviceFactoryOverrideTest, GivenAubModeAndDeviceCapsReaderSupportDisabl
         debugManager.flags.ProductFamilyOverride.set(defaultProductFamily);
         debugManager.flags.HardwareInfoOverride.set("1x1x1");
         capture.captureStderr();
-        EXPECT_TRUE(DeviceFactory::validateDeviceFlags(*productHelper));
+        EXPECT_TRUE(DeviceFactory::validateDeviceFlags(*productHelper, false));
         auto capturedStderr = capture.getCapturedStderr();
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingHardwareInfoStderrSubstr));
@@ -513,9 +543,38 @@ HWTEST_F(DeviceFactoryOverrideTest, GivenAubModeAndDeviceCapsReaderSupportDisabl
     {
         debugManager.flags.SetCommandStreamReceiver.set(static_cast<int32_t>(CommandStreamReceiverType::hardware));
         capture.captureStderr();
-        EXPECT_TRUE(DeviceFactory::validateDeviceFlags(*productHelper));
+        EXPECT_TRUE(DeviceFactory::validateDeviceFlags(*productHelper, false));
         auto capturedStderr = capture.getCapturedStderr();
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
         EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingHardwareInfoStderrSubstr));
+    }
+}
+
+TEST(DeviceFactoryGmdIdValidation, givenProductDetectedFromGmdIdWhenValidatingDeviceFlagsThenMissingProductFamilyOverrideIsNotReported) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.SetCommandStreamReceiver.set(static_cast<int32_t>(CommandStreamReceiverType::tbx));
+    debugManager.flags.ProductFamilyOverride.set("unk");
+
+    auto productHelper = std::make_unique<MockProductHelper>();
+    std::string expectedMissingProductFamilyStderrSubstr("Missing override for product family, required to set flag ProductFamilyOverride in non hw mode\n");
+    std::string expectedMissingHardwareInfoStderrSubstr("Missing override for hardware info, required to set flag HardwareInfoOverride in non hw mode\n");
+    StreamCapture capture;
+
+    {
+        debugManager.flags.HardwareInfoOverride.set("1x1x1");
+        capture.captureStderr();
+        EXPECT_TRUE(DeviceFactory::validateDeviceFlags(*productHelper, true));
+        auto capturedStderr = capture.getCapturedStderr();
+
+        EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
+    }
+    {
+        debugManager.flags.HardwareInfoOverride.set("default");
+        capture.captureStderr();
+        EXPECT_FALSE(DeviceFactory::validateDeviceFlags(*productHelper, true));
+        auto capturedStderr = capture.getCapturedStderr();
+
+        EXPECT_FALSE(hasSubstr(capturedStderr, expectedMissingProductFamilyStderrSubstr));
+        EXPECT_TRUE(hasSubstr(capturedStderr, expectedMissingHardwareInfoStderrSubstr));
     }
 }

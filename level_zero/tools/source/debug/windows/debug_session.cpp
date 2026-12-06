@@ -19,6 +19,8 @@
 
 #include "StateSaveAreaHeaderWrapper.h"
 
+#include <algorithm>
+
 namespace L0 {
 
 DebugSession *createDebugSessionHelper(const zet_debug_config_t &config, Device *device, int debugFd, void *params);
@@ -534,7 +536,7 @@ ze_result_t DebugSessionWindows::readMemory(ze_device_thread_t thread, const zet
         status = readDefaultMemory(thread, desc, size, buffer);
     } else {
         auto threadId = convertToThreadId(thread);
-        status = slmMemoryAccess<void *, false>(threadId, desc, size, buffer);
+        status = slmMemoryReadV1(threadId, desc, size, buffer);
     }
 
     return status;
@@ -579,7 +581,7 @@ ze_result_t DebugSessionWindows::writeMemory(ze_device_thread_t thread, const ze
         status = writeDefaultMemory(thread, desc, size, buffer);
     } else {
         auto threadId = convertToThreadId(thread);
-        status = slmMemoryAccess<const void *, true>(threadId, desc, size, buffer);
+        status = slmMemoryWriteV1(threadId, desc, size, buffer);
     }
 
     return status;

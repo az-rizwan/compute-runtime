@@ -5,6 +5,9 @@
  *
  */
 
+#include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
+
 #include "level_zero/sysman/source/api/ras/linux/ras_util/sysman_ras_util.h"
 #include "level_zero/sysman/source/sysman_const.h"
 #include "level_zero/sysman/test/unit_tests/sources/linux/mock_sysman_fixture.h"
@@ -1344,6 +1347,22 @@ HWTEST2_F(SysmanRasExpMultiDeviceFixture, GivenValidRasHandleWhenCallingzesRasCl
             }
         }
     }
+}
+
+TEST_F(SysmanRasExpFixture, GivenNullDeviceHandleWhenCallingRasGetAndSetCperOnQueryExpThenUninitializedIsReturned) {
+    ze_bool_t enabled = false;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, SysmanDevice::rasGetCperOnQueryExp(nullptr, &enabled));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, SysmanDevice::rasSetCperOnQueryExp(nullptr, true));
+}
+
+TEST_F(SysmanRasExpFixture, GivenDeviceInSurvivabilityModeWhenCallingRasGetAndSetCperOnQueryExpThenSurvivabilityModeDetectedIsReturned) {
+    pSysmanDeviceImp->isDeviceInSurvivabilityMode = true;
+
+    ze_bool_t enabled = false;
+    EXPECT_EQ(ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED, SysmanDevice::rasGetCperOnQueryExp(device->toHandle(), &enabled));
+    EXPECT_EQ(ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED, SysmanDevice::rasSetCperOnQueryExp(device->toHandle(), true));
+
+    pSysmanDeviceImp->isDeviceInSurvivabilityMode = false;
 }
 
 } // namespace ult

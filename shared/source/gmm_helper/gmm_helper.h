@@ -6,13 +6,17 @@
  */
 
 #pragma once
+#include "shared/source/gmm_helper/gmm_resource_usage_type.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
 namespace NEO {
+class Gmm;
 class GmmClientContext;
+enum class AllocationType;
 struct HardwareInfo;
 struct RootDeviceEnvironment;
 
@@ -23,11 +27,15 @@ class GmmHelper {
     MOCKABLE_VIRTUAL ~GmmHelper();
 
     const HardwareInfo *getHardwareInfo();
-    uint32_t getMOCS(uint32_t type) const;
+    uint32_t getMOCS(const Gmm &gmm, GmmResourceUsageType type) const;
+    uint32_t getDefaultMOCS(GmmResourceUsageType usageType);
     uint32_t getL1EnabledMOCS() const;
     uint32_t getL3EnabledMOCS() const;
     uint32_t getUncachedMOCS() const;
+    uint32_t getHeapMOCS() const;
     void initMocsDefaults();
+    std::unique_ptr<Gmm> createBufferGmm(GmmResourceUsageType usageType, bool cpuCacheable, bool isSystemMemory, size_t size);
+    std::unique_ptr<Gmm> createBufferGmm(AllocationType allocationType, bool forceUncached, bool isSystemMemory, size_t size);
 
     static void applyMocsEncryptionBit(uint32_t &index);
     void forceAllResourcesUncached();

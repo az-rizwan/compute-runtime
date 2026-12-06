@@ -13,7 +13,6 @@
 #include "shared/source/gmm_helper/gmm_lib.h"
 #include "shared/source/helpers/basic_math.h"
 #include "shared/source/helpers/hw_info.h"
-#include "shared/source/memory_manager/residency.h"
 #include "shared/source/os_interface/linux/cache_info.h"
 #include "shared/source/os_interface/linux/drm_buffer_object.h"
 #include "shared/source/os_interface/linux/drm_memory_manager.h"
@@ -125,7 +124,8 @@ int DrmAllocation::peekInternalHandle(MemoryManager *memoryManager, uint32_t han
     if (handles[handleId] != std::numeric_limits<uint64_t>::max()) {
         handle = handles[handleId];
         if (reservedHandleData) {
-            int reservedHandleRet = static_cast<DrmMemoryManager *>(memoryManager)->obtainReservedHandleData(static_cast<int>(handle), this->getRootDeviceIndex(), reservedHandleData);
+            auto boHandle = static_cast<uint32_t>(getBufferObjectToModify(handleId)->peekHandle());
+            int reservedHandleRet = static_cast<DrmMemoryManager *>(memoryManager)->obtainReservedHandleData(static_cast<int>(handle), boHandle, this->getRootDeviceIndex(), reservedHandleData);
             if (reservedHandleRet != 0) {
                 return -1;
             }
@@ -137,13 +137,16 @@ int DrmAllocation::peekInternalHandle(MemoryManager *memoryManager, uint32_t han
     if (bufferObject == nullptr) {
         return -1;
     }
-    int64_t ret = static_cast<int64_t>((static_cast<DrmMemoryManager *>(memoryManager))->obtainFdFromHandle(bufferObject->peekHandle(), this->rootDeviceIndex));
+    auto boHandle = bufferObject->peekHandle();
+    int64_t ret = static_cast<int64_t>((static_cast<DrmMemoryManager *>(memoryManager))->obtainFdFromHandle(boHandle, this->rootDeviceIndex));
     if (ret < 0) {
         return -1;
     }
     if (reservedHandleData) {
-        int reservedHandleRet = static_cast<DrmMemoryManager *>(memoryManager)->obtainReservedHandleData(static_cast<int>(ret), this->getRootDeviceIndex(), reservedHandleData);
+        int reservedHandleRet = static_cast<DrmMemoryManager *>(memoryManager)->obtainReservedHandleData(static_cast<int>(ret), static_cast<uint32_t>(boHandle), this->getRootDeviceIndex(), reservedHandleData);
         if (reservedHandleRet != 0) {
+            uint64_t dmabufFd = static_cast<uint64_t>(ret);
+            memoryManager->closeInternalHandle(dmabufFd, handleId, nullptr);
             return -1;
         }
     }
@@ -245,11 +248,11 @@ bool DrmAllocation::setCacheAdvice(Drm *drm, size_t regionSize, CacheRegion regi
         return false;
     }
 
-    auto patIndex = drm->getPatIndex(getDefaultGmm(), allocationType, regionIndex, CachePolicy::writeBack, true, isSystemMemoryPool, false);
+    auto patIndex = drm->getClosPatIndex(allocationType, regionIndex, CachePolicy::writeBack, isSystemMemoryPool);
 
-    if (fragmentsStorage.fragmentCount > 0) {
-        for (uint32_t i = 0; i < fragmentsStorage.fragmentCount; i++) {
-            auto bo = static_cast<OsHandleLinux *>(fragmentsStorage.fragmentStorageData[i].osHandleStorage)->bo;
+    if (getFragmentCount() > 0) {
+        for (uint32_t i = 0; i < getFragmentCount(); i++) {
+            auto bo = static_cast<OsHandleLinux *>(fragmentsStorage->fragmentStorageData[i].osHandleStorage)->bo;
             bo->setCacheRegion(regionIndex);
             bo->setPatIndex(patIndex);
         }
@@ -310,8 +313,8 @@ bool DrmAllocation::prefetchBOWithChunking(Drm *drm) {
 StackVec<BufferObject *, maxFragmentsCount> DrmAllocation::getFragmentBOsForResidency(uint32_t vmHandleId) const {
     StackVec<BufferObject *, maxFragmentsCount> residencyBufferObjects;
     if (debugManager.flags.EnableUsmHostPtrFragments.get() == 1) {
-        for (auto fragmentId = 0u; fragmentId < fragmentsStorage.fragmentCount; fragmentId++) {
-            residencyBufferObjects.push_back(static_cast<OsHandleLinux *>(fragmentsStorage.fragmentStorageData[fragmentId].osHandleStorage)->bo);
+        for (auto fragmentId = 0u; fragmentId < getFragmentCount(); fragmentId++) {
+            residencyBufferObjects.push_back(static_cast<OsHandleLinux *>(fragmentsStorage->fragmentStorageData[fragmentId].osHandleStorage)->bo);
         }
     } else {
         residencyBufferObjects.push_back(getBOForVmHandle(vmHandleId));
@@ -320,25 +323,20 @@ StackVec<BufferObject *, maxFragmentsCount> DrmAllocation::getFragmentBOsForResi
 }
 
 int DrmAllocation::makeBOsResident(OsContext *osContext, uint32_t vmHandleId, std::vector<BufferObject *> *bufferObjects, bool bind, const bool forcePagingFence) {
-    if (this->fragmentsStorage.fragmentCount) {
-        const bool usmHostPtrFragmentsEnabled = debugManager.flags.EnableUsmHostPtrFragments.get() == 1;
-        const bool fragmentsBoundInEveryVm = bufferObjects == nullptr && usmHostPtrFragmentsEnabled;
-        const bool fragmentsCollectedPerSubmission = bufferObjects != nullptr && usmHostPtrFragmentsEnabled;
-        for (unsigned int f = 0; f < this->fragmentsStorage.fragmentCount; f++) {
-            if (fragmentsBoundInEveryVm && !bind) {
+    if (this->getFragmentCount()) {
+        const bool fragmentsBoundInEveryVm = bufferObjects == nullptr && debugManager.flags.EnableUsmHostPtrFragments.get() == 1;
+        if (fragmentsBoundInEveryVm && !bind) {
+            return 0;
+        }
+        for (unsigned int f = 0; f < this->getFragmentCount(); f++) {
+            auto bo = static_cast<OsHandleLinux *>(this->fragmentsStorage->fragmentStorageData[f].osHandleStorage)->bo;
+            const bool fragmentAlreadyCollected = bufferObjects != nullptr && std::find(bufferObjects->begin(), bufferObjects->end(), bo) != bufferObjects->end();
+            if (fragmentAlreadyCollected) {
                 continue;
             }
-            auto bo = static_cast<OsHandleLinux *>(this->fragmentsStorage.fragmentStorageData[f].osHandleStorage)->bo;
-            bool fragmentNeedsBinding = fragmentsBoundInEveryVm || !this->fragmentsStorage.fragmentStorageData[f].residency->resident[osContext->getContextId()];
-            if (fragmentsCollectedPerSubmission) {
-                fragmentNeedsBinding = std::find(bufferObjects->begin(), bufferObjects->end(), bo) == bufferObjects->end();
-            }
-            if (fragmentNeedsBinding) {
-                int retVal = bindBO(bo, osContext, vmHandleId, bufferObjects, bind, forcePagingFence);
-                if (retVal) {
-                    return retVal;
-                }
-                this->fragmentsStorage.fragmentStorageData[f].residency->resident[osContext->getContextId()] = true;
+            int retVal = bindBO(bo, osContext, vmHandleId, bufferObjects, bind, forcePagingFence);
+            if (retVal) {
+                return retVal;
             }
         }
     } else {

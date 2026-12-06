@@ -16,6 +16,7 @@
 #include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_builtins.h"
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
 #include "shared/test/common/test_macros/hw_test.h"
@@ -39,6 +40,10 @@ using namespace NEO;
 
 HWTEST2_F(EnqueueReadImageTest, WhenReadingImageThenGpgpuWalkerIsProgrammedCorrectly, IsGen12LP) {
     typedef typename FamilyType::GPGPU_WALKER GPGPU_WALKER;
+    auto mockCmdQ = std::make_unique<MockCommandQueueHw<FamilyType>>(context, pClDevice, nullptr);
+    VariableBackup<CommandQueue *> cmdQBackup(&pCmdQ, mockCmdQ.get());
+    mockCmdQ->storeMultiDispatchInfo = true;
+
     enqueueReadImage<FamilyType>();
 
     auto *cmd = reinterpret_cast<GPGPU_WALKER *>(cmdWalker);
@@ -50,7 +55,8 @@ HWTEST2_F(EnqueueReadImageTest, WhenReadingImageThenGpgpuWalkerIsProgrammedCorre
     EXPECT_NE(0u, cmd->getThreadGroupIdZDimension());
     EXPECT_NE(0u, cmd->getRightExecutionMask());
     EXPECT_NE(0u, cmd->getBottomExecutionMask());
-    EXPECT_EQ(GPGPU_WALKER::SIMD_SIZE_SIMD32, cmd->getSimdSize());
+    auto kernel = mockCmdQ->storedMultiDispatchInfo.begin()->getKernel();
+    EXPECT_EQ(getSimdConfig<GPGPU_WALKER>(kernel->getKernelInfo().getMaxSimdSize()), cmd->getSimdSize());
     EXPECT_NE(0u, cmd->getIndirectDataLength());
     EXPECT_FALSE(cmd->getIndirectParameterEnable());
 
@@ -642,10 +648,9 @@ HWTEST2_F(EnqueueReadImageTest, WhenReadingImageThenInterfaceDescriptorData, IsG
     auto kernelStartPointer = interfaceDescriptorData.getKernelStartPointer();
     EXPECT_LE(kernelStartPointer, cmdSBA->getInstructionBufferSize() * MemoryConstants::pageSize);
 
-    auto localWorkSize = 4u;
-    auto simd = 32u;
-    auto numThreadsPerThreadGroup = Math::divideAndRoundUp(localWorkSize, simd);
-    EXPECT_EQ(numThreadsPerThreadGroup, interfaceDescriptorData.getNumberOfThreadsInGpgpuThreadGroup());
+    auto walker = reinterpret_cast<typename FamilyType::GPGPU_WALKER *>(cmdWalker);
+    ASSERT_NE(nullptr, walker);
+    EXPECT_EQ(walker->getThreadWidthCounterMaximum(), interfaceDescriptorData.getNumberOfThreadsInGpgpuThreadGroup());
     EXPECT_NE(0u, interfaceDescriptorData.getCrossThreadConstantDataReadLength());
     EXPECT_NE(0u, interfaceDescriptorData.getConstantIndirectUrbEntryReadLength());
 
@@ -686,7 +691,7 @@ HWTEST2_F(EnqueueReadImageTest, WhenReadingImageThenPipelineSelectIsProgrammed, 
 
 HWTEST2_F(EnqueueReadImageTest, WhenReadingImageThenMediaVfeStateIsCorrect, IsGen12LP) {
     enqueueReadImage<FamilyType>();
-    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState);
+    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState, pDevice->getUltCommandStreamReceiver<FamilyType>().requiredScratchSlot0Size);
 }
 
 HWTEST2_F(EnqueueReadImageTest, GivenBlockingEnqueueWhenReadingImageThenPipeControlWithDcFlushIsSetAfterWalker, IsGen12LP) {
@@ -731,7 +736,7 @@ HWTEST_F(EnqueueReadImageTest, GivenImage1DarrayWhenReadImageIsCalledThenHostPtr
 
     auto &csr = pCmdQ->getGpgpuCommandStreamReceiver();
 
-    auto temporaryAllocation = csr.getTemporaryAllocations().peekHead();
+    auto temporaryAllocation = MockAllocationsList::whiteboxCast(csr.getTemporaryAllocations()).peekFront();
     ASSERT_NE(nullptr, temporaryAllocation);
 
     EXPECT_EQ(temporaryAllocation->getUnderlyingBufferSize(), imageSize);
@@ -778,7 +783,7 @@ HWTEST_F(EnqueueReadImageTest, GivenImage2DarrayWhenReadImageIsCalledThenHostPtr
 
     auto &csr = pCmdQ->getGpgpuCommandStreamReceiver();
 
-    auto temporaryAllocation = csr.getTemporaryAllocations().peekHead();
+    auto temporaryAllocation = MockAllocationsList::whiteboxCast(csr.getTemporaryAllocations()).peekFront();
     ASSERT_NE(nullptr, temporaryAllocation);
 
     EXPECT_EQ(temporaryAllocation->getUnderlyingBufferSize(), imageSize);
@@ -1217,11 +1222,28 @@ HWTEST_F(ReadImageStagingBufferTest, whenEnqueueStagingReadImageFailedThenPropag
     EXPECT_EQ(1ul, mockCommandQueueHw.enqueueReadImageCounter);
 }
 
+HWTEST_F(ReadImageStagingBufferTest, givenLowThrottleQueueWhenEnqueueStagingReadImageThenEachChunkIsAwaitedWithKmdNotifyFallbackUsingQueueThrottle) {
+    MockCommandQueueHw<FamilyType> mockCommandQueueHw(context, device.get(), &props);
+    mockCommandQueueHw.throttle = QueueThrottle::LOW;
+    CsrSelectionArgs csrSelectionArgs{CL_COMMAND_READ_IMAGE, srcImage, nullptr, pDevice->getRootDeviceIndex(), region, nullptr, origin};
+    auto ultCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(&mockCommandQueueHw.selectCsrForBuiltinOperation(csrSelectionArgs));
+    ultCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+
+    auto res = mockCommandQueueHw.enqueueStagingImageTransfer(CL_COMMAND_READ_IMAGE, srcImage, false, origin, region, pitchSize, pitchSize, ptr, nullptr);
+
+    EXPECT_EQ(CL_SUCCESS, res);
+    EXPECT_FALSE(ultCsr->waitForTaskCountCalled);
+    ASSERT_EQ(mockCommandQueueHw.enqueueReadImageCounter, ultCsr->waitForTaskCountWithKmdNotifyInputParams.size());
+    for (const auto &waitParams : ultCsr->waitForTaskCountWithKmdNotifyInputParams) {
+        EXPECT_EQ(QueueThrottle::LOW, waitParams.throttle);
+    }
+}
+
 HWTEST_F(ReadImageStagingBufferTest, whenEnqueueStagingReadImageCalledWithGpuHangThenReturnOutOfResources) {
     MockCommandQueueHw<FamilyType> mockCommandQueueHw(context, device.get(), &props);
     CsrSelectionArgs csrSelectionArgs{CL_COMMAND_READ_IMAGE, srcImage, nullptr, pDevice->getRootDeviceIndex(), region, nullptr, origin};
     auto ultCsr = reinterpret_cast<UltCommandStreamReceiver<FamilyType> *>(&mockCommandQueueHw.selectCsrForBuiltinOperation(csrSelectionArgs));
-    ultCsr->waitForTaskCountReturnValue = WaitStatus::gpuHang;
+    ultCsr->waitForTaskCountWithKmdNotifyFallbackReturnValue = WaitStatus::gpuHang;
     auto res = mockCommandQueueHw.enqueueStagingImageTransfer(CL_COMMAND_READ_IMAGE, srcImage, false, origin, region, pitchSize, pitchSize, ptr, nullptr);
 
     EXPECT_EQ(res, CL_OUT_OF_RESOURCES);

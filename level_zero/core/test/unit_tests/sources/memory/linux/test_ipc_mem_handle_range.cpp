@@ -87,30 +87,14 @@ class RecordingRangeMemoryManager : public MemoryManagerOpenIpcMock {
     NEO::GraphicsAllocation *createGraphicsAllocationFromMultipleSharedHandles(const std::vector<NEO::osHandle> &handles,
                                                                                NEO::AllocationProperties &properties, bool requireSpecificBitness, bool isHostIpcAllocation, bool reuseSharedAllocation, void *mapPointer) override {
         recordedHandles = handles;
+        lastPhysicalOffsets = properties.physicalOffsets;
+        lastUncachedBias = properties.flags.uncacheable;
         return MemoryManagerOpenIpcMock::createGraphicsAllocationFromMultipleSharedHandles(handles, properties, requireSpecificBitness, isHostIpcAllocation, reuseSharedAllocation, mapPointer);
     }
 
     std::vector<NEO::osHandle> recordedHandles;
-};
-
-class NullRangeAllocMemoryManager : public MemoryManagerOpenIpcMock {
-  public:
-    NullRangeAllocMemoryManager(NEO::ExecutionEnvironment &executionEnvironment) : MemoryManagerOpenIpcMock(executionEnvironment) {}
-
-    void *importFdHandles(NEO::Device *neoDevice, NEO::SVMAllocsManager *svmAllocsManager, const std::vector<NEO::osHandle> &handles, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory, bool uncachedBias, const std::vector<uint64_t> &physicalOffsets) override {
-        importFdHandlesCalled = true;
-        lastPhysicalOffsets = physicalOffsets;
-        lastUncachedBias = uncachedBias;
-        if (pAlloc != nullptr) {
-            *pAlloc = nullptr;
-        }
-        return &returnedPtrStorage;
-    }
-
-    bool importFdHandlesCalled = false;
-    bool lastUncachedBias = false;
     std::vector<uint64_t> lastPhysicalOffsets;
-    uint64_t returnedPtrStorage = 0u;
+    bool lastUncachedBias = false;
 };
 
 class HostRangeAllocMemoryManager : public MemoryManagerOpenIpcMock {
@@ -151,19 +135,6 @@ class ReservedDataRecordingAllocation : public NEO::MockGraphicsAllocation {
     bool reservedHandleDataWasSet = false;
 };
 
-class FixedHandleAllocation : public NEO::MockGraphicsAllocation {
-  public:
-    FixedHandleAllocation(uint32_t rootDeviceIndex, void *buffer, size_t sizeIn, uint64_t handle)
-        : NEO::MockGraphicsAllocation(rootDeviceIndex, buffer, sizeIn) {
-        this->internalHandle = handle;
-    }
-
-    int createInternalHandle(NEO::MemoryManager *memoryManager, uint32_t handleId, uint64_t &handle, void *reservedHandleData) override {
-        handle = this->internalHandle;
-        return 0;
-    }
-};
-
 struct RangeExportContext : public L0::Context {
     RangeExportContext(L0::DriverHandle *inDriverHandle) : L0::Context(inDriverHandle) {
         driverHandle = inDriverHandle;
@@ -198,7 +169,7 @@ struct RangeExportContext : public L0::Context {
     }
     ze_result_t callPutIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle) { return putIpcRangeHandle(ipcHandle); }
     bool callIsIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle) const { return isIpcRangeHandle(ipcHandle); }
-    bool callReleaseIpcRangeTransportForPtr(const void *ptr) { return releaseIpcRangeTransportForPtr(ptr); }
+    bool callReleaseIpcRangeTransportsInRange(const void *rangeBase, size_t rangeSize) { return releaseIpcRangeTransportsInRange(rangeBase, rangeSize); }
     uint32_t getMaxIpcRangeHandleCount() override { return maxIpcRangeHandleCount; }
 
     uint32_t maxIpcRangeHandleCount = 1024u;
@@ -216,25 +187,23 @@ struct RangeImportContext : public L0::Context {
         return openIpcRangeHandle(hDevice, ipcHandle, flags, pptr);
     }
 
-    std::pair<NEO::GraphicsAllocation *, void *> getMemHandlePtr(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset) override {
-        getMemHandlePtrCalled = true;
+    std::pair<NEO::GraphicsAllocation *, void *> importMemHandle(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData) override {
+        importMemHandleCalled = true;
         if (transportImportFails) {
             return {nullptr, nullptr};
         }
         if (transportImportWithoutAllocation) {
             return {nullptr, gRangeTransportStorage};
         }
-        transportAllocation = std::make_unique<NEO::MockGraphicsAllocation>(0u, gRangeTransportStorage, transportAllocationSize);
-        return {transportAllocation.get(), gRangeTransportStorage};
+        return {new NEO::MockGraphicsAllocation(0u, gRangeTransportStorage, transportAllocationSize), gRangeTransportStorage};
     }
 
     uint32_t getMaxIpcRangeHandleCount() override { return maxIpcRangeHandleCount; }
 
-    bool getMemHandlePtrCalled = false;
+    bool importMemHandleCalled = false;
     bool transportImportFails = false;
     bool transportImportWithoutAllocation = false;
     size_t transportAllocationSize = sizeof(gRangeTransportStorage);
-    std::unique_ptr<NEO::MockGraphicsAllocation> transportAllocation;
     uint32_t maxIpcRangeHandleCount = 1024u;
 };
 
@@ -342,7 +311,7 @@ struct IpcMemHandleRangeTest : public MemoryOpenIpcHandleTest {
 
     void installReservation(void *basePtr, const std::vector<NEO::MemoryMappedRange *> &ranges) {
         reservation = std::make_unique<NEO::VirtualMemoryReservation>();
-        reservation->rootDeviceIndex = neoDevice->getRootDeviceIndex();
+        reservation->rootDeviceIndices.pushUnique(neoDevice->getRootDeviceIndex());
         for (auto *range : ranges) {
             reservation->mappedAllocations[const_cast<void *>(range->ptr)] = range;
         }
@@ -436,7 +405,7 @@ TEST_F(IpcMemHandleRangeTest, givenContiguousReservationMappingsWhenGettingRange
     void *basePtr = reinterpret_cast<void *>(0x100000);
     const size_t mappingSize = 4096u;
     const uint32_t numMappings = 2u;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -478,7 +447,7 @@ TEST_F(IpcMemHandleRangeTest, givenExportedRangeHandleWhenPuttingItThenIpcHandle
     void *basePtr = reinterpret_cast<void *>(0x100000);
     const size_t mappingSize = 4096u;
     const uint32_t numMappings = 2u;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     FixedHandleAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize, 101u);
     FixedHandleAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize, 102u);
@@ -511,7 +480,7 @@ TEST_F(IpcMemHandleRangeTest, givenExportedRangeHandleWhenChunkAllocationIsRelea
 
     void *basePtr = reinterpret_cast<void *>(0x100000);
     const size_t mappingSize = 4096u;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     FixedHandleAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize, 101u);
     FixedHandleAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize, 102u);
@@ -557,8 +526,8 @@ TEST_F(IpcMemHandleRangeTest, givenPtrOffsetIntoReservationWithContiguousMapping
 
     void *reservationBase = reinterpret_cast<void *>(0x400000);
     const size_t mappingSize = 4096u;
-    void *firstPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(reservationBase) + mappingSize);
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(firstPtr) + mappingSize);
+    void *firstPtr = ptrOffset(reservationBase, mappingSize);
+    void *secondPtr = ptrOffset(firstPtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), firstPtr, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -596,7 +565,7 @@ TEST_F(IpcMemHandleRangeTest, givenPtrInteriorToMappingWhenGettingRangeHandleThe
     void *reservationBase = reinterpret_cast<void *>(0x400000);
     const size_t mappingSize = 0x2000u;
     const uint64_t interiorDelta = 0x800u;
-    void *interiorPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(reservationBase) + interiorDelta);
+    void *interiorPtr = ptrOffset(reservationBase, interiorDelta);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), reservationBase, mappingSize);
 
@@ -775,7 +744,7 @@ TEST_F(IpcMemHandleRangeTest, givenChunkCountExceedingMaxHandleCountWhenGettingR
 
     void *basePtr = reinterpret_cast<void *>(0x300000);
     const size_t mappingSize = 4096u;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -832,7 +801,7 @@ TEST_F(IpcMemHandleRangeTest, givenChunkFailingInternalHandleWhenGettingRangeHan
 
     void *basePtr = reinterpret_cast<void *>(0xA00000);
     const size_t mappingSize = 4096u;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     MockRangeFailingGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -1208,7 +1177,8 @@ TEST_F(IpcMemHandleRangeTest, givenExportedRangeTransportWhenFreeingReservedVirt
     const size_t size = 4096u;
     void *baseAddress = reinterpret_cast<void *>(0x1000);
     auto *heapReservation = new NEO::VirtualMemoryReservation();
-    heapReservation->rootDeviceIndex = neoDevice->getRootDeviceIndex();
+    heapReservation->rootDeviceIndices.pushUnique(neoDevice->getRootDeviceIndex());
+    heapReservation->virtualAddressRange = {castToUint64(baseAddress), size};
     heapReservation->reservationSize = size;
     heapReservation->reservationBase = 0u;
     heapReservation->reservationTotalSize = 0u;
@@ -1227,7 +1197,7 @@ TEST_F(IpcMemHandleRangeTest, givenExportedRangeTransportWhenFreeingReservedVirt
     EXPECT_EQ(0u, exportContext->rangeTransportCount());
 }
 
-TEST_F(IpcMemHandleRangeTest, givenNonMatchingAndMatchingRangeEntriesWhenReleasingRangeTransportForPtrThenNonMatchingEntryIsSkippedAndMatchingIsReleased) {
+TEST_F(IpcMemHandleRangeTest, givenEntryBelowAndInsideRangeWhenReleasingRangeTransportsInRangeThenEntryBelowIsSkippedAndEntryInsideIsReleased) {
     auto exportContext = createExportContext();
 
     void *firstBase = reinterpret_cast<void *>(0x1000);
@@ -1236,7 +1206,7 @@ TEST_F(IpcMemHandleRangeTest, givenNonMatchingAndMatchingRangeEntriesWhenReleasi
     exportContext->injectRangeTransport(secondBase, reinterpret_cast<void *>(0x5000), 222u, {});
     ASSERT_EQ(2u, exportContext->rangeTransportCount());
 
-    auto released = exportContext->callReleaseIpcRangeTransportForPtr(secondBase);
+    auto released = exportContext->callReleaseIpcRangeTransportsInRange(secondBase, 0x1000u);
     EXPECT_TRUE(released);
     EXPECT_EQ(1u, exportContext->rangeTransportCount());
 }
@@ -1276,7 +1246,7 @@ TEST_F(IpcMemHandleRangeTest, givenRangeHandleWhenOpeningIpcMemHandleThenHandles
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_NE(nullptr, ptr);
-    EXPECT_TRUE(importContext->getMemHandlePtrCalled);
+    EXPECT_TRUE(importContext->importMemHandleCalled);
     ASSERT_EQ(numHandles, recordingMemoryManager->recordedHandles.size());
     for (uint32_t i = 0; i < numHandles; i++) {
         EXPECT_EQ(static_cast<NEO::osHandle>(baseHandleValue + i), recordingMemoryManager->recordedHandles[i]);
@@ -1302,7 +1272,7 @@ TEST_F(IpcMemHandleRangeTest, givenTransportImportFailureWhenOpeningRangeHandleT
     void *ptr = nullptr;
     auto result = importContext->openIpcMemHandle(device->toHandle(), ipcHandle, 0u, &ptr);
     EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, result);
-    EXPECT_TRUE(importContext->getMemHandlePtrCalled);
+    EXPECT_TRUE(importContext->importMemHandleCalled);
 }
 
 TEST_F(IpcMemHandleRangeTest, givenMismatchedTransportVersionWhenOpeningRangeHandleThenInvalidArgumentIsReturned) {
@@ -1462,27 +1432,6 @@ TEST_F(IpcMemHandleRangeTest, givenNullPtrOutputWhenOpeningRangeHandleThenInvali
     EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, result);
 }
 
-TEST_F(IpcMemHandleRangeTest, givenImportReturningNullAllocationWhenOpeningRangeHandleThenSharedHandleIsNotSetAndSuccessIsReturned) {
-    auto nullAllocMemoryManager = new NullRangeAllocMemoryManager(*neoDevice->executionEnvironment);
-    driverHandle->setMemoryManager(nullAllocMemoryManager);
-    delete currMemoryManager;
-    currMemoryManager = nullAllocMemoryManager;
-
-    auto importContext = createImportContext();
-
-    const uint32_t numHandles = 2u;
-    buildRangeTransport(numHandles);
-    enableChunkImportMocks();
-
-    auto ipcHandle = buildRangeHandle();
-    void *ptr = nullptr;
-    auto result = importContext->openIpcMemHandle(device->toHandle(), ipcHandle, 0u, &ptr);
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-    EXPECT_TRUE(nullAllocMemoryManager->importFdHandlesCalled);
-}
-
 TEST_F(IpcMemHandleRangeTest, givenStoredChunkHandleWithNonDeviceMemoryTypeWhenOpeningRangeHandleThenInvalidArgumentIsReturned) {
     auto importContext = createImportContext();
     const uint32_t numHandles = 1u;
@@ -1497,10 +1446,10 @@ TEST_F(IpcMemHandleRangeTest, givenStoredChunkHandleWithNonDeviceMemoryTypeWhenO
 }
 
 TEST_F(IpcMemHandleRangeTest, givenReservedDeviceChunksWithPhysicalOffsetWhenOpeningRangeHandleThenOffsetsArePassedToImport) {
-    auto nullAllocMemoryManager = new NullRangeAllocMemoryManager(*neoDevice->executionEnvironment);
-    driverHandle->setMemoryManager(nullAllocMemoryManager);
+    auto recordingMemoryManager = new RecordingRangeMemoryManager(*neoDevice->executionEnvironment);
+    driverHandle->setMemoryManager(recordingMemoryManager);
     delete currMemoryManager;
-    currMemoryManager = nullAllocMemoryManager;
+    currMemoryManager = recordingMemoryManager;
 
     auto importContext = createImportContext();
 
@@ -1514,17 +1463,19 @@ TEST_F(IpcMemHandleRangeTest, givenReservedDeviceChunksWithPhysicalOffsetWhenOpe
     auto result = importContext->openIpcMemHandle(device->toHandle(), ipcHandle, 0u, &ptr);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_TRUE(nullAllocMemoryManager->importFdHandlesCalled);
-    ASSERT_EQ(numHandles, nullAllocMemoryManager->lastPhysicalOffsets.size());
-    EXPECT_EQ(physicalOffset, nullAllocMemoryManager->lastPhysicalOffsets[0]);
-    EXPECT_EQ(physicalOffset, nullAllocMemoryManager->lastPhysicalOffsets[1]);
+    EXPECT_FALSE(recordingMemoryManager->recordedHandles.empty());
+    ASSERT_EQ(numHandles, recordingMemoryManager->lastPhysicalOffsets.size());
+    EXPECT_EQ(physicalOffset, recordingMemoryManager->lastPhysicalOffsets[0]);
+    EXPECT_EQ(physicalOffset, recordingMemoryManager->lastPhysicalOffsets[1]);
+
+    importContext->closeIpcMemHandle(ptr);
 }
 
 TEST_F(IpcMemHandleRangeTest, givenHostRangeHandleWhenOpeningThenHostMergePathIsSelectedAndDeviceImportIsNotUsed) {
-    auto nullAllocMemoryManager = new NullRangeAllocMemoryManager(*neoDevice->executionEnvironment);
-    driverHandle->setMemoryManager(nullAllocMemoryManager);
+    auto recordingMemoryManager = new RecordingRangeMemoryManager(*neoDevice->executionEnvironment);
+    driverHandle->setMemoryManager(recordingMemoryManager);
     delete currMemoryManager;
-    currMemoryManager = nullAllocMemoryManager;
+    currMemoryManager = recordingMemoryManager;
 
     auto importContext = createImportContext();
 
@@ -1537,7 +1488,7 @@ TEST_F(IpcMemHandleRangeTest, givenHostRangeHandleWhenOpeningThenHostMergePathIs
     auto result = importContext->openIpcMemHandle(device->toHandle(), ipcHandle, 0u, &ptr);
 
     EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY, result);
-    EXPECT_FALSE(nullAllocMemoryManager->importFdHandlesCalled);
+    EXPECT_TRUE(recordingMemoryManager->recordedHandles.empty());
 }
 
 TEST_F(IpcMemHandleRangeTest, givenHostRangeHandleWhenHostMergeSucceedsThenSvmAllocIsInsertedAndSuccessIsReturned) {
@@ -1594,10 +1545,10 @@ TEST_F(IpcMemHandleRangeTest, givenRangeHandleWithLeadingOffsetWhenOpeningThenRe
 }
 
 TEST_F(IpcMemHandleRangeTest, givenUncachedBiasFlagWhenOpeningDeviceRangeHandleThenUncachedBiasIsForwardedToImport) {
-    auto nullAllocMemoryManager = new NullRangeAllocMemoryManager(*neoDevice->executionEnvironment);
-    driverHandle->setMemoryManager(nullAllocMemoryManager);
+    auto recordingMemoryManager = new RecordingRangeMemoryManager(*neoDevice->executionEnvironment);
+    driverHandle->setMemoryManager(recordingMemoryManager);
     delete currMemoryManager;
-    currMemoryManager = nullAllocMemoryManager;
+    currMemoryManager = recordingMemoryManager;
 
     auto importContext = createImportContext();
 
@@ -1610,8 +1561,10 @@ TEST_F(IpcMemHandleRangeTest, givenUncachedBiasFlagWhenOpeningDeviceRangeHandleT
     auto result = importContext->openIpcMemHandle(device->toHandle(), ipcHandle, ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED, &ptr);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_TRUE(nullAllocMemoryManager->importFdHandlesCalled);
-    EXPECT_TRUE(nullAllocMemoryManager->lastUncachedBias);
+    EXPECT_FALSE(recordingMemoryManager->recordedHandles.empty());
+    EXPECT_TRUE(recordingMemoryManager->lastUncachedBias);
+
+    importContext->closeIpcMemHandle(ptr);
 }
 
 TEST_F(IpcMemHandleRangeTest, givenHostRangeHandleWithDeviceChunkTypeWhenOpeningRangeHandleThenInvalidArgumentIsReturned) {
@@ -1628,10 +1581,10 @@ TEST_F(IpcMemHandleRangeTest, givenHostRangeHandleWithDeviceChunkTypeWhenOpening
 }
 
 TEST_F(IpcMemHandleRangeTest, givenImplicitScalingCapableDeviceWhenOpeningDeviceRangeHandleThenRootDeviceIsUsedAndSuccessIsReturned) {
-    auto nullAllocMemoryManager = new NullRangeAllocMemoryManager(*neoDevice->executionEnvironment);
-    driverHandle->setMemoryManager(nullAllocMemoryManager);
+    auto recordingMemoryManager = new RecordingRangeMemoryManager(*neoDevice->executionEnvironment);
+    driverHandle->setMemoryManager(recordingMemoryManager);
     delete currMemoryManager;
-    currMemoryManager = nullAllocMemoryManager;
+    currMemoryManager = recordingMemoryManager;
 
     auto importContext = createImportContext();
 
@@ -1647,7 +1600,9 @@ TEST_F(IpcMemHandleRangeTest, givenImplicitScalingCapableDeviceWhenOpeningDevice
     auto result = importContext->openIpcMemHandle(implicitScalingDevice.toHandle(), ipcHandle, 0u, &ptr);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_TRUE(nullAllocMemoryManager->importFdHandlesCalled);
+    EXPECT_FALSE(recordingMemoryManager->recordedHandles.empty());
+
+    importContext->closeIpcMemHandle(ptr);
 }
 
 TEST_F(IpcMemHandleRangeTest, givenPtrInGapBetweenTwoReservationsWhenGettingRangeHandleThenPreviousReservationIsInspectedAndInvalidArgumentIsReturned) {
@@ -1657,11 +1612,11 @@ TEST_F(IpcMemHandleRangeTest, givenPtrInGapBetweenTwoReservationsWhenGettingRang
     void *firstBase = reinterpret_cast<void *>(0x400000u);
     void *secondBase = reinterpret_cast<void *>(0x900000u);
     NEO::VirtualMemoryReservation firstReservation{};
-    firstReservation.rootDeviceIndex = neoDevice->getRootDeviceIndex();
+    firstReservation.rootDeviceIndices.pushUnique(neoDevice->getRootDeviceIndex());
     firstReservation.virtualAddressRange.address = reinterpret_cast<uint64_t>(firstBase);
     firstReservation.virtualAddressRange.size = 0x1000u;
     NEO::VirtualMemoryReservation secondReservation{};
-    secondReservation.rootDeviceIndex = neoDevice->getRootDeviceIndex();
+    secondReservation.rootDeviceIndices.pushUnique(neoDevice->getRootDeviceIndex());
     secondReservation.virtualAddressRange.address = reinterpret_cast<uint64_t>(secondBase);
     secondReservation.virtualAddressRange.size = 0x1000u;
     {
@@ -1788,7 +1743,7 @@ TEST_F(IpcMemHandleRangeTest, givenRangeTransportWithNullTransportPtrWhenReleasi
     exportContext->injectRangeTransport(baseAddress, nullptr, 333u, {});
     ASSERT_EQ(1u, exportContext->rangeTransportCount());
 
-    auto released = exportContext->callReleaseIpcRangeTransportForPtr(baseAddress);
+    auto released = exportContext->callReleaseIpcRangeTransportsInRange(baseAddress, MemoryConstants::pageSize);
     EXPECT_TRUE(released);
     EXPECT_EQ(0u, exportContext->rangeTransportCount());
 }

@@ -19,6 +19,8 @@
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/memory_manager/allocation_properties.h"
+#include "shared/source/memory_manager/compression_selector.h"
+#include "shared/source/memory_manager/deferred_deleter.h"
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/memory_manager/memory_operations_handler.h"
 #include "shared/source/memory_manager/pool_info.h"
@@ -50,6 +52,26 @@ enum class AtomicAccessMode : uint32_t;
 } // namespace NEO
 
 namespace L0 {
+
+namespace {
+
+InternalMemoryType getPhysicalMemoryType(const NEO::GraphicsAllocation &allocation) {
+    return allocation.getAllocationType() == NEO::AllocationType::buffer ? InternalMemoryType::reservedDeviceMemory : InternalMemoryType::reservedHostMemory;
+}
+
+InternalIpcMemoryType getIpcMemoryType(InternalMemoryType memoryType, uint64_t physicalOffset) {
+    if (physicalOffset != 0) {
+        if (memoryType == InternalMemoryType::reservedDeviceMemory) {
+            return InternalIpcMemoryType::reservedDeviceMemory;
+        }
+        if (memoryType == InternalMemoryType::reservedHostMemory) {
+            return InternalIpcMemoryType::reservedHostMemory;
+        }
+    }
+    return memoryType == InternalMemoryType::hostUnifiedMemory ? InternalIpcMemoryType::hostUnifiedMemory : InternalIpcMemoryType::deviceUnifiedMemory;
+}
+
+} // namespace
 
 ze_result_t Context::destroy() {
     this->driverHandle->svmAllocsManager->drainAllDeferFreeAllocsBlocking();
@@ -100,7 +122,18 @@ Context::Context(DriverHandle *driverHandle) {
     settings.enableIpcHandleSharingByDefault = driverHandle->enableIpcHandleSharingByDefault;
 }
 
+void Context::registerDeferredDeleterClient() {
+    auto memoryManager = this->driverHandle->getMemoryManager();
+    if (memoryManager->isAsyncDeleterEnabled()) {
+        this->deferredDeleter = memoryManager->getDeferredDeleter();
+        this->deferredDeleter->addClient();
+    }
+}
+
 Context::~Context() {
+    if (this->deferredDeleter) {
+        this->deferredDeleter->removeClient();
+    }
     destroyContextExt(this->contextExt);
 }
 
@@ -109,6 +142,7 @@ ze_result_t Context::allocHostMem(const ze_host_mem_alloc_desc_t *hostMemDesc,
                                   size_t alignment,
                                   void **ptr) {
 
+    const size_t requestedSize = size;
     if (NEO::debugManager.flags.ForceExtendedUSMBufferSize.get() >= 1) {
         size += (MemoryConstants::pageSize * NEO::debugManager.flags.ForceExtendedUSMBufferSize.get());
     }
@@ -161,16 +195,18 @@ ze_result_t Context::allocHostMem(const ze_host_mem_alloc_desc_t *hostMemDesc,
             closeExternalHandle(lookupTable.sharedHandleType.fd);
         } else {
             UNRECOVERABLE_IF(!lookupTable.sharedHandleType.isNTHandle);
-            *ptr = this->driverHandle->importNTHandle(this->devices.begin()->second,
-                                                      lookupTable.sharedHandleType.ntHandle,
-                                                      lookupTable.sharedHandleType.ntHandleName,
-                                                      lookupTable.sharedHandleType.externalMemoryType,
-                                                      size,
-                                                      NEO::AllocationType::bufferHostMemory, true, 0, false, 0u)
-                       .second;
+            NEO::SvmAllocationData importedAllocData(Device::fromHandle(this->devices.begin()->second)->getRootDeviceIndex());
+            auto imported = this->driverHandle->importNTHandle(this->devices.begin()->second,
+                                                               lookupTable.sharedHandleType.ntHandle,
+                                                               lookupTable.sharedHandleType.ntHandleName,
+                                                               lookupTable.sharedHandleType.externalMemoryType,
+                                                               size,
+                                                               NEO::AllocationType::bufferHostMemory, true, 0, false, 0u, importedAllocData);
+            *ptr = imported.second;
             if (*ptr == nullptr) {
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
+            this->driverHandle->getSvmAllocsManager()->insertSVMAlloc(importedAllocData);
         }
         return ZE_RESULT_SUCCESS;
     }
@@ -188,22 +224,28 @@ ze_result_t Context::allocHostMem(const ze_host_mem_alloc_desc_t *hostMemDesc,
         unifiedMemoryProperties.allocationFlags.flags.readOnly = 1;
     }
 
-    auto isUnalignedReadOnlyImport = [&](const void *importPtr, size_t importSize) {
-        return unifiedMemoryProperties.allocationFlags.flags.readOnly && NEO::debugManager.flags.EnableUsmHostPtrFragments.get() == 1 &&
-               !(isAligned<MemoryConstants::pageSize>(importPtr) && isAligned<MemoryConstants::pageSize>(importSize));
-    };
-
     if (hostMemDesc->flags & ZEX_HOST_MEM_ALLOC_FLAG_USE_HOST_PTR) {
         unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(*ptr);
-        if (isUnalignedReadOnlyImport(*ptr, size)) {
-            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-        }
     }
 
     unifiedMemoryProperties.ipcHandleTypeFlags = lookupTable.ipcHandleTypeFlags;
 
     if (lookupTable.isExternalMemmapSystem) {
-        if (isUnalignedReadOnlyImport(lookupTable.externalMemmapSystem.systemMemory, lookupTable.externalMemmapSystem.size)) {
+        const bool unalignedImport = NEO::debugManager.flags.EnableUsmHostPtrFragments.get() == 1 &&
+                                     !isAligned<MemoryConstants::pageSize>(lookupTable.externalMemmapSystem.systemMemory, lookupTable.externalMemmapSystem.size);
+        if (unalignedImport) {
+            if (unifiedMemoryProperties.allocationFlags.flags.readOnly) {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+            if (alignment != 0) {
+                return ZE_RESULT_ERROR_UNSUPPORTED_ALIGNMENT;
+            }
+            if (requestedSize != lookupTable.externalMemmapSystem.size) {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+        }
+        if (!this->driverHandle->getMemoryManager()->isHostMemoryMappable(lookupTable.externalMemmapSystem.systemMemory, lookupTable.externalMemmapSystem.size,
+                                                                          !unifiedMemoryProperties.allocationFlags.flags.readOnly)) {
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(lookupTable.externalMemmapSystem.systemMemory);
@@ -336,17 +378,19 @@ ze_result_t Context::allocDeviceMem(ze_device_handle_t hDevice,
             closeExternalHandle(lookupTable.sharedHandleType.fd);
         } else {
             UNRECOVERABLE_IF(!lookupTable.sharedHandleType.isNTHandle);
-            *ptr = this->driverHandle->importNTHandle(hDevice,
-                                                      lookupTable.sharedHandleType.ntHandle,
-                                                      lookupTable.sharedHandleType.ntHandleName,
-                                                      lookupTable.sharedHandleType.externalMemoryType,
-                                                      size,
-                                                      NEO::AllocationType::buffer,
-                                                      false, 0, false, 0u)
-                       .second;
+            NEO::SvmAllocationData importedAllocData(rootDeviceIndex);
+            auto imported = this->driverHandle->importNTHandle(hDevice,
+                                                               lookupTable.sharedHandleType.ntHandle,
+                                                               lookupTable.sharedHandleType.ntHandleName,
+                                                               lookupTable.sharedHandleType.externalMemoryType,
+                                                               size,
+                                                               NEO::AllocationType::buffer,
+                                                               false, 0, false, 0u, importedAllocData);
+            *ptr = imported.second;
             if (*ptr == nullptr) {
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
+            this->driverHandle->getSvmAllocsManager()->insertSVMAlloc(importedAllocData);
         }
         return ZE_RESULT_SUCCESS;
     }
@@ -383,8 +427,9 @@ ze_result_t Context::allocDeviceMem(ze_device_handle_t hDevice,
     }
 
     unifiedMemoryProperties.ipcHandleTypeFlags = lookupTable.ipcHandleTypeFlags;
+    unifiedMemoryProperties.makeDeviceBufferLockable = lookupTable.uncompressedHint && !unifiedMemoryProperties.allocationFlags.flags.shareable && isLockableMemoryRequiredForHostMapping(neoDevice);
 
-    if (false == lookupTable.exportMemory) {
+    if (false == lookupTable.exportMemory && false == unifiedMemoryProperties.makeDeviceBufferLockable) {
         if (size <= NEO::PoolInfo::getMaxPoolableSize(neoDevice->getGfxCoreHelper())) {
             this->driverHandle->initDeviceUsmAllocPoolOnce();
             if (auto usmPtrFromPool = neoDevice->getDeviceUsmMemAllocPoolFacade().createUnifiedMemoryAllocation(size, unifiedMemoryProperties)) {
@@ -396,20 +441,9 @@ ze_result_t Context::allocDeviceMem(ze_device_handle_t hDevice,
 
     void *usmPtr =
         this->driverHandle->svmAllocsManager->createUnifiedMemoryAllocation(size, unifiedMemoryProperties);
-    if (usmPtr == nullptr) {
-        if (driverHandle->svmAllocsManager->getNumClaimableDeferFreeAllocs() > 0) {
-            this->driverHandle->svmAllocsManager->freeSVMAllocDeferImpl();
-            usmPtr =
-                this->driverHandle->svmAllocsManager->createUnifiedMemoryAllocation(size, unifiedMemoryProperties);
-        }
-    }
-    if (usmPtr == nullptr) {
-        auto imageAllocationCache = this->driverHandle->getImageAllocationCache();
-        if (imageAllocationCache && !imageAllocationCache->isEmpty()) {
-            imageAllocationCache->trim();
-            usmPtr =
-                this->driverHandle->svmAllocsManager->createUnifiedMemoryAllocation(size, unifiedMemoryProperties);
-        }
+    if (usmPtr == nullptr && this->driverHandle->releaseRecycledDeviceMemory(*neoDevice)) {
+        usmPtr =
+            this->driverHandle->svmAllocsManager->createUnifiedMemoryAllocation(size, unifiedMemoryProperties);
     }
     if (usmPtr == nullptr) {
         return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -909,6 +943,15 @@ ze_result_t Context::getMemAddressRange(const void *ptr,
     return ZE_RESULT_ERROR_ADDRESS_NOT_FOUND;
 }
 
+std::pair<NEO::GraphicsAllocation *, void *> Context::getMemHandlePtr(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset) {
+    NEO::SvmAllocationData importedAllocData(Device::fromHandle(hDevice)->getRootDeviceIndex());
+    auto imported = importMemHandle(hDevice, handle, allocationType, isHostIpcAllocation, processId, flags, reservedHandleData, compressedMemory, isOpaqueHandle, physicalOffset, importedAllocData);
+    if (imported.first != nullptr) {
+        this->driverHandle->getSvmAllocsManager()->insertSVMAlloc(importedAllocData);
+    }
+    return imported;
+}
+
 ze_result_t Context::closeIpcMemHandle(const void *ptr) {
     return this->freeMem(ptr);
 }
@@ -1102,11 +1145,7 @@ ze_result_t Context::getIpcMemHandlesImpl(const void *ptr,
         }
         NEO::PhysicalMemoryAllocation *allocationNode = it->second;
         alloc = allocationNode->allocation;
-        if (allocationNode->allocation->getAllocationType() == NEO::AllocationType::buffer) {
-            type = InternalMemoryType::reservedDeviceMemory;
-        } else {
-            type = InternalMemoryType::reservedHostMemory;
-        }
+        type = getPhysicalMemoryType(*alloc);
         fabricAccessibleHandle = allocationNode->ipcHandleTypeFlags & ZE_IPC_MEM_HANDLE_TYPE_FLAG_FABRIC_ACCESSIBLE;
         allocSupportsIpc = allocationNode->ipcHandleTypeFlags != 0;
     } else {
@@ -1145,19 +1184,8 @@ ze_result_t Context::getIpcMemHandlesImpl(const void *ptr,
         return ZE_RESULT_SUCCESS;
     }
 
-    uint8_t ipcType = static_cast<uint8_t>(InternalIpcMemoryType::deviceUnifiedMemory);
-    if (type == InternalMemoryType::hostUnifiedMemory) {
-        ipcType = static_cast<uint8_t>(InternalIpcMemoryType::hostUnifiedMemory);
-    }
-
     uint64_t physicalOffset = allocData ? allocData->mappedPhysicalOffset : 0u;
-    if (physicalOffset != 0) {
-        if (type == InternalMemoryType::reservedDeviceMemory) {
-            ipcType = static_cast<uint8_t>(InternalIpcMemoryType::reservedDeviceMemory);
-        } else if (type == InternalMemoryType::reservedHostMemory) {
-            ipcType = static_cast<uint8_t>(InternalIpcMemoryType::reservedHostMemory);
-        }
-    }
+    uint8_t ipcType = static_cast<uint8_t>(getIpcMemoryType(type, physicalOffset));
 
     if (pNext) {
         ze_base_properties_t *extendedProperties =
@@ -1319,6 +1347,7 @@ ze_result_t Context::openIpcMemHandles(ze_device_handle_t hDevice,
     if (nullptr == *pptr) {
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
+    this->driverHandle->getSvmAllocsManager()->insertSVMAlloc(allocDataInternal);
 
     *pptr = ptrOffset(*pptr, poolOffset);
 
@@ -1344,6 +1373,11 @@ ze_result_t Context::exportIpcHandle(IpcHandleExportData exportData, NEO::SvmAll
     // and setIPCHandleData stores it in the handle so it can be imported on another OS.
     int ret = exportData.alloc->createInternalHandle(this->driverHandle->getMemoryManager(), exportData.handleId, exportData.handle, exportData.reservedHandleData);
     if (ret < 0) {
+        if (exportData.reservedHandleData && this->driverHandle->getMemoryManager()->isReservedHandleDataExportUnsupported(exportData.alloc->getRootDeviceIndex())) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
+                         "zeMemGetIpcHandleWithProperties: ZE_RESULT_ERROR_UNSUPPORTED_FEATURE - fabric accessible IPC handle requested but fabric access is not supported\n");
+            return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+        }
         return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
     }
     this->markAllocationIpcExported(exportData.alloc, allocData);
@@ -1362,6 +1396,44 @@ ze_result_t Context::exportIpcHandle(IpcHandleExportData exportData, NEO::SvmAll
         writeIpcHandle(IpcMemoryData{});
     }
     return ZE_RESULT_SUCCESS;
+}
+
+bool Context::tryReuseIpcRangeExport(const void *ptr, size_t size, bool fabricAccessible, const std::vector<IpcRangeChunkCacheKey> &chunks, ze_ipc_mem_handle_t *pIpcHandle) {
+    std::lock_guard<std::mutex> rangeLock(this->ipcRangeTransportMutex);
+    auto ipcLock = this->driverHandle->lockIPCHandleMap();
+    auto &ipcMap = this->driverHandle->getIPCHandleMap();
+    for (auto &entry : this->ipcRangeTransports) {
+        if (entry.baseAddress != ptr || entry.rangeSize != size || entry.fabricAccessible != fabricAccessible ||
+            entry.chunkCacheKeys != chunks || entry.handleKeys.size() != chunks.size()) {
+            continue;
+        }
+
+        auto transportIt = ipcMap.find(entry.transportHandleKey);
+        if (transportIt == ipcMap.end() || transportIt->second->ptr != castToUint64(entry.transportPtr)) {
+            continue;
+        }
+        std::vector<IpcHandleTracking *> chunkTrackings;
+        chunkTrackings.reserve(entry.handleKeys.size());
+        for (size_t i = 0; i < entry.handleKeys.size(); ++i) {
+            auto handleIt = ipcMap.find(entry.handleKeys[i]);
+            if (handleIt == ipcMap.end() || handleIt->second->alloc != chunks[i].alloc) {
+                break;
+            }
+            chunkTrackings.push_back(handleIt->second);
+        }
+        if (chunkTrackings.size() != entry.handleKeys.size()) {
+            continue;
+        }
+
+        ++transportIt->second->refcnt;
+        for (auto *tracking : chunkTrackings) {
+            ++tracking->refcnt;
+        }
+        ++entry.refCount;
+        *pIpcHandle = entry.ipcHandle;
+        return true;
+    }
+    return false;
 }
 
 ze_result_t Context::getIpcRangeHandle(const void *ptr,
@@ -1401,13 +1473,7 @@ ze_result_t Context::getIpcRangeHandle(const void *ptr,
     // Snapshot the contiguous mapped allocations of the range while holding the reservation-map
     // lock, then perform the fd export (createInternalHandle ioctl) outside the lock to avoid
     // holding a global lock across ioctls and any lock-order inversion with the memory manager mutex.
-    struct RangeChunk {
-        NEO::GraphicsAllocation *alloc;
-        uint64_t mappedStart;
-        uint64_t physicalOffset;
-        bool isHost;
-    };
-    std::vector<RangeChunk> chunkAllocations;
+    std::vector<IpcRangeChunkCacheKey> chunkAllocations;
     bool reservationFound = false;
     {
         auto lock = memoryManager->lockVirtualMemoryReservationMap();
@@ -1524,6 +1590,10 @@ ze_result_t Context::getIpcRangeHandle(const void *ptr,
         }
     }
 
+    if (tryReuseIpcRangeExport(ptr, desc->size, fabricAccessible, chunkAllocations, pIpcHandle)) {
+        return ZE_RESULT_SUCCESS;
+    }
+
     // Each chunk consumes an OS Handle on export/import, so reject a range that exceeds max handle count.
     if (chunkAllocations.size() > maxHandleCount) {
         PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr,
@@ -1618,8 +1688,12 @@ ze_result_t Context::getIpcRangeHandle(const void *ptr,
         std::lock_guard<std::mutex> lock(this->ipcRangeTransportMutex);
         IpcRangeTransportEntry entry;
         entry.baseAddress = ptr;
+        entry.rangeSize = desc->size;
+        entry.fabricAccessible = fabricAccessible;
         entry.transportPtr = transportPtr;
         entry.transportHandleKey = getIpcHandleKey(*pIpcHandle);
+        entry.ipcHandle = *pIpcHandle;
+        entry.chunkCacheKeys = chunkAllocations;
         entry.handleKeys = std::move(handleKeys);
         this->ipcRangeTransports.push_back(std::move(entry));
         this->ipcRangeTransportsPresent.store(true, std::memory_order_release);
@@ -1657,7 +1731,9 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
     void *transportReservedHandleData = nullptr;
     getDataFromIpcHandle(hDevice, ipcHandle, transportHandle, transportType, transportProcessId, transportPoolOffset, transportReservedHandleData, transportCompressed, transportIsOpaque);
 
-    auto transportImport = getMemHandlePtr(hDevice,
+    auto memoryManager = this->driverHandle->getMemoryManager();
+    NEO::SvmAllocationData transportAllocData(Device::fromHandle(hDevice)->getRootDeviceIndex());
+    auto transportImport = importMemHandle(hDevice,
                                            transportHandle,
                                            NEO::AllocationType::bufferHostMemory,
                                            true,
@@ -1666,8 +1742,9 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
                                            transportReservedHandleData,
                                            transportCompressed,
                                            transportIsOpaque,
-                                           0u);
-    NEO::GraphicsAllocation *transportAllocation = transportImport.first;
+                                           0u,
+                                           transportAllocData);
+    auto transportAllocation = NEO::makeUniqueGraphicsAllocation(memoryManager, transportImport.first);
     void *transportPtr = transportImport.second;
     if (transportPtr == nullptr || transportAllocation == nullptr) {
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -1676,14 +1753,12 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
     IpcRangeTransportHeader header{};
     std::memcpy(&header, transportPtr, sizeof(header));
     if (header.magic != ipcRangeHandleMagic || header.version != ipcRangeTransportVersion || header.numHandles == 0) {
-        this->freeMem(transportPtr);
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
 
     // numHandles is peer-controlled; reject a header claiming more handles than the imported transport holds.
     const uint64_t requiredTransportSize = sizeof(IpcRangeTransportHeader) + static_cast<uint64_t>(header.numHandles) * sizeof(ze_ipc_mem_handle_t);
     if (requiredTransportSize > transportAllocation->getUnderlyingBufferSize()) {
-        this->freeMem(transportPtr);
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
     const bool rangeIsHost = (header.rangeIsHost != 0);
@@ -1691,7 +1766,7 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
     std::vector<ze_ipc_mem_handle_t> ipcHandles(header.numHandles);
     std::memcpy(ipcHandles.data(), reinterpret_cast<uint8_t *>(transportPtr) + sizeof(header), header.numHandles * sizeof(ze_ipc_mem_handle_t));
 
-    this->freeMem(transportPtr);
+    transportAllocation.reset();
 
     auto device = Device::fromHandle(hDevice);
     auto neoDevice = device->getNEODevice();
@@ -1749,7 +1824,6 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
         physicalOffsets.push_back(chunkPoolOffset);
     }
 
-    auto memoryManager = this->driverHandle->getMemoryManager();
     NEO::SvmAllocationData allocDataInternal(neoDevice->getRootDeviceIndex());
     NEO::GraphicsAllocation *rangeAllocation = nullptr;
     if (rangeIsHost) {
@@ -1779,6 +1853,7 @@ ze_result_t Context::openIpcRangeHandle(ze_device_handle_t hDevice,
             releaseImportedRangeChunkHandles(importedChunks);
             return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
         }
+        this->driverHandle->getSvmAllocsManager()->insertSVMAlloc(allocDataInternal);
     }
 
     // PRIME_FD_TO_HANDLE transfers ownership to the merged BOs; the temporary fds are no longer needed.
@@ -1802,8 +1877,14 @@ ze_result_t Context::putIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle) {
     for (auto it = this->ipcRangeTransports.begin(); it != this->ipcRangeTransports.end(); ++it) {
         if (it->transportHandleKey == transportHandleKey) {
             releaseIpcRangeChunkHandles(it->handleKeys);
-            releaseIpcRangeTransport(it->transportPtr);
-            this->ipcRangeTransports.erase(it);
+            {
+                auto ipcLock = driverHandle->lockIPCHandleMap();
+                closeIpcHandleTracking(it->transportHandleKey);
+            }
+            if (--it->refCount == 0) {
+                releaseIpcRangeTransport(it->transportPtr);
+                this->ipcRangeTransports.erase(it);
+            }
             break;
         }
     }
@@ -1831,15 +1912,20 @@ void Context::releaseIpcRangeTransport(const void *transportPtr) {
     this->freeMem(transportPtr);
 }
 
-bool Context::releaseIpcRangeTransportForPtr(const void *ptr) {
+bool Context::releaseIpcRangeTransportsInRange(const void *rangeBase, size_t rangeSize) {
     if (!this->ipcRangeTransportsPresent.load(std::memory_order_acquire)) {
         return false;
     }
+    const uint64_t rangeStart = castToUint64(rangeBase);
+    const uint64_t rangeEnd = rangeStart + rangeSize;
     std::lock_guard<std::mutex> lock(this->ipcRangeTransportMutex);
     bool released = false;
     for (auto it = this->ipcRangeTransports.begin(); it != this->ipcRangeTransports.end();) {
-        if (it->baseAddress == ptr) {
-            releaseIpcRangeChunkHandles(it->handleKeys);
+        const uint64_t exportAddress = castToUint64(it->baseAddress);
+        if (exportAddress >= rangeStart && exportAddress < rangeEnd) {
+            for (uint64_t i = 0; i < it->refCount; ++i) {
+                releaseIpcRangeChunkHandles(it->handleKeys);
+            }
             releaseIpcRangeTransport(it->transportPtr);
             it = this->ipcRangeTransports.erase(it);
             released = true;
@@ -1925,6 +2011,13 @@ ze_result_t Context::handleAllocationExtensions(NEO::GraphicsAllocation *alloc, 
     return ZE_RESULT_SUCCESS;
 }
 
+ze_memory_type_t Context::parseUSMType(const NEO::SvmAllocationData &allocData) {
+    if (allocData.isExternalMemmapAllocation && allocData.memoryType == InternalMemoryType::hostUnifiedMemory) {
+        return ZE_MEMORY_TYPE_HOST_IMPORTED;
+    }
+    return parseUSMType(allocData.memoryType);
+}
+
 ze_result_t Context::getMemAllocProperties(const void *ptr,
                                            ze_memory_allocation_properties_t *pMemAllocProperties,
                                            ze_device_handle_t *phDevice) {
@@ -1935,7 +2028,7 @@ ze_result_t Context::getMemAllocProperties(const void *ptr,
         return ZE_RESULT_SUCCESS;
     }
 
-    pMemAllocProperties->type = Context::parseUSMType(alloc->memoryType);
+    pMemAllocProperties->type = Context::parseUSMType(*alloc);
     pMemAllocProperties->pageSize = alloc->pageSizeForAlignment;
     pMemAllocProperties->id = allocId;
 
@@ -1966,7 +2059,17 @@ ze_result_t Context::getImageAllocProperties(Image *image, ze_image_allocation_e
 
     pAllocProperties->id = 0;
 
-    return handleAllocationExtensions(alloc, ZE_MEMORY_TYPE_DEVICE, pAllocProperties->pNext, driverHandle);
+    void *firstAllocationExtension = pAllocProperties->pNext;
+    for (auto properties = static_cast<ze_base_properties_t *>(pAllocProperties->pNext); properties != nullptr; properties = static_cast<ze_base_properties_t *>(properties->pNext)) {
+        if (properties->stype == ZE_INTEL_STRUCTURE_TYPE_IMAGE_ALLOCATION_DEVICE_EXP_PROPERTIES) {
+            reinterpret_cast<ze_intel_image_allocation_device_exp_properties_t *>(properties)->hDevice = image->getDevice()->toHandle();
+            if (firstAllocationExtension == properties) {
+                firstAllocationExtension = properties->pNext;
+            }
+        }
+    }
+
+    return handleAllocationExtensions(alloc, ZE_MEMORY_TYPE_DEVICE, firstAllocationExtension, driverHandle);
 }
 
 ze_result_t Context::setAtomicAccessAttribute(ze_device_handle_t hDevice, const void *ptr, size_t size, ze_memory_atomic_attr_exp_flags_t attr) {
@@ -2057,7 +2160,12 @@ ze_result_t Context::setAtomicAccessAttribute(ze_device_handle_t hDevice, const 
     } else {
         auto memoryManager = device->getDriverHandle()->getMemoryManager();
         auto alloc = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-        memoryManager->setAtomicAccess(alloc, size, mode, device->getRootDeviceIndex());
+        // set even if the call fails, since the KMD may already have changed the mode
+        allocData->isAtomicAccessSet = true;
+        if (!memoryManager->setAtomicAccess(alloc, size, mode, device->getRootDeviceIndex())) {
+            device->atomicAccessAllocations.erase(allocData);
+            return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+        }
         device->atomicAccessAllocations[allocData] = attr;
     }
 
@@ -2117,7 +2225,7 @@ ze_result_t Context::mapDeviceMemToHost(const void *ptr, void **pptr, void *pNex
     }
 
     auto gpuAllocation = allocData->gpuAllocations.getDefaultGraphicsAllocation();
-    if (gpuAllocation->isCompressionEnabled()) {
+    if (gpuAllocation->isCompressionEnabled() || !this->driverHandle->memoryManager->isCpuMappingCoherent(*gpuAllocation)) {
         return ZE_RESULT_ERROR_INCOMPATIBLE_RESOURCE;
     }
 
@@ -2126,8 +2234,7 @@ ze_result_t Context::mapDeviceMemToHost(const void *ptr, void **pptr, void *pNex
         return ZE_RESULT_ERROR_INCOMPATIBLE_RESOURCE;
     }
 
-    auto poolLookup = getUsmPoolOwningPtr(ptr, allocData);
-    *pptr = ptrOffset(cpuPtr, poolLookup.pool ? poolLookup.pool->getOffsetInPool(ptr) : 0u);
+    *pptr = ptrOffset(cpuPtr, ptrDiff(ptr, gpuAllocation->getGpuAddress()));
 
     return ZE_RESULT_SUCCESS;
 }
@@ -2267,26 +2374,15 @@ ze_result_t Context::reserveVirtualMem(const void *pStart,
     }
 
     NEO::AddressRange addressRange{};
-    uint32_t reservedOnRootDeviceIndex = 0;
+    RootDeviceIndicesContainer reservedOnRootDeviceIndices;
     uint64_t reservationBase = 0;
     size_t reservationTotalSize = 0;
     size_t foldHeadroom = 0;
 
-    bool reserveOnSvmHeap = true;
-    uint64_t maxCpuVa = 0;
-
-    if (this->driverHandle->getMemoryManager()->peek32bit()) {
-        maxCpuVa = maxNBitValue(32);
-    } else {
-        maxCpuVa = NEO::CpuInfo::getInstance().getMaxCpuVirtualAddress();
-    }
-
+    const uint64_t maxCpuVa = NEO::CpuInfo::getInstance().getMaxCpuVirtualAddress();
     uint64_t requiredStartAddress = castToUint64(pStart);
 
-    if (requiredStartAddress > maxCpuVa) {
-        reserveOnSvmHeap = false;
-    }
-
+    bool reserveOnSvmHeap = requiredStartAddress <= maxCpuVa;
     reserveOnSvmHeap &= settings.enableSvmHeapReservation;
     reserveOnSvmHeap &= NEO::debugManager.flags.EnableReservingInSvmRange.get();
 
@@ -2326,7 +2422,7 @@ ze_result_t Context::reserveVirtualMem(const void *pStart,
             requiredStartAddress = alignUp(requiredStartAddress, pageSize);
         }
 
-        addressRange = this->driverHandle->getMemoryManager()->reserveGpuAddressOnHeap(requiredStartAddress, alignedSize + pageSize, this->driverHandle->rootDeviceIndices, &reservedOnRootDeviceIndex, heap, pageSize);
+        addressRange = this->driverHandle->getMemoryManager()->reserveGpuAddressOnRootDevices(requiredStartAddress, alignedSize + pageSize, this->driverHandle->rootDeviceIndices, reservedOnRootDeviceIndices, heap, pageSize);
 
         if (addressRange.address == 0) {
             return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -2341,7 +2437,7 @@ ze_result_t Context::reserveVirtualMem(const void *pStart,
     NEO::VirtualMemoryReservation *virtualMemoryReservation = new NEO::VirtualMemoryReservation;
     virtualMemoryReservation->virtualAddressRange = addressRange;
     virtualMemoryReservation->isSvmReservation = reserveOnSvmHeap;
-    virtualMemoryReservation->rootDeviceIndex = reservedOnRootDeviceIndex;
+    virtualMemoryReservation->rootDeviceIndices = std::move(reservedOnRootDeviceIndices);
     virtualMemoryReservation->flags.readWrite = false;
     virtualMemoryReservation->flags.readOnly = false;
     virtualMemoryReservation->flags.noAccess = true;
@@ -2359,6 +2455,7 @@ ze_result_t Context::reserveVirtualMem(const void *pStart,
 ze_result_t Context::freeVirtualMem(const void *ptr,
                                     size_t size) {
     ze_result_t result = ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    size_t reservedRangeSize = 0u;
     {
         auto memManager = this->driverHandle->getMemoryManager();
         // Keeps destroyPhysicalMem from freeing GMMs that the parked mappings released below borrow.
@@ -2368,10 +2465,6 @@ ze_result_t Context::freeVirtualMem(const void *ptr,
         auto &reservationMap = memManager->getVirtualMemoryReservationMap();
         auto it = reservationMap.find(const_cast<void *>(ptr));
         if (it != reservationMap.end()) {
-            for (auto &pairDevice : this->devices) {
-                this->freePeerAllocations(ptr, false, Device::fromHandle(pairDevice.second));
-            }
-
             NEO::VirtualMemoryReservation *virtualMemoryReservation = it->second;
             if (virtualMemoryReservation->reservationSize != size) {
                 return ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -2380,7 +2473,7 @@ ze_result_t Context::freeVirtualMem(const void *ptr,
             // Unmap inline rather than via unMapVirtualMem, which would re-take the non-recursive lock.
             const uint64_t rangeStart = castToUint64(ptr);
             const uint64_t rangeEnd = rangeStart + virtualMemoryReservation->virtualAddressRange.size;
-            if (this->unMapPhysicalMemoryMappingsLocked(virtualMemoryReservation, rangeStart, rangeEnd)) {
+            if (!this->unMapPhysicalMemoryMappingsLocked(virtualMemoryReservation, rangeStart, rangeEnd)) {
                 return ZE_RESULT_ERROR_UNKNOWN;
             }
             memManager->releaseParkedPhysicalMemoryMappings(rangeStart, rangeEnd);
@@ -2390,11 +2483,12 @@ ze_result_t Context::freeVirtualMem(const void *ptr,
                 const uint64_t claimedBase = virtualMemoryReservation->virtualAddressRange.address - virtualMemoryReservation->foldPrefixSize;
                 memManager->freeCpuAddress({claimedBase, claimedBelowReservation});
             }
+            reservedRangeSize = virtualMemoryReservation->virtualAddressRange.size;
             NEO::AddressRange addressRange{virtualMemoryReservation->reservationBase, virtualMemoryReservation->reservationTotalSize};
             if (virtualMemoryReservation->isSvmReservation) {
                 memManager->freeCpuAddress(addressRange);
             } else {
-                memManager->freeGpuAddress(addressRange, virtualMemoryReservation->rootDeviceIndex);
+                memManager->freeGpuAddressOnRootDevices(addressRange, virtualMemoryReservation->rootDeviceIndices);
             }
             reservationMap.erase(it);
             delete virtualMemoryReservation;
@@ -2402,10 +2496,10 @@ ze_result_t Context::freeVirtualMem(const void *ptr,
         }
     }
 
-    // Release the exported range transport outside the reservation-map lock to avoid holding it across
-    // the internal-handle close ioctls.
+    // Release range transports exported from this reservation outside the reservation-map lock to avoid
+    // holding it across the internal-handle close ioctls.
     if (result == ZE_RESULT_SUCCESS) {
-        this->releaseIpcRangeTransportForPtr(ptr);
+        this->releaseIpcRangeTransportsInRange(ptr, reservedRangeSize);
     }
 
     return result;
@@ -2546,7 +2640,8 @@ ze_result_t Context::getPhysicalMemProperties(ze_physical_mem_handle_t hPhysical
     if (it == this->driverHandle->getMemoryManager()->getPhysicalMemoryAllocationMap().end()) {
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
-    auto allocation = it->second->allocation;
+    auto allocationNode = it->second;
+    auto allocation = allocationNode->allocation;
 
     pMemProperties->size = allocation->getUnderlyingBufferSize();
 
@@ -2556,12 +2651,24 @@ ze_result_t Context::getPhysicalMemProperties(ze_physical_mem_handle_t hPhysical
         if (extendedProperties->stype == ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD) {
             ze_external_memory_export_fd_t *extendedMemoryExportProperties =
                 reinterpret_cast<ze_external_memory_export_fd_t *>(extendedProperties);
-            uint64_t handle = 0;
-            auto ret = allocation->peekInternalHandle(this->driverHandle->getMemoryManager(), handle, nullptr);
-            if (ret < 0) {
-                return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
+            auto memoryManager = this->driverHandle->getMemoryManager();
+            const bool fabricAccessible = (allocationNode->ipcHandleTypeFlags & ZE_IPC_MEM_HANDLE_TYPE_FLAG_FABRIC_ACCESSIBLE) &&
+                                          !memoryManager->isReservedHandleDataExportUnsupported(allocation->getRootDeviceIndex());
+            uint8_t reservedHandleDataStorage[sizeof(IpcOpaqueMemoryData::reservedHandleData)] = {0};
+            // Shares the tracked handle with zeMemGetIpcHandle on this physical memory, so it takes the same memory type.
+            const auto memoryType = getIpcMemoryType(getPhysicalMemoryType(*allocation), 0u);
+            const IpcHandleExportData exportData{
+                .alloc = allocation,
+                .ptrAddress = castToUint64(hPhysicalMemory),
+                .memoryType = static_cast<uint8_t>(memoryType),
+                .reservedHandleData = fabricAccessible ? reservedHandleDataStorage : nullptr};
+            // The export is tracked like an IPC handle, so destroyPhysicalMem or zeMemPutIpcHandle closes the fd.
+            ze_ipc_mem_handle_t ipcHandle{};
+            auto result = this->exportIpcHandle(exportData, nullptr, ipcHandle);
+            if (result != ZE_RESULT_SUCCESS) {
+                return result;
             }
-            extendedMemoryExportProperties->fd = static_cast<int>(handle);
+            extendedMemoryExportProperties->fd = static_cast<int>(this->getIpcHandleKey(ipcHandle));
         } else {
             return ZE_RESULT_ERROR_UNSUPPORTED_ENUMERATION;
         }
@@ -2691,17 +2798,18 @@ ze_result_t Context::mapVirtualMem(const void *ptr,
         allocData.virtualReservationData = virtualMemoryReservation;
         allocData.ipcHandleTypeFlags = allocationNode->ipcHandleTypeFlags;
         allocData.mappedPhysicalOffset = offset;
-        // This makes the mapping available across engines and tiles before zeVirtualMemMap returns.
+        // This makes the mapping available across all engines and tiles of the root device before zeVirtualMemMap returns.
         // With vm_bind it establishes the binding; without vm_bind it adds the mapping to the
         // persistent residency set.
         NEO::MemoryOperationsHandler *memoryOperationsIface = allocationNode->device->getRootDeviceEnvironment().memoryOperationsInterface.get();
-        auto success = memoryOperationsIface->makeResident(allocationNode->device, ArrayRef<NEO::GraphicsAllocation *>(&mappedAllocation, 1), false, true);
+        auto success = memoryOperationsIface->makeResident(allocationNode->device->getRootDevice(), ArrayRef<NEO::GraphicsAllocation *>(&mappedAllocation, 1), false, true);
         ze_result_t res = changeMemoryOperationStatusToL0ResultType(success);
         if (res != ZE_RESULT_SUCCESS) {
             NEO::OsContext *osContext = &allocationNode->device->getDefaultEngine().commandStreamReceiver->getOsContext();
-            this->driverHandle->getMemoryManager()->unMapPhysicalDeviceMemoryFromVirtualMemory(allocData.gpuAllocations, mappedAllocation, reinterpret_cast<uint64_t>(ptr), size, osContext, virtualMemoryReservation->rootDeviceIndex);
+            this->driverHandle->getMemoryManager()->unMapPhysicalDeviceMemoryFromVirtualMemory(allocData.gpuAllocations, mappedAllocation, reinterpret_cast<uint64_t>(ptr), size, osContext);
             return res;
         }
+        mappedAllocation->setUserManagedResidency(true);
         NEO::MemoryMappedRange *mappedRange = new NEO::MemoryMappedRange;
         mappedRange->ptr = ptr;
         mappedRange->size = size;
@@ -2803,7 +2911,7 @@ ze_result_t Context::unMapVirtualMem(const void *ptr, size_t size) {
     auto [reservationBegin, reservationEnd] = getReservationBounds();
 
     std::for_each(reservationBegin, reservationEnd, [&](auto &reservation) {
-        if (this->unMapPhysicalMemoryMappingsLocked(reservation.second, rangeStart, rangeEnd)) {
+        if (!this->unMapPhysicalMemoryMappingsLocked(reservation.second, rangeStart, rangeEnd)) {
             anyFailed = true;
         }
     });
@@ -2845,6 +2953,7 @@ bool Context::unMapPhysicalMemoryMappingsLocked(NEO::VirtualMemoryReservation *v
                 this->releaseIpcHandlesOfAllocation(gpuAllocation);
             }
         }
+        this->freePeerAllocationsFromAll(reinterpret_cast<void *>(allocData->gpuAllocations.getDefaultGraphicsAllocation()->getGpuAddress()), false);
 
         bool retVal = false;
         if (allocation->getAllocationType() == NEO::AllocationType::buffer) {
@@ -2852,7 +2961,7 @@ bool Context::unMapPhysicalMemoryMappingsLocked(NEO::VirtualMemoryReservation *v
             svmAllocsManager->removeSVMAlloc(*allocData);
             NEO::OsContext *osContext = &physicalAllocation->device->getDefaultEngine().commandStreamReceiver->getOsContext();
             retVal = memManager->unMapPhysicalDeviceMemoryFromVirtualMemory(
-                gpuAllocations, allocation, mappingVa, mappingSize, osContext, virtualMemoryReservation->rootDeviceIndex);
+                gpuAllocations, allocation, mappingVa, mappingSize, osContext);
         } else {
             NEO::MultiGraphicsAllocation gpuAllocations = allocData->gpuAllocations;
             svmAllocsManager->removeSVMAlloc(*allocData);
@@ -2868,7 +2977,7 @@ bool Context::unMapPhysicalMemoryMappingsLocked(NEO::VirtualMemoryReservation *v
         it = mappedAllocations.erase(it);
     }
 
-    return anyFailed;
+    return !anyFailed;
 }
 
 ze_result_t Context::setVirtualMemAccessAttribute(const void *ptr,
@@ -2922,18 +3031,17 @@ ze_result_t Context::setVirtualMemAccessAttribute(const void *ptr,
         if (mappingEnd <= rangeStart || mappingStart >= rangeEnd) {
             continue;
         }
-        const bool reapplyAccessFlags = memoryManager->appliesVirtualMemoryAccessFlags(*mappedRange->mappedAllocation.allocation);
-        // A fragment of a mapping cannot be remapped on its own; without a remap only the recorded flags change.
-        if (reapplyAccessFlags && (mappingStart < rangeStart || mappingEnd > rangeEnd)) {
-            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-        }
-
         NEO::MemoryFlags newFlags = mappedRange->flags;
         if (!applyAccessAttribute(newFlags)) {
             return ZE_RESULT_ERROR_INVALID_ENUMERATION;
         }
         if (newFlags == mappedRange->flags) {
             continue;
+        }
+        const bool reapplyAccessFlags = memoryManager->appliesVirtualMemoryAccessFlags(*mappedRange->mappedAllocation.allocation);
+        // A fragment of a mapping cannot be remapped on its own; without a remap only the recorded flags change.
+        if (reapplyAccessFlags && (mappingStart < rangeStart || mappingEnd > rangeEnd)) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         mappingsToUpdate.push_back({mappedPtr, mappedRange, mappedRange->flags, newFlags, reapplyAccessFlags});
     }
@@ -2942,8 +3050,8 @@ ze_result_t Context::setVirtualMemAccessAttribute(const void *ptr,
         if (!mapping.reapplyAccessFlags) {
             return true;
         }
-        return memoryManager->updatePhysicalDeviceMemoryMappingAccess(*mapping.mappedRange->mappedAllocation.allocation, castToUint64(mapping.ptr), mapping.mappedRange->size,
-                                                                      &flags, static_cast<size_t>(mapping.mappedRange->mappedPhysicalOffset), virtualMemoryReservation->rootDeviceIndex);
+        return memoryManager->updatePhysicalDeviceMemoryMappingAccess(*mapping.mappedRange->mappedAllocation.allocation, castToUint64(mapping.ptr),
+                                                                      &flags, static_cast<size_t>(mapping.mappedRange->mappedPhysicalOffset));
     };
     auto restoreMappingAccess = [&](const MappingToUpdate &mapping) {
         if (updateMappingAccess(mapping, mapping.previousFlags)) {
@@ -3045,7 +3153,8 @@ bool Context::isAllocationSuitableForCompression(const StructuresLookupTable &st
     auto neoDevice = device.getNEODevice();
     auto &l0GfxCoreHelper = neoDevice->getRootDeviceEnvironment().getHelper<L0GfxCoreHelper>();
 
-    if (!l0GfxCoreHelper.usmCompressionSupported(hwInfo) || !gfxCoreHelper.isBufferSizeSuitableForCompression(allocSize) || structuresLookupTable.uncompressedHint) {
+    if (!NEO::CompressionSelector::isUsmCompressionAllowed() || !l0GfxCoreHelper.usmCompressionSupported(hwInfo) ||
+        !gfxCoreHelper.isBufferSizeSuitableForCompression(allocSize) || structuresLookupTable.uncompressedHint) {
         return false;
     }
 

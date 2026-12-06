@@ -22,7 +22,6 @@
 #include "shared/source/indirect_heap/indirect_heap_type.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/gtest_helpers.h"
-#include "shared/test/common/helpers/test_files.h"
 #include "shared/test/common/helpers/test_traits.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_builtinslib.h"
@@ -577,8 +576,6 @@ HWTEST2_F(AuxBuiltInTests, givenKernelWithAuxTranslationRequiredWhenEnqueueCalle
         mockKernel.kernelInfo.addArgBuffer(0, 0, sizeof(void *));
         mockKernel.mockKernel->initialize();
 
-        std::unique_ptr<Gmm> gmm;
-
         MockKernelObjForAuxTranslation mockKernelObjForAuxTranslation(kernelObjType);
         if (kernelObjType == KernelObjForAuxTranslation::Type::memObj) {
             MockBuffer::setAllocationType(mockKernelObjForAuxTranslation.mockBuffer->getGraphicsAllocation(0), pDevice->getRootDeviceEnvironment().getGmmHelper(), true);
@@ -592,8 +589,6 @@ HWTEST2_F(AuxBuiltInTests, givenKernelWithAuxTranslationRequiredWhenEnqueueCalle
 
             auto ptr = reinterpret_cast<void *>(gfxAllocation->getGpuAddressToPatch());
             mockKernel.mockKernel->setArgSvmAlloc(0, ptr, gfxAllocation, 0u);
-
-            gmm.reset(gfxAllocation->getDefaultGmm());
         }
 
         mockKernel.mockKernel->auxTranslationRequired = false;
@@ -701,7 +696,7 @@ HWTEST2_F(AuxBuiltInTests, givenAuxToNonAuxTranslationWhenSettingSurfaceStateThe
         GmmRequirements gmmRequirements{};
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
-        auto gmm = std::unique_ptr<Gmm>(new Gmm(pDevice->getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, {}, gmmRequirements));
+        auto gmm = std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, StorageInfo{}, gmmRequirements);
         gmm->setCompressionEnabled(true);
 
         auto kernelObjsForAuxTranslation = std::make_unique<KernelObjsForAuxTranslation>();
@@ -709,12 +704,12 @@ HWTEST2_F(AuxBuiltInTests, givenAuxToNonAuxTranslationWhenSettingSurfaceStateThe
         if (kernelObjType == MockKernelObjForAuxTranslation::Type::memObj) {
             cl_int retVal = CL_SUCCESS;
             buffer.reset(Buffer::create(pContext, 0, MemoryConstants::pageSize, nullptr, retVal));
-            buffer->getGraphicsAllocation(pClDevice->getRootDeviceIndex())->setDefaultGmm(gmm.release());
+            buffer->getGraphicsAllocation(pClDevice->getRootDeviceIndex())->setDefaultGmm(std::move(gmm));
 
             kernelObjsForAuxTranslation->insert({KernelObjForAuxTranslation::Type::memObj, buffer.get()});
         } else {
             gfxAllocation.reset(new MockGraphicsAllocation(nullptr, MemoryConstants::pageSize));
-            gfxAllocation->setDefaultGmm(gmm.get());
+            gfxAllocation->setDefaultGmm(std::move(gmm));
 
             kernelObjsForAuxTranslation->insert({KernelObjForAuxTranslation::Type::gfxAlloc, gfxAllocation.get()});
         }
@@ -766,9 +761,9 @@ HWTEST2_F(AuxBuiltInTests, givenNonAuxToAuxTranslationWhenSettingSurfaceStateThe
         auto gmm = std::make_unique<Gmm>(pDevice->getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, StorageInfo{}, gmmRequirements);
         gmm->setCompressionEnabled(true);
         if (kernelObjType == MockKernelObjForAuxTranslation::Type::memObj) {
-            mockKernelObjForAuxTranslation.mockBuffer->getGraphicsAllocation(pClDevice->getRootDeviceIndex())->setDefaultGmm(gmm.release());
+            mockKernelObjForAuxTranslation.mockBuffer->getGraphicsAllocation(pClDevice->getRootDeviceIndex())->setDefaultGmm(std::move(gmm));
         } else {
-            mockKernelObjForAuxTranslation.mockGraphicsAllocation->setDefaultGmm(gmm.get());
+            mockKernelObjForAuxTranslation.mockGraphicsAllocation->setDefaultGmm(std::move(gmm));
         }
         auto kernelObjsForAuxTranslation = std::make_unique<KernelObjsForAuxTranslation>();
         kernelObjsForAuxTranslation->insert(mockKernelObjForAuxTranslation);
@@ -1102,6 +1097,7 @@ HWTEST2_F(BuiltInTests, givenBigOffsetAndSizeWhenBuilderCopyBufferToImageStatele
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
     EXPECT_FALSE(kernel->getKernelInfo().getArgDescriptorAt(0).as<ArgDescPointer>().isPureStateful());
+    EXPECT_EQ(defaultStatelessMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t), kernel->getKernelArgInfo(2).size);
 }
 
 HWTEST2_F(BuiltInTests, givenHeaplessWhenBuilderCopyBufferToImageHeaplessIsUsedThenParamsAreCorrect, HeaplessSupport) {
@@ -1250,6 +1246,7 @@ HWTEST_F(BuiltInTests, givenBigOffsetAndSizeWhenBuilderCopyImageToSystemBufferSt
     auto kernel = multiDispatchInfo.begin()->getKernel();
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
+    EXPECT_EQ(defaultStatelessMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t), kernel->getKernelArgInfo(3).size);
 
     for (auto &dispatchInfo : multiDispatchInfo) {
         EXPECT_TRUE(dispatchInfo.getKernel()->getDestinationAllocationInSystemMemory());
@@ -1288,6 +1285,7 @@ HWTEST_F(BuiltInTests, givenBigOffsetAndSizeWhenBuilderCopyImageToLocalBufferSta
     auto kernel = multiDispatchInfo.begin()->getKernel();
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
+    EXPECT_EQ(defaultStatelessMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t), kernel->getKernelArgInfo(3).size);
 
     for (auto &dispatchInfo : multiDispatchInfo) {
         EXPECT_FALSE(dispatchInfo.getKernel()->getDestinationAllocationInSystemMemory());
@@ -2791,8 +2789,8 @@ HWTEST_F(BuiltInTests, givenAdjustedCopyBufferToBufferWhenWidenessEnabledAndStat
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
 
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(2).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(3).as<ArgDescValue>().elements[0].size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(2).size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(3).size);
 }
 
 HWTEST_F(BuiltInTests, givenAdjustedCopyBufferRect2dWhenWidenessEnabledAndStatelessRequiredThenBuiltinOpParamsAndKernelArgsAreCorrect) {
@@ -2830,10 +2828,10 @@ HWTEST_F(BuiltInTests, givenAdjustedCopyBufferRect2dWhenWidenessEnabledAndStatel
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
 
-    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(2).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(3).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(4).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(5).as<ArgDescValue>().elements[0].size);
+    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelArgInfo(2).size);
+    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelArgInfo(3).size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(4).size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(5).size);
 }
 
 HWTEST_F(BuiltInTests, givenAdjustedFillBufferWhenWidenessEnabledAndStatelessRequiredThenBuiltinOpParamsAndKernelArgsAreCorrect) {
@@ -2868,7 +2866,7 @@ HWTEST_F(BuiltInTests, givenAdjustedFillBufferWhenWidenessEnabledAndStatelessReq
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
 
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(1).as<ArgDescValue>().elements[0].size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(1).size);
 }
 
 HWTEST_F(BuiltInTests, givenAdjustedCopyBufferToImage3dWhenWidenessEnabledAndStatelessRequiredThenBuiltinOpParamsAndKernelArgsAreCorrect) {
@@ -2901,8 +2899,8 @@ HWTEST_F(BuiltInTests, givenAdjustedCopyBufferToImage3dWhenWidenessEnabledAndSta
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
 
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(2).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(4).as<ArgDescValue>().elements[0].size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(2).size);
+    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelArgInfo(4).size);
 }
 
 HWTEST_F(BuiltInTests, givenAdjustedCopyImage3dToBufferWhenWidenessEnabledAndStatelessRequiredThenBuiltinOpParamsAndKernelArgsAreCorrect) {
@@ -2935,6 +2933,6 @@ HWTEST_F(BuiltInTests, givenAdjustedCopyImage3dToBufferWhenWidenessEnabledAndSta
     ASSERT_NE(nullptr, kernel);
     EXPECT_EQ(NEO::KernelDescriptor::Stateless, kernel->getKernelInfo().kernelDescriptor.kernelAttributes.bufferAddressingMode);
 
-    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(3).as<ArgDescValue>().elements[0].size);
-    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelInfo().getArgDescriptorAt(4).as<ArgDescValue>().elements[0].size);
+    EXPECT_EQ(sizeof(uint64_t), kernel->getKernelArgInfo(3).size);
+    EXPECT_EQ(2 * sizeof(uint64_t), kernel->getKernelArgInfo(4).size);
 }

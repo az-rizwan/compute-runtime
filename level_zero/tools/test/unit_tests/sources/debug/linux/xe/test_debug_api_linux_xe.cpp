@@ -12,10 +12,10 @@
 #include "shared/source/helpers/file_io.h"
 #include "shared/source/os_interface/linux/drm_debug.h"
 #include "shared/source/os_interface/linux/engine_info.h"
-#include "shared/source/os_interface/linux/xe/xedrm_prelim.h"
 #include "shared/source/os_interface/os_interface.h"
 #include "shared/source/release_helpers/release_helper/release_helper.h"
 #include "shared/source/sip_external_lib/sip_external_lib.h"
+#include "shared/test/common/fixtures/sip_external_lib_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/gtest_helpers.h"
 #include "shared/test/common/helpers/stream_capture.h"
@@ -44,6 +44,7 @@
 #include "level_zero/zet_intel_gpu_debug.h"
 
 #include "StateSaveAreaHeaderWrapper.h"
+#include "third_party/uapi-eudebug/prelim-v3/xe_drm_prelim.h"
 
 #include <fcntl.h>
 #include <fstream>
@@ -149,6 +150,15 @@ TEST(IoctlHandler, GivenHandlerWhenIoctlFailsWithEBUSYThenIoctlIsAgain) {
 
 using DebugApiLinuxTestXe = Test<DebugApiLinuxXeFixture>;
 
+struct DebugApiLinuxXeSipExternalLibFixture : public DebugApiLinuxXeFixture, public NEO::SipExternalLibFixture {
+    void setUp() {
+        DebugApiLinuxXeFixture::setUp();
+        this->injectSipLib(*this->neoDevice);
+    }
+};
+
+using DebugApiLinuxSipExternalLibTestXe = Test<DebugApiLinuxXeSipExternalLibFixture>;
+
 TEST_F(DebugApiLinuxTestXe, GivenDebugSessionWhenCallingPollThenDefaultHandlerRedirectsToSysCall) {
     zet_debug_config_t config = {};
     config.pid = 0x1234;
@@ -164,6 +174,7 @@ struct dirent mockFDEntries[] = {
 };
 
 TEST_F(DebugApiLinuxTestXe, givenDeviceWhenCallingDebugAttachThenSuccessAndValidSessionHandleAreReturned) {
+    NEO::injectSipLibIfRequired(*neoDevice);
     zet_debug_config_t config = {};
     config.pid = 0x1234;
 
@@ -176,6 +187,7 @@ TEST_F(DebugApiLinuxTestXe, givenDeviceWhenCallingDebugAttachThenSuccessAndValid
 }
 
 TEST_F(DebugApiLinuxTestXe, givenDebugSessionWhenCallingDebugDetachThenSessionIsClosedAndSuccessReturned) {
+    NEO::injectSipLibIfRequired(*neoDevice);
     zet_debug_config_t config = {};
     config.pid = 0x1234;
     zet_debug_session_handle_t debugSession = nullptr;
@@ -191,6 +203,7 @@ TEST_F(DebugApiLinuxTestXe, givenDebugSessionWhenCallingDebugDetachThenSessionIs
 }
 
 TEST_F(DebugApiLinuxTestXe, GivenDebuggerCreatedWithParamsThenVersionIsSaved) {
+    NEO::injectSipLibIfRequired(*neoDevice);
     zet_debug_config_t config = {};
     config.pid = 0x1234;
     ze_result_t result = ZE_RESULT_SUCCESS;
@@ -210,6 +223,24 @@ TEST_F(DebugApiLinuxTestXe, GivenDebuggerCreatedWithParamsThenVersionIsSaved) {
 
     MockDebugSessionLinuxXe *linuxSession = static_cast<MockDebugSessionLinuxXe *>(session.get());
     EXPECT_EQ(linuxSession->xeDebuggerVersion, 1u);
+}
+
+TEST_F(DebugApiLinuxSipExternalLibTestXe, GivenDebugSessionInitializationFailsWhenCreatingDebugSessionThenSipExternalLibIsNotUsed) {
+    zet_debug_config_t config = {};
+    config.pid = 0x1234;
+    ze_result_t result = ZE_RESULT_SUCCESS;
+    VariableBackup<CreateDebugSessionHelperFunc> mockCreateDebugSessionBackup(&L0::ult::createDebugSessionFuncXe, [](const zet_debug_config_t &config, L0::Device *device, int debugFd, void *params) -> DebugSession * {
+        auto session = new MockDebugSessionLinuxXe(config, device, debugFd, params);
+        session->initializeRetVal = ZE_RESULT_ERROR_UNKNOWN;
+        return session;
+    });
+    mockDrm->debuggerOpenRetval = 10;
+
+    auto session = std::unique_ptr<DebugSession>(DebugSession::create(config, device, result, !device->getNEODevice()->isSubDevice()));
+
+    EXPECT_EQ(nullptr, session);
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, result);
+    EXPECT_EQ(0u, sipExternalLib->getSipKernelBinaryCalled);
 }
 
 TEST_F(DebugApiLinuxTestXe, GivenDebugSessionWhenClosingConnectionThenSysCallCloseOnFdIsCalled) {
@@ -534,6 +565,7 @@ TEST_F(DebugApiLinuxTestXe, WhenOpenDebuggerConnectionUpstreamIsErrorThenReturns
 }
 
 TEST_F(DebugApiLinuxTestXe, WhenOpenDebuggerFailsThenCorrectErrorIsReturned) {
+    NEO::injectSipLibIfRequired(*neoDevice);
     zet_debug_config_t config = {};
     config.pid = 0x1234;
     ze_result_t result = ZE_RESULT_SUCCESS;
@@ -565,23 +597,8 @@ TEST_F(DebugApiLinuxTestXe, WhenOpenDebuggerFailsThenCorrectErrorIsReturned) {
     EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, result);
 }
 
-TEST_F(DebugApiLinuxTestXe, GivenSipExternalLibWithFailingCreateRegisterDescriptorMapWhenCreatingDebugSessionThenNullptrIsReturned) {
-    // Mock SipExternalLib that fails to create register descriptor map
-    class MockSipExternalLibFailingCreateMap : public MockSipExternalLib {
-      public:
-        bool createRegisterDescriptorMap() override {
-            return false; // Fail to create register descriptor map
-        }
-    };
-
-    // Set up a mock SIP external lib on the NEO device
-    auto mockSipLib = std::make_unique<MockSipExternalLibFailingCreateMap>();
-    auto neoDevice = device->getNEODevice();
-    auto &rootDeviceEnvironment = *neoDevice->getExecutionEnvironment()->rootDeviceEnvironments[0];
-
-    // Store original SIP lib interface
-    auto originalSipLib = rootDeviceEnvironment.sipExternalLib.release();
-    rootDeviceEnvironment.sipExternalLib.reset(mockSipLib.release());
+TEST_F(DebugApiLinuxSipExternalLibTestXe, GivenSipExternalLibWithFailingCreateRegisterDescriptorMapWhenCreatingDebugSessionThenNullptrAndNotAvailableAreReturned) {
+    sipExternalLib->createRegisterDescriptorMapRetValue = false;
 
     zet_debug_config_t config = {};
     config.pid = 0x1234;
@@ -591,21 +608,60 @@ TEST_F(DebugApiLinuxTestXe, GivenSipExternalLibWithFailingCreateRegisterDescript
     mockDrm->baseErrno = false;
     mockDrm->errnoRetVal = 0;
 
-    // Mock the createDebugSession helper to successfully create and initialize a session
     VariableBackup<CreateDebugSessionHelperFunc> mockCreateDebugSessionBackup(&L0::ult::createDebugSessionFuncXe, [](const zet_debug_config_t &config, L0::Device *device, int debugFd, void *params) -> DebugSession * {
         auto session = new MockDebugSessionLinuxXe(config, device, debugFd);
         session->initializeRetVal = ZE_RESULT_SUCCESS;
         return session;
     });
 
-    // Attempt to create debug session - should fail due to createRegisterDescriptorMap returning false
     auto session = DebugSession::create(config, device, result, true);
 
-    // Verify that session creation failed and returned nullptr due to createRegisterDescriptorMap failure
     EXPECT_EQ(nullptr, session);
+    EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, result);
+}
 
-    // Restore original SIP lib interface
-    rootDeviceEnvironment.sipExternalLib.reset(originalSipLib);
+TEST_F(DebugApiLinuxSipExternalLibTestXe, GivenSipExternalLibFailingToCreateSipKernelBinaryWhenCreatingDebugSessionThenNullptrAndNotAvailableAreReturned) {
+    sipExternalLib->getSipKernelBinaryRetValue = -1;
+    zet_debug_config_t config = {};
+    config.pid = 0x1234;
+    ze_result_t result = ZE_RESULT_SUCCESS;
+    mockDrm->debuggerOpenRetval = 10;
+    mockDrm->baseErrno = false;
+    mockDrm->errnoRetVal = 0;
+    VariableBackup<CreateDebugSessionHelperFunc> mockCreateDebugSessionBackup(&L0::ult::createDebugSessionFuncXe, [](const zet_debug_config_t &config, L0::Device *device, int debugFd, void *params) -> DebugSession * {
+        auto session = new MockDebugSessionLinuxXe(config, device, debugFd);
+        session->initializeRetVal = ZE_RESULT_SUCCESS;
+        return session;
+    });
+
+    auto session = DebugSession::create(config, device, result, true);
+
+    EXPECT_EQ(nullptr, session);
+    EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, result);
+    EXPECT_EQ(1u, sipExternalLib->getSipKernelBinaryCalled);
+}
+
+TEST_F(DebugApiLinuxTestXe, GivenSipExternalLibRequiredButNotAvailableWhenCreatingDebugSessionThenNotAvailableIsReturnedWithoutOpeningConnection) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+    neoDevice->getRootDeviceEnvironmentRef().sipExternalLibLookupDone = true;
+
+    uint32_t openConnectionCalls = 0;
+    VariableBackup<OpenConnectionUpstreamHelperFunc> openConnectionBackup(&L0::ult::openConnectionUpstreamFuncXe, [&openConnectionCalls](int pid, L0::Device *device, NEO::EuDebugInterface &debugInterface, NEO::EuDebugConnect *open, int &debugFd) -> ze_result_t {
+        openConnectionCalls++;
+        debugFd = 10;
+        return ZE_RESULT_SUCCESS;
+    });
+
+    zet_debug_config_t config = {};
+    config.pid = 0x1234;
+    ze_result_t result = ZE_RESULT_SUCCESS;
+
+    auto session = DebugSession::create(config, device, result, true);
+
+    EXPECT_EQ(nullptr, session);
+    EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, result);
+    EXPECT_EQ(0u, openConnectionCalls);
 }
 
 TEST_F(DebugApiLinuxTestXe, GivenDebugSessionWhenPollReturnsZeroThenNotReadyIsReturned) {
@@ -1642,7 +1698,7 @@ TEST_P(DebugApiLinuxTestXeMetadataOpEventTest, GivenVmBindOpMetadataEventForMeta
 
     auto session = std::make_unique<MockDebugSessionLinuxXe>(config, device, 10);
     ASSERT_NE(nullptr, session);
-    session->forceOpenSipWrapperResult = true;
+    neoDevice->getRootDeviceEnvironmentRef().sipExternalLib = std::make_unique<MockSipExternalLib>();
 
     auto handler = new MockIoctlHandlerXe;
     session->ioctlHandler.reset(handler);
@@ -2025,7 +2081,6 @@ TEST_F(DebugApiLinuxTestXe, GivenEventTypeVmBindOpDebugDataWhenHandleInternalEve
     vmBindOpDebugData->base.len = sizeof(NEO::EuDebugEventVmBindOpDebugData);
     vmBindOpDebugData->base.seqno = 2;
     vmBindOpDebugData->clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
-    vmBindOpDebugData->numExtensions = 0;
     vmBindOpDebugData->addr = 0xffff1234;
     vmBindOpDebugData->range = 65536;
     vmBindOpDebugData->flags = 0x1;
@@ -2089,7 +2144,6 @@ TEST_F(DebugApiLinuxTestXe, GivenVmBindOpDebugDataEventWhenHandlingEventThenData
     vmBindDebugData.range = 4096;
     vmBindDebugData.flags = 0x1;
     vmBindDebugData.offset = 0x100;
-    vmBindDebugData.numExtensions = 0;
     strcpy(vmBindDebugData.pathName, "/path/to/debug/data");
 
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugData.base));
@@ -2549,7 +2603,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingSBAVmBindEventThen
     vmBindDebugDataSba.range = 4096;
     vmBindDebugDataSba.flags = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataPseudoFlag);
     vmBindDebugDataSba.offset = 0;
-    vmBindDebugDataSba.numExtensions = 0;
     vmBindDebugDataSba.pseudoPath = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataSbaArea);
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSba.base));
 
@@ -2613,7 +2666,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingSIPVmBindEventThen
     vmBindDebugDataSip.range = 8192;
     vmBindDebugDataSip.flags = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataPseudoFlag);
     vmBindDebugDataSip.offset = 0;
-    vmBindDebugDataSip.numExtensions = 0;
     vmBindDebugDataSip.pseudoPath = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataSipArea);
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSip.base));
 
@@ -2676,7 +2728,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingModuleDebugAreaVmB
     vmBindDebugDataModule.range = 16384;
     vmBindDebugDataModule.flags = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataPseudoFlag);
     vmBindDebugDataModule.offset = 0;
-    vmBindDebugDataModule.numExtensions = 0;
     vmBindDebugDataModule.pseudoPath = static_cast<uint64_t>(NEO::EuDebugParam::vmBindOpExtensionsDebugDataModuleArea);
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataModule.base));
 
@@ -2741,7 +2792,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingISAVmBindEventThen
     vmBindDebugDataSegment1.range = 16384;
     vmBindDebugDataSegment1.flags = 0;
     vmBindDebugDataSegment1.offset = 0x300;
-    vmBindDebugDataSegment1.numExtensions = 0;
     strcpy(vmBindDebugDataSegment1.pathName, "/path/to/debug/data");
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSegment1.base));
 
@@ -2756,7 +2806,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingISAVmBindEventThen
     vmBindDebugDataSegment2.range = 16384;
     vmBindDebugDataSegment2.flags = 0;
     vmBindDebugDataSegment2.offset = 0x300;
-    vmBindDebugDataSegment2.numExtensions = 0;
     strcpy(vmBindDebugDataSegment2.pathName, "/path/to/debug/data");
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSegment2.base));
 
@@ -2772,7 +2821,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingISAVmBindEventThen
     vmBindDebugDataSegment3.range = 16384;
     vmBindDebugDataSegment3.flags = 0;
     vmBindDebugDataSegment3.offset = 0x300;
-    vmBindDebugDataSegment3.numExtensions = 0;
     strcpy(vmBindDebugDataSegment3.pathName, "/path/to/debug/data");
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSegment3.base));
 
@@ -2801,7 +2849,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingISAVmBindEventThen
     vmBindDebugDataSegment4.range = 16384;
     vmBindDebugDataSegment4.flags = 0;
     vmBindDebugDataSegment4.offset = 0x300;
-    vmBindDebugDataSegment4.numExtensions = 0;
     strcpy(vmBindDebugDataSegment4.pathName, "/path/to/debug/data");
 
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSegment4.base));
@@ -2902,6 +2949,83 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceWhenHandlingISAVmBindEventThen
     EXPECT_EQ(session->apiEvents.size(), 1u); // module unload events
 
     EXPECT_NE(handler->debugEventAckCount, 0);
+}
+
+TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceAndLowestSegmentNotLastInVmBindWhenHandlingISAVmBindEventsThenModuleLoadAndUnloadReportLowestSegmentAddress) {
+    zet_debug_config_t config = {};
+    config.pid = 0x1234;
+
+    auto session = std::make_unique<MockDebugSessionLinuxXe>(config, device, 10);
+    ASSERT_NE(nullptr, session);
+
+    auto handler = new MockIoctlHandlerXe;
+    session->ioctlHandler.reset(handler);
+    session->clientHandleToConnection.clear();
+    session->setCurrentInterfaceType(EuDebugInterfaceType::upstream);
+
+    NEO::EuDebugEventClient client;
+    client.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeOpen);
+    client.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitCreate)));
+    client.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+    session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&client));
+
+    auto connection = session->clientHandleToConnection[MockDebugSessionLinuxXe::mockClientHandle];
+
+    uint64_t seqno = 0;
+    constexpr uint64_t vmHandle = 0x1234;
+    connection->vmToTile[vmHandle] = 0u;
+    auto gmmHelper = neoDevice->getGmmHelper();
+    const uint64_t upperHalfAddressSpaceBase = 1ull << (gmmHelper->getAddressWidth() - 1);
+    const std::array<uint64_t, 3> segmentAddresses = {upperHalfAddressSpaceBase + 0x2000000, upperHalfAddressSpaceBase + 0x1000000, upperHalfAddressSpaceBase + 0x3000000};
+    const uint64_t lowestSegmentAddress = gmmHelper->canonize(upperHalfAddressSpaceBase + 0x1000000);
+    ASSERT_NE(lowestSegmentAddress, upperHalfAddressSpaceBase + 0x1000000);
+
+    auto sendSegmentsVmBind = [&](NEO::EuDebugParam eventBit) {
+        NEO::EuDebugEventVmBind vmBind{};
+        vmBind.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBind);
+        vmBind.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitStateChange)));
+        vmBind.base.len = sizeof(NEO::EuDebugEventVmBind);
+        vmBind.base.seqno = seqno++;
+        vmBind.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+        vmBind.vmHandle = vmHandle;
+        vmBind.flags = static_cast<uint64_t>(NEO::EuDebugParam::eventVmBindFlagUfence);
+        vmBind.numBinds = static_cast<uint32_t>(segmentAddresses.size());
+        session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBind.base));
+
+        for (const auto segmentAddress : segmentAddresses) {
+            NEO::EuDebugEventVmBindOpDebugData vmBindDebugData{};
+            vmBindDebugData.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBindOpDebugData);
+            vmBindDebugData.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(eventBit)));
+            vmBindDebugData.base.len = sizeof(NEO::EuDebugEventVmBindOpDebugData);
+            vmBindDebugData.base.seqno = seqno++;
+            vmBindDebugData.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+            vmBindDebugData.vmBindRefSeqno = vmBind.base.seqno;
+            vmBindDebugData.addr = segmentAddress;
+            vmBindDebugData.range = 0x1000;
+            strcpy(vmBindDebugData.pathName, "/path/to/debug/data");
+            session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugData.base));
+        }
+
+        NEO::EuDebugEventVmBindUfence vmBindUfence{};
+        vmBindUfence.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBindUfence);
+        vmBindUfence.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitCreate))) | static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitNeedAck)));
+        vmBindUfence.base.len = sizeof(NEO::EuDebugEventVmBindUfence);
+        vmBindUfence.base.seqno = seqno++;
+        vmBindUfence.vmBindRefSeqno = vmBind.base.seqno;
+        session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindUfence.base));
+        session->processPendingVmBindEvents();
+    };
+
+    sendSegmentsVmBind(NEO::EuDebugParam::eventBitCreate);
+    ASSERT_EQ(session->apiEvents.size(), 1u);
+    EXPECT_EQ(session->apiEvents.front().type, ZET_DEBUG_EVENT_TYPE_MODULE_LOAD);
+    EXPECT_EQ(session->apiEvents.front().info.module.load, lowestSegmentAddress);
+    session->apiEvents.pop();
+
+    sendSegmentsVmBind(NEO::EuDebugParam::eventBitDestroy);
+    ASSERT_EQ(session->apiEvents.size(), 1u);
+    EXPECT_EQ(session->apiEvents.front().type, ZET_DEBUG_EVENT_TYPE_MODULE_UNLOAD);
+    EXPECT_EQ(session->apiEvents.front().info.module.load, lowestSegmentAddress);
 }
 
 TEST_F(DebugApiLinuxTestXe, GivenUfenceFlagNotSetWhenHandlingVmBindEventThenEventAckIoctlNotCalled) {
@@ -3130,7 +3254,6 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceAndBadElfFileWhenHandlingBindT
     vmBindDebugDataSegment1.range = 16384;
     vmBindDebugDataSegment1.flags = 0;
     vmBindDebugDataSegment1.offset = 0x300;
-    vmBindDebugDataSegment1.numExtensions = 0;
     strcpy(vmBindDebugDataSegment1.pathName, "/path/to/debug/data");
     session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugDataSegment1.base));
     NEO::EuDebugEventVmBindUfence vmBindUfence1{};
@@ -3143,6 +3266,98 @@ TEST_F(DebugApiLinuxTestXe, GivenUpstreamInterfaceAndBadElfFileWhenHandlingBindT
     session->processPendingVmBindEvents();
 
     EXPECT_EQ(connection->vmBindMap.size(), 1u); // debug data not processed, so still pending
+}
+
+struct DebugApiLinuxUpstreamIsaBindTestXe : public DebugApiLinuxTestXe {
+    void SetUp() override {
+        DebugApiLinuxTestXe::SetUp();
+
+        zet_debug_config_t config = {};
+        config.pid = 0x1234;
+        this->session = std::make_unique<MockDebugSessionLinuxXe>(config, device, 10);
+
+        this->session->ioctlHandler.reset(new MockIoctlHandlerXe);
+        this->session->clientHandleToConnection.clear();
+        this->session->setCurrentInterfaceType(EuDebugInterfaceType::upstream);
+
+        NEO::EuDebugEventClient client;
+        client.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeOpen);
+        client.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitCreate)));
+        client.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+        this->session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&client));
+
+        this->connection = this->session->clientHandleToConnection[MockDebugSessionLinuxXe::mockClientHandle].get();
+        this->connection->vmToTile[vmHandle1] = 0u;
+        this->connection->vmToTile[vmHandle2] = 0u;
+    }
+
+    void bindIsa(uint64_t vmHandle, uint64_t isaAddress, const char *elfPath) {
+        NEO::EuDebugEventVmBind vmBind{};
+        vmBind.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBind);
+        vmBind.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitStateChange)));
+        vmBind.base.len = sizeof(NEO::EuDebugEventVmBind);
+        vmBind.base.seqno = this->seqno++;
+        vmBind.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+        vmBind.vmHandle = vmHandle;
+        vmBind.flags = static_cast<uint64_t>(NEO::EuDebugParam::eventVmBindFlagUfence);
+        vmBind.numBinds = 1;
+        this->session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBind.base));
+
+        NEO::EuDebugEventVmBindOpDebugData vmBindDebugData{};
+        vmBindDebugData.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBindOpDebugData);
+        vmBindDebugData.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitCreate)));
+        vmBindDebugData.base.len = sizeof(NEO::EuDebugEventVmBindOpDebugData);
+        vmBindDebugData.base.seqno = this->seqno++;
+        vmBindDebugData.clientHandle = MockDebugSessionLinuxXe::mockClientHandle;
+        vmBindDebugData.vmBindRefSeqno = vmBind.base.seqno;
+        vmBindDebugData.addr = isaAddress;
+        vmBindDebugData.range = isaRange;
+        strcpy_s(vmBindDebugData.pathName, sizeof(vmBindDebugData.pathName), elfPath);
+        this->session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindDebugData.base));
+
+        NEO::EuDebugEventVmBindUfence vmBindUfence{};
+        vmBindUfence.base.type = static_cast<uint16_t>(NEO::EuDebugParam::eventTypeVmBindUfence);
+        vmBindUfence.base.flags = static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitCreate))) | static_cast<uint16_t>(NEO::shiftLeftBy(static_cast<uint16_t>(NEO::EuDebugParam::eventBitNeedAck)));
+        vmBindUfence.base.len = sizeof(NEO::EuDebugEventVmBindUfence);
+        vmBindUfence.base.seqno = this->seqno++;
+        vmBindUfence.vmBindRefSeqno = vmBind.base.seqno;
+        this->session->handleEvent(reinterpret_cast<NEO::EuDebugEvent *>(&vmBindUfence.base));
+        this->session->processPendingVmBindEvents();
+    }
+
+    static constexpr uint64_t vmHandle1 = 0x1234;
+    static constexpr uint64_t vmHandle2 = 0x1235;
+    static constexpr uint64_t firstModuleIsaAddress = 0x12345000;
+    static constexpr uint64_t secondModuleIsaAddress = 0x56780000;
+    static constexpr uint64_t isaRange = 16384;
+
+    std::unique_ptr<MockDebugSessionLinuxXe> session;
+    MockDebugSessionLinuxXe::ClientConnectionXe *connection = nullptr;
+    uint64_t seqno = 0;
+};
+
+TEST_F(DebugApiLinuxUpstreamIsaBindTestXe, GivenModuleBoundToSecondVmWhenNextModuleIsBoundThenEveryElfMapEntryPointsToItsOwnElfData) {
+    bindIsa(vmHandle1, firstModuleIsaAddress, "/path/to/elf-0");
+    bindIsa(vmHandle2, firstModuleIsaAddress, "/path/to/elf-0");
+    EXPECT_EQ(1u, connection->elfMap.size());
+    EXPECT_EQ(1u, session->apiEvents.size());
+    EXPECT_EQ(2u, connection->isaMap[0][firstModuleIsaAddress]->validVMs.size());
+
+    bindIsa(vmHandle1, secondModuleIsaAddress, "/path/to/elf-1");
+    EXPECT_EQ(2u, connection->elfMap.size());
+    EXPECT_EQ(2u, session->apiEvents.size());
+
+    for (const auto &[elfBegin, elfHandle] : connection->elfMap) {
+        EXPECT_EQ(elfBegin, reinterpret_cast<uint64_t>(connection->getElfData(elfHandle)));
+    }
+}
+
+TEST_F(DebugApiLinuxUpstreamIsaBindTestXe, GivenModuleAlreadyBoundToVmWhenSameVmBindsItAgainThenNoSecondModuleLoadEventIsSent) {
+    bindIsa(vmHandle1, firstModuleIsaAddress, "/path/to/elf-0");
+    bindIsa(vmHandle1, firstModuleIsaAddress, "/path/to/elf-0");
+
+    EXPECT_EQ(1u, session->apiEvents.size());
+    EXPECT_EQ(1u, connection->elfMap.size());
 }
 
 TEST_F(DebugApiLinuxTestXe, GivenSuccessfulReadGpuMemoryWhenCallingReadGpuMemoryThenFsyncIsCalledOnceBeforeReading) {

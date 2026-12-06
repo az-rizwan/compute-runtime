@@ -17,10 +17,9 @@
 #include "shared/source/memory_manager/host_ptr_defines.h"
 #include "shared/source/memory_manager/memadvise_flags.h"
 #include "shared/source/memory_manager/memory_pool.h"
-#include "shared/source/memory_manager/residency.h"
-#include "shared/source/utilities/idlist.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -64,9 +63,10 @@ struct SurfaceStateInHeapInfo {
     uint64_t surfaceStateOffset;
     void *ssPtr;
     size_t ssSize;
+    bool reusedFromPool = false;
 };
 
-class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAndNonMovableClass {
+class GraphicsAllocation : NEO::NonCopyableAndNonMovableClass {
   public:
     enum UsmInitialPlacement {
         DEFAULT,
@@ -80,7 +80,7 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     constexpr static TaskCountType objectNotUsed = std::numeric_limits<TaskCountType>::max();
     constexpr static TaskCountType objectAlwaysResident = std::numeric_limits<TaskCountType>::max() - 1;
 
-    ~GraphicsAllocation() override;
+    virtual ~GraphicsAllocation();
 
     GraphicsAllocation(uint32_t rootDeviceIndex, size_t numGmms, AllocationType allocationType, void *cpuPtrIn,
                        uint64_t canonizedGpuAddress, uint64_t baseAddress, size_t sizeIn, MemoryPool pool, size_t maxOsContextCount);
@@ -106,7 +106,6 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
             struct {
                 uint32_t coherent : 1;
                 uint32_t evictable : 1;
-                uint32_t flushL3Required : 1;
                 uint32_t uncacheable : 1;
                 uint32_t is32BitAllocation : 1;
                 uint32_t lockedMemory : 1;
@@ -116,6 +115,7 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
                 uint32_t isImported : 1;
                 uint32_t qualifiedFor2MBPages : 1;
                 uint32_t sharedPhysicalMemoryMapping : 1;
+                uint32_t userManagedResidency : 1;
                 uint32_t reserved : 20;
             } flags;
             uint32_t allFlags = 0u;
@@ -124,7 +124,6 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
         AllocationInfo() {
             flags.coherent = false;
             flags.evictable = true;
-            flags.flushL3Required = true;
             flags.is32BitAllocation = false;
             flags.lockedMemory = false;
             flags.shareableHostMemory = false;
@@ -133,6 +132,7 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
             flags.isImported = false;
             flags.qualifiedFor2MBPages = false;
             flags.sharedPhysicalMemoryMapping = false;
+            flags.userManagedResidency = false;
         }
     };
 
@@ -233,10 +233,11 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     void setCoherent(bool coherentIn) { allocationInfo.flags.coherent = coherentIn; }
     void setEvictable(bool evictable) { allocationInfo.flags.evictable = evictable; }
     bool peekEvictable() const { return allocationInfo.flags.evictable; }
-    bool isFlushL3Required() const { return allocationInfo.flags.flushL3Required; }
-    void setFlushL3Required(bool flushL3Required) { allocationInfo.flags.flushL3Required = flushL3Required; }
     bool isLockedMemory() const { return allocationInfo.flags.lockedMemory; }
     void setLockedMemory(bool locked) { allocationInfo.flags.lockedMemory = locked; }
+    // set only on allocations kept persistently resident by the memory operations interface while GPU-reachable
+    bool isUserManagedResidency() const { return allocationInfo.flags.userManagedResidency; }
+    void setUserManagedResidency(bool userManaged) { allocationInfo.flags.userManagedResidency = userManaged; }
 
     bool isUncacheable() const { return allocationInfo.flags.uncacheable; }
     void setUncacheable(bool uncacheable) { allocationInfo.flags.uncacheable = uncacheable; }
@@ -490,21 +491,14 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
         return getGmm(0u);
     }
     Gmm *getGmm(uint32_t handleId) const {
-        return gmms[handleId];
-    }
-    void setDefaultGmm(Gmm *gmm) {
-        setGmm(gmm, 0u);
+        return this->getGmmOwner().gmms[handleId].get();
     }
     void setDefaultGmm(std::unique_ptr<Gmm> gmm);
-    void setGmm(Gmm *gmm, uint32_t handleId) {
-        gmms[handleId] = gmm;
-    }
-    void resizeGmms(uint32_t size) {
-        gmms.resize(size);
-    }
+    void setGmm(std::unique_ptr<Gmm> gmm, uint32_t handleId);
+    void resizeGmms(uint32_t size);
 
     uint32_t getNumGmms() const {
-        return static_cast<uint32_t>(gmms.size());
+        return static_cast<uint32_t>(this->getGmmOwner().gmms.size());
     }
 
     uint32_t getUsedPageSize() const;
@@ -512,9 +506,8 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     bool qualifiesFor2MBPages() const { return allocationInfo.flags.qualifiedFor2MBPages; }
     void setQualifiesFor2MBPages(bool value) { allocationInfo.flags.qualifiedFor2MBPages = value; }
 
-    // Set on a mapping that aliases another allocation's physical memory. Its bytes and GMMs belong to
-    // that physical allocation, so it is left out of the used-memory totals and memory bank usage and
-    // does not free the GMMs.
+    // Set on a mapping that aliases another allocation's physical memory. Its bytes belong to that
+    // physical allocation, so it is left out of the used-memory totals and memory bank usage.
     bool isSharedPhysicalMemoryMapping() const { return allocationInfo.flags.sharedPhysicalMemoryMapping; }
     void setSharedPhysicalMemoryMapping(bool value) { allocationInfo.flags.sharedPhysicalMemoryMapping = value; }
 
@@ -527,8 +520,8 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
         std::atomic<uint32_t> liveMappingsCount{0u};
         bool releasePending = false;
         bool handlesSharedWithMappings = false;
-        // Unmapped mappings stay alive, as kernels and command lists keep referencing them, and are
-        // reused when the same range is mapped again.
+        // Unmapped mappings stay alive, as kernels keep referencing them, and are
+        // reused by the next map of the physical allocation, at the same range if one matches, else at any.
         std::vector<ParkedPhysicalMemoryMapping> parkedMappings;
     };
     // A mapping borrows the backing storage, GMMs and handles of the physical allocation it maps.
@@ -548,13 +541,6 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     const AubInfo &getAubInfo() const { return aubInfo; }
 
     bool isCompressionEnabled() const;
-
-    ResidencyData &getResidencyData() {
-        if (parentAllocation) {
-            return parentAllocation->getResidencyData();
-        }
-        return residency;
-    }
 
     uint64_t getBindlessOffset() {
         if (bindlessInfo.heapAllocation == nullptr) {
@@ -576,13 +562,16 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     void setAsCantBeReadOnly(bool cantBeReadOnly) {
         allocationInfo.flags.cantBeReadOnly = cantBeReadOnly;
     }
-    MOCKABLE_VIRTUAL void updateCompletionDataForAllocationAndFragments(uint64_t newFenceValue, uint32_t contextId);
     void setShareableHostMemory(bool shareableHostMemory) { allocationInfo.flags.shareableHostMemory = shareableHostMemory; }
     bool isShareableHostMemory() const { return allocationInfo.flags.shareableHostMemory; }
     MOCKABLE_VIRTUAL bool hasAllocationReadOnlyType();
     MOCKABLE_VIRTUAL void checkAllocationTypeReadOnlyRestrictions(const AllocationData &allocData);
 
-    OsHandleStorage fragmentsStorage;
+    uint32_t getFragmentCount() const {
+        return fragmentsStorage ? fragmentsStorage->fragmentCount : 0u;
+    }
+
+    std::unique_ptr<OsHandleStorage> fragmentsStorage;
     StorageInfo storageInfo = {};
 
     uint32_t getHostPtrTaskCountAssignment() const {
@@ -657,15 +646,24 @@ class GraphicsAllocation : public IDNode<GraphicsAllocation>, NEO::NonCopyableAn
     }
 
   protected:
+    const GraphicsAllocation &getGmmOwner() const {
+        if (this->parentAllocation) {
+            return this->parentAllocation->getGmmOwner();
+        }
+        if (this->mappedPhysicalAllocation) {
+            return this->mappedPhysicalAllocation->getGmmOwner();
+        }
+        return *this;
+    }
+
     std::vector<uint32_t> inspectionIds;
-    std::vector<Gmm *> gmms;
+    std::vector<std::unique_ptr<Gmm>> gmms;
     AubInfo aubInfo;
     SharingInfo sharingInfo;
     ReservedAddressRange reservedAddressRangeInfo;
     SurfaceStateInHeapInfo bindlessInfo = {};
     void *lockedPtr = nullptr;
     void *driverAllocatedCpuPointer = nullptr;
-    ResidencyData residency;
     GraphicsAllocation *parentAllocation = nullptr;
     size_t offsetInParent = 0u;
     GraphicsAllocation *mappedPhysicalAllocation = nullptr;

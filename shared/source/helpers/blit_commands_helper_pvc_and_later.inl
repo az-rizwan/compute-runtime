@@ -12,9 +12,9 @@
 namespace NEO {
 
 template <typename GfxFamily>
-size_t BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForByteFill(const Vec3<size_t> &copySize, size_t patternSize, const RootDeviceEnvironment &rootDeviceEnvironment, bool isSystemMemoryPoolUsed) {
+size_t BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForByteFill(const Vec3<size_t> &copySize, size_t patternSize, const RootDeviceEnvironment &rootDeviceEnvironment, bool isSystemMemoryPoolUsed, bool highPriority) {
     auto maxWidthToFill = getMaxBlitSetWidth(rootDeviceEnvironment);
-    auto maxHeightToFill = getMaxBlitSetHeight(rootDeviceEnvironment);
+    auto maxHeightToFill = getMaxBlitHeightForFill(rootDeviceEnvironment, getMaxBlitSetHeight(rootDeviceEnvironment), highPriority, maxWidthToFill);
     auto nBlits = 0;
     uint64_t width = 1;
     uint64_t height = 1;
@@ -38,7 +38,7 @@ BlitCommandsResult BlitCommandsHelper<GfxFamily>::dispatchBlitMemoryByteFill(con
     using MEM_SET = typename Family::MEM_SET;
     auto blitCmd = Family::cmdInitMemSet;
     const auto maxBlitSetWidth = getMaxBlitSetWidth(rootDeviceEnvironment);
-    const auto maxBlitSetHeight = getMaxBlitSetHeight(rootDeviceEnvironment);
+    const auto maxBlitSetHeight = getMaxBlitHeightForFill(rootDeviceEnvironment, getMaxBlitSetHeight(rootDeviceEnvironment), blitProperties.highPriority, maxBlitSetWidth);
 
     auto mocs = rootDeviceEnvironment.getGmmHelper()->getL3EnabledMOCS();
     if (debugManager.flags.OverrideBlitterMocs.get() != -1) {
@@ -50,8 +50,7 @@ BlitCommandsResult BlitCommandsHelper<GfxFamily>::dispatchBlitMemoryByteFill(con
 
     if (blitProperties.dstAllocation) {
         if (blitProperties.dstAllocation->isCompressionEnabled()) {
-            auto resourceFormat = blitProperties.dstAllocation->getDefaultGmm()->gmmResourceInfo->getResourceFormat();
-            compressionFormat = static_cast<uint32_t>(rootDeviceEnvironment.getGmmClientContext()->getSurfaceStateCompressionFormat(resourceFormat));
+            compressionFormat = blitProperties.dstAllocation->getDefaultGmm()->gmmResourceInfo->getSurfaceStateCompressionFormat();
             if (auto bcsCompressionFormat = rootDeviceEnvironment.getHelper<ProductHelper>().getBcsCompressionFormat()) {
                 compressionFormat = static_cast<uint32_t>(*bcsCompressionFormat);
             }
@@ -66,6 +65,7 @@ BlitCommandsResult BlitCommandsHelper<GfxFamily>::dispatchBlitMemoryByteFill(con
     }
 
     const bool useAdditionalBlitProperties = rootDeviceEnvironment.getHelper<ProductHelper>().useAdditionalBlitProperties(blitProperties);
+    const bool programQueueSwitchPoint = !blitProperties.highPriority && isQueueSwitchPointAfterBlitRequired(rootDeviceEnvironment);
 
     uint64_t sizeToFill = blitProperties.copySize.x;
     uint64_t offset = blitProperties.dstOffset.x;
@@ -105,6 +105,8 @@ BlitCommandsResult BlitCommandsHelper<GfxFamily>::dispatchBlitMemoryByteFill(con
         *cmd = tmpCmd;
         if (lastCommand) {
             result.lastBlitCommand = cmd;
+        } else if (programQueueSwitchPoint) {
+            dispatchQueueSwitchPointSemaphore(linearStream, rootDeviceEnvironment);
         }
         offset += blitSize;
         sizeToFill -= blitSize;

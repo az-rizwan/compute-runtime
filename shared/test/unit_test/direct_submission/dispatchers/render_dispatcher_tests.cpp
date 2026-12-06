@@ -7,6 +7,7 @@
 
 #include "shared/source/direct_submission/dispatchers/render_dispatcher.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/mocks/mock_device.h"
@@ -170,7 +171,9 @@ HWTEST_F(RenderDispatcherTest, givenRenderWhenDispatchingTlbFlushThenExpectPipeC
 
     ASSERT_EQ(1u, hwParse.pipeControlList.size());
     auto pipeControl = reinterpret_cast<PIPE_CONTROL *>(*hwParse.pipeControlList.begin());
-    EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
+    if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+        EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
+    }
     EXPECT_TRUE(pipeControl->getTlbInvalidate());
     EXPECT_TRUE(pipeControl->getTextureCacheInvalidationEnable());
 }

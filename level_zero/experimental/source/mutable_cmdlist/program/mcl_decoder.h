@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Intel Corporation
+ * Copyright (C) 2025-2026 Intel Corporation
  *
  * SPDX-License-Identifier: MIT
  *
@@ -66,8 +66,8 @@ struct VarInfo {
 
 struct KernelDispatchInfo {
     size_t kernelDataId = undefined<size_t>;
-    size_t groupSizeVarId = undefined<size_t>;
-    size_t groupCountVarId = undefined<size_t>;
+    uint16_t groupSizeVarId = undefined<uint16_t>;
+    uint16_t groupCountVarId = undefined<uint16_t>;
 
     MutableIndirectData::Offsets indirectDataOffsets;
     KernelDispatchOffsets dispatchOffsets;
@@ -101,7 +101,7 @@ class MclDecoder {
     };
 
   public:
-    static void decode(const MclDecoderArgs &args);
+    static bool decode(const MclDecoderArgs &args);
     MclDecoder() = default;
     bool decodeElf(ArrayRef<const uint8_t> mclElfBinary);
 
@@ -111,6 +111,8 @@ class MclDecoder {
                                    std::unique_ptr<char[]> &outStringsAlloc, bool heapless);
     void parseSymbols();
     void parseRelocations();
+    void setInstructionHeapCpuPtr(NEO::GraphicsAllocation &instructionHeapAlloc);
+    void uploadInstructionHeapHostCopy(NEO::Device &device, NEO::GraphicsAllocation &instructionHeapAlloc);
 
     inline std::vector<VarInfo> &getVarInfo() { return varInfos; }
     inline std::vector<KernelData> &getKernelData() { return kernelDataVec; }
@@ -120,6 +122,7 @@ class MclDecoder {
 
   protected:
     Program program;
+    std::vector<uint8_t> instructionHeapHostCopy;
     std::vector<KernelData> kernelDataVec;
     std::vector<KernelDispatchInfo> dispatchInfos;
     std::vector<VarInfo> varInfos;

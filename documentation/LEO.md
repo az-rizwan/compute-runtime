@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 
 ## Overview
 
-LEO is an experimental project within the Intel(R) Graphics Compute Runtime that re-implements the entire OpenCL(TM) API from scratch on top of [Level Zero (L0)](https://oneapi-src.github.io/level-zero-spec/level-zero/latest/index.html). The design exports all OpenCL entry points directly from the `ze_intel_gpu` library and ultimately registers it as an OpenCL ICD (Installable Client Driver) implementation. Currently `igdrcl` will forward api entries to `ze_intel_gpu` if LEO enabled.
+LEO is an experimental project within the Intel(R) Graphics Compute Runtime that re-implements the entire OpenCL(TM) API from scratch on top of [Level Zero (L0)](https://oneapi-src.github.io/level-zero-spec/level-zero/latest/index.html). The design exports all OpenCL entry points directly from the `ze_intel_gpu` library and ultimately registers it as an OpenCL ICD (Installable Client Driver) implementation. Currently `igdrcl` forwards the OpenCL entry points that it exports to `ze_intel_gpu` if LEO is enabled.
 
 Rather than maintaining two parallel driver stacks, LEO maps every OpenCL API call onto Level Zero primitives -- allowing applications that target OpenCL to run through the same command-submission and memory-management infrastructure used by native Level Zero workloads.
 
@@ -72,9 +72,11 @@ Forwarding is controlled by the `EnableLEO` release variable.
 
 | Value | Meaning |
 |-------|---------|
-| `-1` | Default -- auto-detect: forwards when the product reports `ProductHelper::isLEOSupported()`, otherwise OpenCL is serviced natively |
-| `0` | Disabled -- `igdrcl` services the OpenCL API directly (native NEO) and no calls are forwarded to `ze_intel_gpu` |
+| `-1` | Default -- auto-detect: forwards when the product sets `HardwareInfo::caps.leoSupported`, otherwise OpenCL is serviced natively |
+| `0` | Same as the default |
 | `1` | Enabled -- OpenCL entry points are forwarded to the Level Zero backend regardless of product support |
+
+`igdrcl` contains no OpenCL-specific code for the products that set `HardwareInfo::caps.leoSupported`, so it always forwards them to `ze_intel_gpu`. It still links their shared code, which it needs to detect them. The products that `cmake/setup_platform_flags.cmake` adds to `SUPPORTED_LEO` are removed from the product lists of the `opencl` directory, so `igdrcl` and its unit tests are built without them, and a core whose products all support LEO is not built into `igdrcl` at all. The `ocloc` unit tests keep every product. A build with only products that support LEO configures no OpenCL unit tests, the `ocloc` ones included.
 
 ### Where to place the debug variables
 
@@ -109,5 +111,8 @@ Querying `CL_DEVICE_VERSION` (for example via `clinfo`) and observing `OpenCL 3.
 - Core compute paths (kernel dispatch, memory operations) are functional.
 - Not all OpenCL extensions and edge cases are fully mapped.
 - `cl_khr_command_buffer` 1.0.0 is on by default; kernels with image or shared object arguments cannot be recorded yet -- see [LEO_COMMAND_BUFFER.md](LEO_COMMAND_BUFFER.md).
-- `cl_khr_external_memory` handles are not imported yet; buffer, image and USM allocation calls reject them.
+- `cl_khr_external_memory` buffers are imported once, as an owned USM allocation, on the first device of `CL_MEM_DEVICE_HANDLE_LIST_KHR` or on the context's default device; other devices in the context reach it through Level Zero peer access.
+  - Importing a file descriptor transfers its ownership to the driver, which closes it; the value returned for `CL_MEM_PROPERTIES` names a descriptor that is no longer open.
+- Images and USM allocations cannot be created from `cl_khr_external_memory` handles yet; those calls reject them.
+- `cl_intel_peer_access` (`clGetDevicePeerInfoINTEL`, whether a device can access, and use atomics on, the memory of a peer device) is incomplete and off by default; `EnableClIntelPeerAccess=1` advertises it and makes it resolvable through `clGetExtensionFunctionAddressForPlatform`.
 - Performance characterization is ongoing.

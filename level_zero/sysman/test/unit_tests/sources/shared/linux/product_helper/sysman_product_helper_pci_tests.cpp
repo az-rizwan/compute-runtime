@@ -5,6 +5,9 @@
  *
  */
 
+#include "shared/test/common/helpers/default_hw_info.h"
+#include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/sysman/source/shared/linux/product_helper/sysman_product_helper.h"
@@ -487,7 +490,8 @@ HWTEST2_F(SysmanProductHelperPciTest, GivenValidSysmanDeviceHandleWhenDeviceGetP
     uint64_t mockTxPacketCounter = packInto64Bit(mockTxPacketCounterMsb, mockTxPacketCounterLsb);
     EXPECT_EQ(mockRxPacketCounter + mockTxPacketCounter, stats.packetCounter);
 
-    uint64_t mockFinalTimestamp = mockTimestamp * milliSecsToMicroSecs;
+    constexpr uint64_t lpddrTelemCaptureTimestampTickToMicroSecs = 100;
+    uint64_t mockFinalTimestamp = mockTimestamp * lpddrTelemCaptureTimestampTickToMicroSecs;
     EXPECT_EQ(mockFinalTimestamp, stats.timestamp);
 }
 

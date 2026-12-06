@@ -128,12 +128,12 @@ HWTEST2_F(GfxCoreHelperTest, WhenSettingRenderSurfaceStateForBufferThenL1CachePo
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, offset, pitch, nullptr, false, type, false,
                                                           false);
 
-    EXPECT_NE(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB, surfaceState->getL1CacheControlCachePolicy());
+    EXPECT_NE(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB, surfaceState->getL1CacheControl());
 
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, offset, pitch, nullptr, false, type, false,
                                                           true);
 
-    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB, surfaceState->getL1CacheControlCachePolicy());
+    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB, surfaceState->getL1CacheControl());
 
     alignedFree(stateBuffer);
 }
@@ -274,8 +274,7 @@ HWTEST_F(PipeControlHelperTests, givenPostSyncWriteTimestampModeWhenHelperIsUsed
     auto expectedPipeControl = FamilyType::cmdInitPipeControl;
     expectedPipeControl.setCommandStreamerStallEnable(true);
     expectedPipeControl.setPostSyncOperation(PIPE_CONTROL::POST_SYNC_OPERATION_WRITE_TIMESTAMP);
-    expectedPipeControl.setAddress(static_cast<uint32_t>(address & 0x0000FFFFFFFFULL));
-    expectedPipeControl.setAddressHigh(static_cast<uint32_t>(address >> 32));
+    expectedPipeControl.setAddress(address);
 
     MockExecutionEnvironment mockExecutionEnvironment{};
     auto &rootDeviceEnvironment = *mockExecutionEnvironment.rootDeviceEnvironments[0];
@@ -295,7 +294,6 @@ HWTEST_F(PipeControlHelperTests, givenPostSyncWriteTimestampModeWhenHelperIsUsed
     EXPECT_EQ(pipeControl->getCommandStreamerStallEnable(), expectedPipeControl.getCommandStreamerStallEnable());
     EXPECT_EQ(pipeControl->getPostSyncOperation(), expectedPipeControl.getPostSyncOperation());
     EXPECT_EQ(pipeControl->getAddress(), expectedPipeControl.getAddress());
-    EXPECT_EQ(pipeControl->getAddressHigh(), expectedPipeControl.getAddressHigh());
     EXPECT_EQ(pipeControl->getImmediateData(), expectedPipeControl.getImmediateData());
     EXPECT_EQ(pipeControl->getNotifyEnable(), expectedPipeControl.getNotifyEnable());
 }
@@ -333,8 +331,7 @@ HWTEST_F(PipeControlHelperTests, givenPostSyncWriteImmediateDataModeWhenHelperIs
     auto expectedPipeControl = FamilyType::cmdInitPipeControl;
     expectedPipeControl.setCommandStreamerStallEnable(true);
     expectedPipeControl.setPostSyncOperation(PIPE_CONTROL::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA);
-    expectedPipeControl.setAddress(static_cast<uint32_t>(address & 0x0000FFFFFFFFULL));
-    expectedPipeControl.setAddressHigh(static_cast<uint32_t>(address >> 32));
+    expectedPipeControl.setAddress(address);
     expectedPipeControl.setImmediateData(immediateData);
 
     MockExecutionEnvironment mockExecutionEnvironment{};
@@ -355,7 +352,6 @@ HWTEST_F(PipeControlHelperTests, givenPostSyncWriteImmediateDataModeWhenHelperIs
     EXPECT_EQ(pipeControl->getCommandStreamerStallEnable(), expectedPipeControl.getCommandStreamerStallEnable());
     EXPECT_EQ(pipeControl->getPostSyncOperation(), expectedPipeControl.getPostSyncOperation());
     EXPECT_EQ(pipeControl->getAddress(), expectedPipeControl.getAddress());
-    EXPECT_EQ(pipeControl->getAddressHigh(), expectedPipeControl.getAddressHigh());
     EXPECT_EQ(pipeControl->getImmediateData(), expectedPipeControl.getImmediateData());
     EXPECT_EQ(pipeControl->getNotifyEnable(), expectedPipeControl.getNotifyEnable());
 }
@@ -371,8 +367,7 @@ HWTEST_F(PipeControlHelperTests, givenNotifyEnableArgumentIsTrueWhenHelperIsUsed
     auto expectedPipeControl = FamilyType::cmdInitPipeControl;
     expectedPipeControl.setCommandStreamerStallEnable(true);
     expectedPipeControl.setPostSyncOperation(PIPE_CONTROL::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA);
-    expectedPipeControl.setAddress(static_cast<uint32_t>(address & 0x0000FFFFFFFFULL));
-    expectedPipeControl.setAddressHigh(static_cast<uint32_t>(address >> 32));
+    expectedPipeControl.setAddress(address);
     expectedPipeControl.setImmediateData(immediateData);
     expectedPipeControl.setNotifyEnable(true);
     MockExecutionEnvironment mockExecutionEnvironment{};
@@ -391,7 +386,6 @@ HWTEST_F(PipeControlHelperTests, givenNotifyEnableArgumentIsTrueWhenHelperIsUsed
     EXPECT_EQ(pipeControl->getCommandStreamerStallEnable(), expectedPipeControl.getCommandStreamerStallEnable());
     EXPECT_EQ(pipeControl->getPostSyncOperation(), expectedPipeControl.getPostSyncOperation());
     EXPECT_EQ(pipeControl->getAddress(), expectedPipeControl.getAddress());
-    EXPECT_EQ(pipeControl->getAddressHigh(), expectedPipeControl.getAddressHigh());
     EXPECT_EQ(pipeControl->getImmediateData(), expectedPipeControl.getImmediateData());
     EXPECT_EQ(pipeControl->getNotifyEnable(), expectedPipeControl.getNotifyEnable());
 }
@@ -568,7 +562,7 @@ HWTEST2_PRODUCT_F(GfxCoreHelperTest, givenCreatedSurfaceStateBufferWhenAllocatio
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    allocation.setDefaultGmm(new Gmm(pDevice->getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    allocation.setDefaultGmm(std::make_unique<Gmm>(pDevice->getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     SURFACE_TYPE type = RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER;
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, 0, pitch, &allocation, false, type, true, false);
     EXPECT_EQ(length.surfaceState.depth + 1u, state->getDepth());
@@ -578,11 +572,10 @@ HWTEST2_PRODUCT_F(GfxCoreHelperTest, givenCreatedSurfaceStateBufferWhenAllocatio
     EXPECT_EQ(gpuAddr, state->getSurfaceBaseAddress());
 
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT), state->getCoherencyType());
+        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(true), static_cast<uint32_t>(state->getCoherencyType()));
     }
     EXPECT_EQ(AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE, state->getAuxiliarySurfaceMode());
 
-    delete allocation.getDefaultGmm();
     alignedFree(stateBuffer);
 }
 
@@ -609,16 +602,15 @@ HWTEST2_PRODUCT_F(GfxCoreHelperTest, givenCreatedSurfaceStateBufferWhenGmmAndAll
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    allocation.setDefaultGmm(new Gmm(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    allocation.setDefaultGmm(std::make_unique<Gmm>(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     allocation.getDefaultGmm()->setCompressionEnabled(true);
     SURFACE_TYPE type = RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER;
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, 0, pitch, &allocation, false, type, false, false);
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, state->getCoherencyType());
+        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(false), static_cast<uint32_t>(state->getCoherencyType()));
     }
     EXPECT_TRUE(EncodeSurfaceState<FamilyType>::isAuxModeEnabled(state, allocation.getDefaultGmm()));
 
-    delete allocation.getDefaultGmm();
     alignedFree(stateBuffer);
 }
 
@@ -646,15 +638,14 @@ HWTEST2_PRODUCT_F(GfxCoreHelperTest, givenCreatedSurfaceStateBufferWhenGmmCompre
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    allocation.setDefaultGmm(new Gmm(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    allocation.setDefaultGmm(std::make_unique<Gmm>(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     SURFACE_TYPE type = RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER;
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, 0, pitch, &allocation, false, type, false, false);
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT), state->getCoherencyType());
+        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(true), static_cast<uint32_t>(state->getCoherencyType()));
     }
     EXPECT_EQ(AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE, state->getAuxiliarySurfaceMode());
 
-    delete allocation.getDefaultGmm();
     alignedFree(stateBuffer);
 }
 
@@ -684,14 +675,13 @@ HWTEST2_F(GfxCoreHelperTest, givenOverrideMocsIndexForScratchSpaceWhenSurfaceSta
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    allocation.setDefaultGmm(new Gmm(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    allocation.setDefaultGmm(std::make_unique<Gmm>(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     SURFACE_TYPE type = RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER;
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, 0, pitch, &allocation, false, type, false, false);
 
     auto mocsProgrammed = state->getMemoryObjectControlState() >> 1;
     EXPECT_EQ(1u, mocsProgrammed);
 
-    delete allocation.getDefaultGmm();
     alignedFree(stateBuffer);
 }
 
@@ -719,16 +709,15 @@ HWTEST2_PRODUCT_F(GfxCoreHelperTest, givenCreatedSurfaceStateBufferWhenGmmAndAll
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    allocation.setDefaultGmm(new Gmm(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements));
+    allocation.setDefaultGmm(std::make_unique<Gmm>(rootDeviceEnvironment.getGmmHelper(), allocation.getUnderlyingBuffer(), allocation.getUnderlyingBufferSize(), 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements));
     allocation.getDefaultGmm()->setCompressionEnabled(true);
     SURFACE_TYPE type = RENDER_SURFACE_STATE::SURFACE_TYPE_SURFTYPE_BUFFER;
     gfxCoreHelper.setRenderSurfaceStateForScratchResource(rootDeviceEnvironment, stateBuffer, size, addr, 0, pitch, &allocation, false, type, true, false);
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT), state->getCoherencyType());
+        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(true), static_cast<uint32_t>(state->getCoherencyType()));
     }
     EXPECT_EQ(AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE, state->getAuxiliarySurfaceMode());
 
-    delete allocation.getDefaultGmm();
     alignedFree(stateBuffer);
 }
 
@@ -924,6 +913,27 @@ HWTEST_F(PipeControlHelperTests, WhenProgrammingInstructionCacheFlushThenExpectI
     EXPECT_TRUE(pipeControl->getInstructionCacheInvalidateEnable());
 }
 
+HWTEST_F(PipeControlHelperTests, givenDcFlushAllowedOrNotWhenProgrammingStateCacheFlushThenDataCacheIsFlushedTogetherWithStateCacheWhenAllowed) {
+    using PIPE_CONTROL = typename FamilyType::PIPE_CONTROL;
+    auto buffer = std::make_unique<uint8_t[]>(128);
+    MockExecutionEnvironment mockExecutionEnvironment{};
+    auto &rootDeviceEnvironment = *mockExecutionEnvironment.rootDeviceEnvironments[0];
+
+    DebugManagerStateRestore restorer;
+    for (const bool dcFlushAllowed : {false, true}) {
+        debugManager.flags.AllowDcFlush.set(dcFlushAllowed);
+        LinearStream stream(buffer.get(), 128);
+        MemorySynchronizationCommands<FamilyType>::addStateCacheFlush(stream, rootDeviceEnvironment);
+        auto pipeControl = genCmdCast<PIPE_CONTROL *>(buffer.get());
+        ASSERT_NE(nullptr, pipeControl);
+
+        EXPECT_TRUE(pipeControl->getCommandStreamerStallEnable());
+        EXPECT_TRUE(pipeControl->getStateCacheInvalidationEnable());
+        EXPECT_TRUE(pipeControl->getTextureCacheInvalidationEnable());
+        EXPECT_EQ(dcFlushAllowed, pipeControl->getDcFlushEnable());
+    }
+}
+
 using ProductHelperCommonTest = Test<DeviceFixture>;
 
 HWTEST_F(ProductHelperCommonTest, givenBlitterPreferenceWhenEnablingBlitterOperationsSupportThenHonorThePreference) {
@@ -1028,7 +1038,7 @@ HWTEST_F(GfxCoreHelperTest, givenGetRenderSurfaceStateBaseAddressCalledThenCorre
     using RENDER_SURFACE_STATE = typename FamilyType::DefaultRenderSurfaceState;
 
     RENDER_SURFACE_STATE renderSurfaceState;
-    uint64_t expectedBaseAddress = 0x1122334455667788;
+    uint64_t expectedBaseAddress = 0x334455667788;
     renderSurfaceState.setSurfaceBaseAddress(expectedBaseAddress);
     const auto &gfxCoreHelper = getHelper<GfxCoreHelper>();
     EXPECT_EQ(expectedBaseAddress, gfxCoreHelper.getRenderSurfaceStateBaseAddress(&renderSurfaceState, pDevice->getRootDeviceEnvironment()));
@@ -1385,6 +1395,25 @@ HWTEST2_F(GfxCoreHelperTest, GivenCooperativeEngineSupportedAndNotUsedWhenAdjust
     }
 }
 
+HWTEST2_F(GfxCoreHelperTest, givenSingleCcsUsedAndMultipleCcsExposedByKmdWhenAdjustMaxWorkGroupCountIsCalledThenCountIsDividedByCcsExposedByKmd, IsAtLeastXe2HpgCore) {
+    MockExecutionEnvironment mockExecutionEnvironment{};
+    auto &rootDeviceEnvironment = *mockExecutionEnvironment.rootDeviceEnvironments[0];
+    const auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
+    auto &gfxCoreHelper = rootDeviceEnvironment.getHelper<GfxCoreHelper>();
+    auto &hwInfo = *rootDeviceEnvironment.getMutableHardwareInfo();
+    if (!productHelper.isCooperativeEngineSupported(hwInfo)) {
+        GTEST_SKIP();
+    }
+
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::EngineType::ENGINE_CCS;
+    hwInfo.caps.rcsExposureDisabled = true;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1u;
+    EXPECT_EQ(1024u, gfxCoreHelper.adjustMaxWorkGroupCount(1024u, EngineGroupType::compute, rootDeviceEnvironment));
+
+    rootDeviceEnvironment.setNumberOfCcsExposedByKmd(2u);
+    EXPECT_EQ(512u, gfxCoreHelper.adjustMaxWorkGroupCount(1024u, EngineGroupType::compute, rootDeviceEnvironment));
+}
+
 HWTEST2_F(GfxCoreHelperTest, GivenGfxHelperWhenAdjustMaxWorkGroupSizeCalledThenOneReturned, DoesNotHaveDispatchAllSupport) {
     MockExecutionEnvironment mockExecutionEnvironment{};
     auto &rootDeviceEnvironment = *mockExecutionEnvironment.rootDeviceEnvironments[0];
@@ -1435,7 +1464,7 @@ HWTEST_F(GfxCoreHelperTest, GivenDebugTogglesInfluencingMaxWorkGroupCountSetWhen
     }
 }
 
-HWTEST_F(GfxCoreHelperTest, givenNumGrfAndSimdSizeWhenAdjustingMaxWorkGroupSizeThenAlwaysReturnDeviceDefault) {
+HWTEST2_F(GfxCoreHelperTest, givenNumGrfAndSimdSizeWhenAdjustingMaxWorkGroupSizeThenAlwaysReturnDeviceDefault, IsAtMostXeCore) {
     const auto &gfxCoreHelper = getHelper<GfxCoreHelper>();
     const auto &rootDeviceEnvironment = pDevice->getRootDeviceEnvironment();
     constexpr auto defaultMaxGroupSize = 1024u;

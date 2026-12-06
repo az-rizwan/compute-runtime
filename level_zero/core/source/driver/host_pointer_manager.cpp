@@ -14,6 +14,8 @@
 
 #include "level_zero/core/source/device/device.h"
 
+#include <algorithm>
+
 namespace L0 {
 
 void HostPointerManager::MapBasedAllocationTracker::insert(const HostPointerData &allocationsData) {
@@ -115,6 +117,7 @@ NEO::GraphicsAllocation *HostPointerManager::createHostPointerAllocation(uint32_
                                             NEO::AllocationType::externalHostPtr,
                                             false, deviceBitfield};
     properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = true;
+    properties.flags.isImportedHostPtr = true;
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties,
                                                                           ptr);
     return allocation;

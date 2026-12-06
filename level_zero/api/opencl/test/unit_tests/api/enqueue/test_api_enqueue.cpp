@@ -9,8 +9,10 @@
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/kernel/kernel_execution_type.h"
+#include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_device.h"
+#include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/test.h"
 
 #include "level_zero/api/opencl/source/api/leo_api.h"
@@ -25,6 +27,7 @@
 #include "level_zero/api/opencl/test/common/fixtures/leo_capture_fixture.h"
 #include "level_zero/api/opencl/test/common/fixtures/ocl_fixture.h"
 #include "level_zero/core/source/context/context.h"
+#include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_kernel.h"
 
 #include "CL/cl.h"
@@ -47,7 +50,7 @@ struct EnqueueKernelExecutionTypeFixture : public Test<OclFixture> {
         cl_device_id clDevice = device;
         context = std::make_unique<Context>(nullptr, nullptr, 1, &clDevice, true);
         commandQueue = std::make_unique<CommandQueue>(context.get(), device, nullptr, nullptr);
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getDevice().getGmmHelper());
         program = std::make_unique<Program>(context.get());
         std::map<uint32_t, ze_kernel_handle_t> kernelHandles{{0u, l0Kernel->toHandle()}};
         kernel = std::make_unique<Kernel>(std::move(kernelHandles), program.get());
@@ -210,7 +213,7 @@ TEST_F(EnqueueKernelExecutionTypeFixture, givenGlobalWorkSizeAboveUint32MaxNotDi
 struct EnqueueKernelEventFixture : public Test<LeoCaptureFixture> {
     void SetUp() override {
         Test<LeoCaptureFixture>::SetUp();
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         program = std::make_unique<Program>(context);
         std::map<uint32_t, ze_kernel_handle_t> kernelHandles{{0u, l0Kernel->toHandle()}};
         kernel = std::make_unique<Kernel>(std::move(kernelHandles), program.get());
@@ -254,6 +257,18 @@ TEST_F(EnqueueKernelEventFixture, givenGroupCountAboveUint32WhenEnqueueNDRangeKe
     EXPECT_EQ(CL_SUCCESS, clReleaseEvent(waitEvent));
 }
 
+TEST_F(EnqueueKernelEventFixture, givenZeroLocalWorkSizeDimensionWhenEnqueueNDRangeKernelThenInvalidWorkGroupSizeIsReturnedAndNothingIsAppended) {
+    size_t globalWorkSize[3] = {1, 1, 1};
+    const size_t zeroLocalWorkSizes[][3] = {{0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {0, 0, 0}};
+
+    for (const auto &zeroLocalWorkSize : zeroLocalWorkSizes) {
+        EXPECT_EQ(CL_INVALID_WORK_GROUP_SIZE, clEnqueueNDRangeKernel(getCommandQueue(), kernel.get(), 3, nullptr, globalWorkSize, zeroLocalWorkSize, 0, nullptr, nullptr));
+    }
+    size_t oneDimZeroLocalWorkSize[1] = {0};
+    EXPECT_EQ(CL_INVALID_WORK_GROUP_SIZE, clEnqueueNDRangeKernel(getCommandQueue(), kernel.get(), 1, nullptr, globalWorkSize, oneDimZeroLocalWorkSize, 0, nullptr, nullptr));
+    EXPECT_EQ(0u, capturingCmdList.totalCalls());
+}
+
 struct WhiteBoxNonUniformProgram : public Program {
     using Program::allowNonUniform;
     using Program::Program;
@@ -264,7 +279,7 @@ struct EnqueueNonUniformKernelFixture : public Test<LeoCaptureFixture> {
     void SetUp() override {
         debugManager.flags.LeoEnableNonUniformWorkGroups.set(leoEnableNonUniformWorkGroups);
         Test<LeoCaptureFixture>::SetUp();
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0Kernel->privateState.groupSize[0] = enqueuedGroupSize[0];
         l0Kernel->privateState.groupSize[1] = enqueuedGroupSize[1];
         l0Kernel->privateState.groupSize[2] = enqueuedGroupSize[2];
@@ -321,6 +336,27 @@ TEST_F(EnqueueNonUniformKernelEnabledFixture, givenKernelWithRequiredWorkGroupSi
     for (uint32_t dim = 0u; dim < 3u; dim++) {
         EXPECT_EQ(enqueuedGroupSize[dim], captured.launchArgs.enqueuedGroupSize[dim]);
     }
+}
+
+TEST_F(EnqueueNonUniformKernelEnabledFixture, givenSvmPtrsSetOnKernelWhenEnqueueNDRangeKernelWithNonUniformRangeThenListedAllocationIsInCommandListResidency) {
+    constexpr uint64_t gpuAddress = 0x1000u;
+    void *svmPtr = reinterpret_cast<void *>(gpuAddress);
+    NEO::MockGraphicsAllocation svmAllocation(svmPtr, gpuAddress, 0x1000u);
+    NEO::SvmAllocationData allocData(0u);
+    allocData.size = 0x1000u;
+    allocData.gpuAllocations.addAllocation(&svmAllocation);
+    auto svmAllocsManager = context->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    svmAllocsManager->insertSVMAlloc(allocData);
+    ASSERT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr));
+
+    capturingCmdList.getCmdContainer().clearResidencyContainer();
+    EXPECT_EQ(CL_SUCCESS, enqueue(nonUniformGlobalWorkSize));
+
+    EXPECT_EQ(1u, capturingCmdList.appendLaunchKernelNonUniformArgs.count());
+    const NEO::ResidencyContainer expectedResidency{&svmAllocation};
+    EXPECT_EQ(expectedResidency, capturingCmdList.getCmdContainer().getResidencyContainer());
+
+    svmAllocsManager->removeSVMAlloc(allocData);
 }
 
 TEST_F(EnqueueNonUniformKernelEnabledFixture, givenGlobalWorkSizeAboveUint32WhenEnqueueNDRangeKernelWithNonUniformRangeThenInvalidGlobalWorkSizeIsReturned) {

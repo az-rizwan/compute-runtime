@@ -126,10 +126,6 @@ bool WddmMock::freeGpuVirtualAddress(D3DGPU_VIRTUAL_ADDRESS &gpuPtr, uint64_t si
     freeGpuVirtualAddressResult.called++;
     freeGpuVirtualAddressResult.uint64ParamPassed = gpuPtr;
     freeGpuVirtualAddressResult.sizePassed = size;
-    if (failFreeGpuVirtualAddress) {
-        gpuPtr = 0;
-        return freeGpuVirtualAddressResult.success = false;
-    }
     return freeGpuVirtualAddressResult.success = Wddm::freeGpuVirtualAddress(gpuPtr, size);
 }
 NTSTATUS WddmMock::createAllocation(WddmAllocation *wddmAllocation) {
@@ -191,6 +187,9 @@ bool WddmMock::createAllocation(const Gmm *gmm, D3DKMT_HANDLE &outHandle) {
 
 bool WddmMock::destroyAllocations(const D3DKMT_HANDLE *handles, uint32_t allocationCount, D3DKMT_HANDLE resourceHandle) {
     destroyAllocationResult.called++;
+    if (failDestroyAllocations) {
+        return destroyAllocationResult.success = false;
+    }
     if (callBaseDestroyAllocations) {
         return destroyAllocationResult.success = Wddm::destroyAllocations(handles, allocationCount, resourceHandle);
     } else {
@@ -360,6 +359,10 @@ void WddmMock::releaseReservedAddress(void *reservedAddress) {
 
 bool WddmMock::reserveValidAddressRange(size_t size, void *&reservedMem) {
     reserveValidAddressRangeResult.called++;
+    if (failReserveValidAddressRange) {
+        reservedMem = nullptr;
+        return false;
+    }
     bool ret = Wddm::reserveValidAddressRange(size, reservedMem);
     if (reservedMem != nullptr) {
         std::unordered_multiset<void *>::iterator it;
@@ -375,8 +378,7 @@ VOID *WddmMock::registerTrimCallback(PFND3DKMT_TRIMNOTIFICATIONCALLBACK callback
 
 NTSTATUS WddmMock::reserveGpuVirtualAddress(D3DGPU_VIRTUAL_ADDRESS baseAddress, D3DGPU_VIRTUAL_ADDRESS minimumAddress, D3DGPU_VIRTUAL_ADDRESS maximumAddress, D3DGPU_SIZE_T size, D3DGPU_VIRTUAL_ADDRESS *reservedAddress) {
     reserveGpuVirtualAddressResult.called++;
-    reserveGpuVirtualAddressResult.uint64ParamPassed = baseAddress;
-    if (failReserveGpuVirtualAddress) {
+    if (failReserveGpuVirtualAddress || (baseAddress != 0u && baseAddress == failReserveGpuVirtualAddressAtBase)) {
         D3DGPU_VIRTUAL_ADDRESS nullAddress = {};
         *reservedAddress = nullAddress;
         return STATUS_INVALID_PARAMETER;

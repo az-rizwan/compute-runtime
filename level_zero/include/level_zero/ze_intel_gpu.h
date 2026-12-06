@@ -36,8 +36,8 @@ extern "C" {
 ///       ze_module_program_exp_desc_t::pConstants is not nullptr, element i
 ///       is used when finalizing PISA unit i.
 #if ZE_API_VERSION_CURRENT_M <= ZE_MAKE_VERSION(1, 19)
-#define ZE_MODULE_FORMAT_PISA static_cast<ze_module_format_t>(2U) // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
-#define ZE_MODULE_FORMAT_OCLC static_cast<ze_module_format_t>(3U) // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+#define ZE_MODULE_FORMAT_PISA static_cast<ze_module_format_t>(2U)
+#define ZE_MODULE_FORMAT_OCLC static_cast<ze_module_format_t>(3U)
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -669,6 +669,34 @@ typedef struct _zex_bfloat16_atomic_ext_properties_t {
     void *pNext;                                   ///< [in, out][optional] pointer to extension-specific structure
     ze_device_fp_atomic_ext_flags_t bfloat16Flags; ///< [out] Capabilities for brain floating-point atomic operations
 } zex_bfloat16_atomic_ext_properties_t;
+
+#ifndef ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_NAME
+/// @brief Image allocation device query extension name
+#define ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_NAME "ZE_intel_experimental_image_allocation_device"
+#endif // ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_NAME
+
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Image allocation device query extension Version(s)
+typedef enum _ze_intel_image_allocation_device_exp_version_t {
+    ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_VERSION_1_0 = ZE_MAKE_VERSION(1, 0),     ///< version 1.0
+    ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_VERSION_CURRENT = ZE_MAKE_VERSION(1, 0), ///< latest known version
+    ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_VERSION_FORCE_UINT32 = 0x7fffffff
+} ze_intel_image_allocation_device_exp_version_t;
+
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Device of an image, queried using ::zeImageGetAllocPropertiesExt
+///
+/// @details
+///     - This structure may be passed to ::zeImageGetAllocPropertiesExt, via
+///       the `pNext` member of ::ze_image_allocation_ext_properties_t.
+///     - hDevice is the device handle that was passed to ::zeImageCreate,
+///       or to ::zeImageViewCreateExt for an image view.
+typedef struct _ze_intel_image_allocation_device_exp_properties_t {
+    ze_structure_type_ext_t stype; ///< [in] type of this structure
+    void *pNext;                   ///< [in,out][optional] must be null or a pointer to an extension-specific
+                                   ///< structure (i.e. contains stype and pNext).
+    ze_device_handle_t hDevice;    ///< [out] device handle of the image
+} ze_intel_image_allocation_device_exp_properties_t;
 
 #if defined(__cplusplus)
 } // extern "C"

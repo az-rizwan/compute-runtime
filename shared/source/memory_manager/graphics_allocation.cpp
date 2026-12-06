@@ -37,8 +37,7 @@ GraphicsAllocation::GraphicsAllocation(uint32_t rootDeviceIndex, size_t numGmms,
       memoryPool(pool),
       allocationType(allocationType),
       rootDeviceIndex(rootDeviceIndex),
-      inspectionIds(maxOsContextCount),
-      residency(maxOsContextCount) {
+      inspectionIds(maxOsContextCount) {
     gmms.resize(numGmms);
 }
 
@@ -51,8 +50,7 @@ GraphicsAllocation::GraphicsAllocation(uint32_t rootDeviceIndex, size_t numGmms,
       memoryPool(pool),
       allocationType(allocationType),
       rootDeviceIndex(rootDeviceIndex),
-      inspectionIds(maxOsContextCount),
-      residency(maxOsContextCount) {
+      inspectionIds(maxOsContextCount) {
     sharingInfo.sharedHandle = sharedHandleIn;
     gmms.resize(numGmms);
 }
@@ -69,16 +67,12 @@ GraphicsAllocation::GraphicsAllocation(GraphicsAllocation *parent, size_t offset
       rootDeviceIndex(parent->rootDeviceIndex),
       inspectionIds(parent->inspectionIds.size()),
       sharingInfo(parent->sharingInfo),
-      residency(parent->residency.resident.size()),
       parentAllocation(parent),
       offsetInParent(offsetInParentAllocation),
       enabledMemAdviseFlags(parent->getMemAdviseFlags()) {
     allocationInfo.flags.shareableHostMemory = false;
     allocationInfo.flags.cantBeReadOnly = false;
     this->storageInfo = parent->storageInfo;
-    for (uint32_t i = 0; i < parent->getNumGmms(); i++) {
-        this->gmms.push_back(parent->getGmm(i));
-    }
 }
 
 GraphicsAllocation *GraphicsAllocation::createView(size_t offsetInParentAllocation, size_t viewSize) {
@@ -111,8 +105,17 @@ uint32_t GraphicsAllocation::getUsedPageSize() const {
 }
 
 void GraphicsAllocation::setDefaultGmm(std::unique_ptr<Gmm> gmm) {
-    delete this->getDefaultGmm();
-    this->setDefaultGmm(gmm.release());
+    this->setGmm(std::move(gmm), 0u);
+}
+
+void GraphicsAllocation::setGmm(std::unique_ptr<Gmm> gmm, uint32_t handleId) {
+    UNRECOVERABLE_IF(&this->getGmmOwner() != this);
+    this->gmms[handleId] = std::move(gmm);
+}
+
+void GraphicsAllocation::resizeGmms(uint32_t size) {
+    UNRECOVERABLE_IF(&this->getGmmOwner() != this);
+    this->gmms.resize(size);
 }
 
 bool GraphicsAllocation::isAllocationLockable() const {
@@ -170,15 +173,6 @@ void GraphicsAllocation::prepareHostPtrForResidency(CommandStreamReceiver *csr) 
 
 uint32_t GraphicsAllocation::getNumHandlesForKmdSharedAllocation(uint32_t numBanks) {
     return (numBanks > 1) && (debugManager.flags.CreateKmdMigratedSharedAllocationWithMultipleBOs.get() != 0) ? numBanks : 1u;
-}
-
-void GraphicsAllocation::updateCompletionDataForAllocationAndFragments(uint64_t newFenceValue, uint32_t contextId) {
-    getResidencyData().updateCompletionData(newFenceValue, contextId);
-
-    for (uint32_t allocationId = 0; allocationId < fragmentsStorage.fragmentCount; allocationId++) {
-        auto residencyData = fragmentsStorage.fragmentStorageData[allocationId].residency;
-        residencyData->updateCompletionData(newFenceValue, contextId);
-    }
 }
 
 bool GraphicsAllocation::hasAllocationReadOnlyType() {

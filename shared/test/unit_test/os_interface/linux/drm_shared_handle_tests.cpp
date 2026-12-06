@@ -8,6 +8,7 @@
 #include "shared/source/gmm_helper/cache_settings_helper.h"
 #include "shared/source/gmm_helper/gmm.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
+#include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/memory_manager/gfx_partition.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
@@ -16,6 +17,9 @@
 #include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/libult/linux/drm_mock_helper.h"
 #include "shared/test/common/mocks/mock_gfx_partition.h"
+#include "shared/test/common/mocks/mock_gmm_client_context.h"
+#include "shared/test/common/mocks/mock_product_helper.h"
+#include "shared/test/common/mocks/mock_release_helper.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/unit_test/os_interface/linux/drm_memory_manager_local_memory_fixture.h"
@@ -387,7 +391,12 @@ class DrmMemoryManagerUsmSharedHandleCpuMapTest : public DrmMemoryManagerUsmShar
     }
 
     DrmAllocation *importSharedHandle() {
+        retrieveMmapOffsetCallsBeforeImport = ioctlHelper->retrieveMmapOffsetCalled;
         return memoryManager->createUSMHostAllocationFromSharedHandle(testFd, properties, nullptr, false, true);
+    }
+
+    uint32_t mmapOffsetLookupsDuringImport() const {
+        return ioctlHelper->retrieveMmapOffsetCalled - retrieveMmapOffsetCallsBeforeImport;
     }
 
     bool dmaBufMappingWasUnmapped() const {
@@ -396,6 +405,7 @@ class DrmMemoryManagerUsmSharedHandleCpuMapTest : public DrmMemoryManagerUsmShar
     }
 
     static constexpr int testFd = 123;
+    uint32_t retrieveMmapOffsetCallsBeforeImport = 0u;
     DebugManagerStateRestore restorer;
     VariableBackup<uint32_t> closeCalledBackup{&SysCalls::closeFuncCalled, 0u};
     VariableBackup<off_t> lseekRetValBackup{&SysCalls::lseekReturn, MemoryConstants::pageSize};
@@ -420,6 +430,7 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenIoctlHelperPreferringDmaB
     EXPECT_EQ(allocation->getUnderlyingBuffer(), SharedHandleCpuMapRecorder::remaps[0].newAddress);
     EXPECT_FALSE(dmaBufMappingWasUnmapped());
     EXPECT_EQ(1u, SysCalls::closeFuncCalled);
+    EXPECT_EQ(0u, mmapOffsetLookupsDuringImport());
     EXPECT_EQ(allocation->getUnderlyingBuffer(), allocation->getMmapPtr());
 
     memoryManager->freeGraphicsMemory(allocation);
@@ -434,6 +445,7 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenIoctlHelperNotPreferringD
     EXPECT_EQ(allocation->getUnderlyingBuffer(), SharedHandleCpuMapRecorder::fileMaps[0].requestedAddress);
     EXPECT_TRUE(SharedHandleCpuMapRecorder::remaps.empty());
     EXPECT_EQ(1u, SysCalls::closeFuncCalled);
+    EXPECT_EQ(1u, mmapOffsetLookupsDuringImport());
     EXPECT_EQ(allocation->getUnderlyingBuffer(), allocation->getMmapPtr());
 
     memoryManager->freeGraphicsMemory(allocation);
@@ -449,6 +461,7 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenDmaBufMmapDisabledByDebug
     ASSERT_EQ(1u, SharedHandleCpuMapRecorder::fileMaps.size());
     EXPECT_EQ(mock->getFileDescriptor(), SharedHandleCpuMapRecorder::fileMaps[0].fd);
     EXPECT_TRUE(SharedHandleCpuMapRecorder::remaps.empty());
+    EXPECT_EQ(1u, mmapOffsetLookupsDuringImport());
 
     memoryManager->freeGraphicsMemory(allocation);
 }
@@ -462,6 +475,7 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenDmaBufMmapEnabledByDebugF
     ASSERT_EQ(1u, SharedHandleCpuMapRecorder::fileMaps.size());
     EXPECT_EQ(testFd, SharedHandleCpuMapRecorder::fileMaps[0].fd);
     EXPECT_EQ(1u, SharedHandleCpuMapRecorder::remaps.size());
+    EXPECT_EQ(0u, mmapOffsetLookupsDuringImport());
 
     memoryManager->freeGraphicsMemory(allocation);
 }
@@ -482,6 +496,7 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenDmaBufMmapFailsWhenImport
     EXPECT_TRUE(SharedHandleCpuMapRecorder::remaps.empty());
     EXPECT_TRUE(SharedHandleCpuMapRecorder::unmaps.empty());
     EXPECT_EQ(1u, SysCalls::closeFuncCalled);
+    EXPECT_EQ(1u, mmapOffsetLookupsDuringImport());
     EXPECT_EQ(allocation->getUnderlyingBuffer(), allocation->getMmapPtr());
 
     memoryManager->freeGraphicsMemory(allocation);
@@ -497,12 +512,31 @@ TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenDmaBufRemapFailsWhenImpor
     EXPECT_EQ(1u, SharedHandleCpuMapRecorder::remaps.size());
     ASSERT_EQ(1u, SharedHandleCpuMapRecorder::unmaps.size());
     EXPECT_TRUE(dmaBufMappingWasUnmapped());
+    EXPECT_EQ(1u, mmapOffsetLookupsDuringImport());
     ASSERT_EQ(2u, SharedHandleCpuMapRecorder::fileMaps.size());
     EXPECT_EQ(mock->getFileDescriptor(), SharedHandleCpuMapRecorder::fileMaps[1].fd);
     EXPECT_EQ(allocation->getUnderlyingBuffer(), SharedHandleCpuMapRecorder::fileMaps[1].requestedAddress);
     EXPECT_EQ(allocation->getUnderlyingBuffer(), allocation->getMmapPtr());
 
     memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenDmaBufMmapFailsAndDeviceMmapOffsetIsRefusedWhenImportingHostSharedHandleThenNullptrIsReturnedAndNothingIsRegistered) {
+    ioctlHelper->isDmaBufMmapPreferredForImportedHostMemoryResult = true;
+    ioctlHelper->retrieveMmapOffsetResult = false;
+    SharedHandleCpuMapRecorder::failingFds = {testFd};
+    const auto sysMemBefore = memoryManager->getUsedSystemMemorySize();
+    const auto sharedBosBefore = memoryManager->sharingBufferObjects.size();
+
+    auto allocation = importSharedHandle();
+
+    EXPECT_EQ(nullptr, allocation);
+    ASSERT_EQ(1u, SharedHandleCpuMapRecorder::fileMaps.size());
+    EXPECT_EQ(testFd, SharedHandleCpuMapRecorder::fileMaps[0].fd);
+    EXPECT_EQ(1u, mmapOffsetLookupsDuringImport());
+    EXPECT_EQ(1u, SysCalls::closeFuncCalled);
+    EXPECT_EQ(sysMemBefore, memoryManager->getUsedSystemMemorySize());
+    EXPECT_EQ(sharedBosBefore, memoryManager->sharingBufferObjects.size());
 }
 
 TEST_F(DrmMemoryManagerUsmSharedHandleCpuMapTest, givenAllCpuMappingsFailWhenImportingHostSharedHandleThenNullptrIsReturnedAndNothingIsRegistered) {
@@ -840,6 +874,119 @@ TEST_F(DrmMemoryManagerUsmSharedHandleTest, givenIsHostIpcAllocationWhenCreateGr
     memoryManager->freeGraphicsMemory(allocation);
 }
 
+class DrmMemoryManagerUsmHostImportGmmTest : public DrmMemoryManagerUsmSharedHandleTest {
+  public:
+    void SetUp() override {
+        DrmMemoryManagerUsmSharedHandleTest::SetUp();
+        mock->vmBindPatIndexProgrammingSupported = true;
+        setUpSingleDeviceMemoryRegion(*mock);
+        mockClientContext = static_cast<MockGmmClientContextBase *>(mock->getRootDeviceEnvironment().getGmmClientContext());
+    }
+
+    void expectNotCompressedBufferGmm(const Gmm &gmm, size_t size) {
+        EXPECT_FALSE(gmm.isCompressionEnabled());
+        EXPECT_EQ(size, gmm.gmmResourceInfo->getSizeAllocation());
+    }
+
+    VariableBackup<off_t> lseekBackup{&SysCalls::lseekReturn, 2 * MemoryConstants::pageSize};
+    MockGmmClientContextBase *mockClientContext = nullptr;
+    const std::pair<void *, bool> importCases[3] = {{reinterpret_cast<void *>(0x12345000), true}, {nullptr, false}, {nullptr, true}};
+};
+
+TEST_F(DrmMemoryManagerUsmHostImportGmmTest, givenPatIndexProgrammingSupportedWhenCreateUSMHostAllocationFromSharedHandleCreatesBoThenPatIndexIsQueriedWithGmmOfAllocation) {
+    for (const auto &[mappedPtr, useMmapObject] : importCases) {
+        mockClientContext->getPatIndexQueryCalled = 0u;
+        AllocationProperties properties(rootDeviceIndex, MemoryConstants::pageSize, AllocationType::buffer, 1);
+        properties.useMmapObject = useMmapObject;
+        properties.gpuAddress = 0x1000;
+
+        auto allocation = memoryManager->createUSMHostAllocationFromSharedHandle(123, properties, mappedPtr, false, false);
+        auto allocationGuard = makeUniqueGraphicsAllocation(memoryManager, allocation);
+        ASSERT_NE(nullptr, allocation);
+        auto gmm = allocation->getDefaultGmm();
+        ASSERT_NE(nullptr, gmm);
+        expectNotCompressedBufferGmm(*gmm, allocation->getBO()->peekSize());
+        EXPECT_EQ(1u, mockClientContext->getPatIndexQueryCalled);
+        EXPECT_EQ(gmm->gmmResourceInfo->peekGmmResourceInfo(), mockClientContext->passedResourceInfoForGetPatIndexQuery);
+    }
+}
+
+TEST_F(DrmMemoryManagerUsmHostImportGmmTest, givenL3FlushAfterPostSyncSupportedWhenCreateUSMHostAllocationFromSharedHandleCreatesBoThenCoherentSystemMemoryPatIndexIsUsed) {
+    auto &rootDeviceEnvironment = *executionEnvironment->rootDeviceEnvironments[rootDeviceIndex];
+    auto mockProductHelper = std::make_unique<MockProductHelper>();
+    mockProductHelper->isL3FlushAfterPostSyncSupportedResult = true;
+    rootDeviceEnvironment.productHelper = std::move(mockProductHelper);
+    auto mockReleaseHelper = std::make_unique<MockReleaseHelper>();
+    mockReleaseHelper->isAppTransientCoherentPatRequiredResult = false;
+    rootDeviceEnvironment.releaseHelper = std::move(mockReleaseHelper);
+
+    for (const auto &[mappedPtr, useMmapObject] : importCases) {
+        AllocationProperties properties(rootDeviceIndex, MemoryConstants::pageSize, AllocationType::buffer, 1);
+        properties.useMmapObject = useMmapObject;
+        properties.gpuAddress = 0x1000;
+
+        auto allocation = memoryManager->createUSMHostAllocationFromSharedHandle(123, properties, mappedPtr, false, false);
+        auto allocationGuard = makeUniqueGraphicsAllocation(memoryManager, allocation);
+        ASSERT_NE(nullptr, allocation);
+        EXPECT_EQ(MockGmmClientContextBase::MockPatIndex::twoWayCoherent, allocation->getBO()->peekPatIndex());
+    }
+}
+
+TEST_F(DrmMemoryManagerUsmHostImportGmmTest, givenLocalMemorySupportedWhenCreateUSMHostAllocationFromSharedHandleThenGmmIsPlacedInSystemMemory) {
+    mock->getRootDeviceEnvironment().getMutableHardwareInfo()->featureTable.flags.ftrLocalMemory = true;
+    for (const auto &[mappedPtr, useMmapObject] : importCases) {
+        AllocationProperties properties(rootDeviceIndex, MemoryConstants::pageSize, AllocationType::timestampPacketTagBuffer, 1);
+        properties.useMmapObject = useMmapObject;
+        properties.gpuAddress = 0x1000;
+
+        auto allocation = memoryManager->createUSMHostAllocationFromSharedHandle(123, properties, mappedPtr, false, false);
+        auto allocationGuard = makeUniqueGraphicsAllocation(memoryManager, allocation);
+        ASSERT_NE(nullptr, allocation);
+        auto gmm = allocation->getDefaultGmm();
+        ASSERT_NE(nullptr, gmm);
+        auto resourceParams = reinterpret_cast<const GMM_RESCREATE_PARAMS *>(gmm->resourceParamsData.data());
+        EXPECT_EQ(1u, resourceParams->Flags.Info.NonLocalOnly);
+    }
+}
+
+TEST_F(DrmMemoryManagerUsmHostImportGmmTest, givenReusedBoWhenCreateUSMHostAllocationFromSharedHandleThenGmmIsAttachedAndPatIndexIsNotQueried) {
+    mock->getRootDeviceEnvironment().getMutableHardwareInfo()->featureTable.flags.ftrLocalMemory = true;
+    AllocationProperties properties(rootDeviceIndex, MemoryConstants::pageSize, AllocationType::buffer, 1);
+
+    auto allocation = memoryManager->createUSMHostAllocationFromSharedHandle(123, properties, nullptr, false, false);
+    auto allocationGuard = makeUniqueGraphicsAllocation(memoryManager, allocation);
+    ASSERT_NE(nullptr, allocation);
+    allocation->getBO()->setPatIndex(0x1234u);
+    mockClientContext->getPatIndexQueryCalled = 0u;
+    auto reusedAllocation = memoryManager->createUSMHostAllocationFromSharedHandle(456, properties, nullptr, true, false);
+    auto reusedAllocationGuard = makeUniqueGraphicsAllocation(memoryManager, reusedAllocation);
+    ASSERT_NE(nullptr, reusedAllocation);
+    ASSERT_EQ(allocation->getBO(), reusedAllocation->getBO());
+
+    auto gmm = reusedAllocation->getDefaultGmm();
+    ASSERT_NE(nullptr, gmm);
+    EXPECT_NE(allocation->getDefaultGmm(), gmm);
+    expectNotCompressedBufferGmm(*gmm, reusedAllocation->getBO()->peekSize());
+    auto resourceParams = reinterpret_cast<const GMM_RESCREATE_PARAMS *>(gmm->resourceParamsData.data());
+    EXPECT_EQ(1u, resourceParams->Flags.Info.NonLocalOnly);
+    EXPECT_EQ(0u, mockClientContext->getPatIndexQueryCalled);
+    EXPECT_EQ(0x1234u, reusedAllocation->getBO()->peekPatIndex());
+}
+
+TEST_F(DrmMemoryManagerUsmHostImportGmmTest, givenPatIndexProgrammingNotSupportedWhenCreateUSMHostAllocationFromSharedHandleThenAllocationHasNoGmm) {
+    mock->vmBindPatIndexProgrammingSupported = false;
+    for (const auto &[mappedPtr, useMmapObject] : importCases) {
+        AllocationProperties properties(rootDeviceIndex, MemoryConstants::pageSize, AllocationType::buffer, 1);
+        properties.useMmapObject = useMmapObject;
+        properties.gpuAddress = 0x1000;
+
+        auto allocation = memoryManager->createUSMHostAllocationFromSharedHandle(123, properties, mappedPtr, false, false);
+        auto allocationGuard = makeUniqueGraphicsAllocation(memoryManager, allocation);
+        ASSERT_NE(nullptr, allocation);
+        EXPECT_EQ(nullptr, allocation->getDefaultGmm());
+    }
+}
+
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenMultiRootDeviceEnvironmentWhenCreateMultiGraphicsAllocationThenPrimeFdIsClosedAfterImport) {
     uint32_t rootDevicesNumber = 2u;
     MultiGraphicsAllocation multiGraphics(rootDevicesNumber);
@@ -909,6 +1056,45 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenMultiRootDeviceEnvironmentWhenCreat
 
     for (uint32_t i = 0; i < rootDevicesNumber; i++) {
         memoryManager->freeGraphicsMemory(multiGraphics.getGraphicsAllocation(i));
+    }
+    executionEnvironment->rootDeviceEnvironments[0]->osInterface.reset(osInterface);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenMultiRootDeviceEnvironmentWhenCreateMultiGraphicsAllocationWithReadOnlyFlagThenEveryAllocationHasMatchingReadOnlyBufferObject) {
+    uint32_t rootDevicesNumber = 2u;
+    RootDeviceIndicesContainer rootDeviceIndices;
+    auto osInterface = executionEnvironment->rootDeviceEnvironments[0]->osInterface.release();
+
+    executionEnvironment->prepareRootDeviceEnvironments(rootDevicesNumber);
+    for (uint32_t i = 0; i < rootDevicesNumber; i++) {
+        executionEnvironment->rootDeviceEnvironments[i]->setHwInfoAndInitHelpers(defaultHwInfo.get());
+        createDrmForRootDevice(i, true);
+        rootDeviceIndices.pushUnique(i);
+    }
+
+    memoryManager = new TestedDrmMemoryManager(true, false, false, *executionEnvironment);
+    executionEnvironment->memoryManager.reset(memoryManager);
+    getDrm(0)->outputFd = 7;
+
+    for (const bool readOnly : {false, true}) {
+        MultiGraphicsAllocation multiGraphics(rootDevicesNumber);
+        size_t size = 4096u;
+        AllocationProperties properties(rootDeviceIndex, true, size, AllocationType::bufferHostMemory, false, {});
+        properties.flags.readOnly = readOnly;
+        auto ptr = memoryManager->createMultiGraphicsAllocationInSystemMemoryPool(rootDeviceIndices, properties, multiGraphics);
+        ASSERT_NE(ptr, nullptr);
+
+        for (uint32_t i = 0; i < rootDevicesNumber; i++) {
+            auto allocation = static_cast<DrmAllocation *>(multiGraphics.getGraphicsAllocation(i));
+            ASSERT_NE(nullptr, allocation);
+            ASSERT_NE(nullptr, allocation->getBO());
+            EXPECT_EQ(readOnly, allocation->getBO()->isReadOnlyGpuResource());
+        }
+        ASSERT_NE(nullptr, static_cast<DrmAllocation *>(multiGraphics.getDefaultGraphicsAllocation())->getMmapPtr());
+
+        for (uint32_t i = 0; i < rootDevicesNumber; i++) {
+            memoryManager->freeGraphicsMemory(multiGraphics.getGraphicsAllocation(i));
+        }
     }
     executionEnvironment->rootDeviceEnvironments[0]->osInterface.reset(osInterface);
 }
@@ -1053,6 +1239,64 @@ HWTEST_TEMPLATED_F(DrmMemoryManagerTestImpl, givenUncacheableFlagWhenCreatingAll
     }
 
     memoryManager->freeGraphicsMemory(graphicsAllocation);
+}
+
+HWTEST_TEMPLATED_F(DrmMemoryManagerTestImpl, givenMultipleSharedHandlesWhenCreatingAllocationThenPatIndexIsQueriedWithMatchingCpuCacheability) {
+    debugManager.flags.EnableLocalMemory.set(1);
+    mock->ioctlExpected.primeFdToHandle = 4;
+    mock->ioctlExpected.gemWait = 2;
+    mock->ioctlExpected.gemClose = 4;
+    mock->vmBindPatIndexProgrammingSupported = true;
+    auto mockClientContext = static_cast<MockGmmClientContextBase *>(mock->getRootDeviceEnvironment().getGmmClientContext());
+
+    std::vector<NEO::osHandle> handles{6, 7};
+    auto freeAllocation = [this](GraphicsAllocation *allocation) { memoryManager->freeGraphicsMemory(allocation); };
+
+    for (const bool uncacheable : {false, true}) {
+        mockClientContext->getPatIndexQueryCalled = 0u;
+        AllocationProperties properties(rootDeviceIndex, true, 128 * MemoryConstants::kiloByte, AllocationType::buffer, false, device->getDeviceBitfield());
+        properties.flags.uncacheable = uncacheable;
+
+        std::unique_ptr<GraphicsAllocation, decltype(freeAllocation)> graphicsAllocation(memoryManager->createGraphicsAllocationFromMultipleSharedHandles(handles, properties, false, false, true, nullptr), freeAllocation);
+        ASSERT_NE(nullptr, graphicsAllocation);
+        auto drmAllocation = static_cast<DrmAllocation *>(graphicsAllocation.get());
+
+        EXPECT_EQ(2u, mockClientContext->getPatIndexQueryCalled);
+        EXPECT_EQ(drmAllocation->getGmm(1)->gmmResourceInfo->peekGmmResourceInfo(), mockClientContext->passedResourceInfoForGetPatIndexQuery);
+        EXPECT_EQ(!uncacheable, mockClientContext->passedCpuCacheableSettingForGetPatIndexQuery);
+        for (auto bo : drmAllocation->getBOs()) {
+            EXPECT_NE(CommonConstants::unsupportedPatIndex, bo->peekPatIndex());
+        }
+    }
+}
+
+HWTEST_TEMPLATED_F(DrmMemoryManagerTestImpl, givenReusedBoWhenImportingMultipleSharedHandlesThenReusedBoKeepsItsPatIndex) {
+    debugManager.flags.EnableLocalMemory.set(1);
+    mock->ioctlExpected.primeFdToHandle = 3;
+    mock->ioctlExpected.gemWait = 2;
+    mock->ioctlExpected.gemClose = 2;
+    mock->vmBindPatIndexProgrammingSupported = true;
+    mock->outputHandle = 100u;
+    mock->incrementOutputHandleAfterCall = true;
+    constexpr uint64_t reusedBoPatIndex = 0x7fu;
+
+    auto freeAllocation = [this](GraphicsAllocation *allocation) { memoryManager->freeGraphicsMemory(allocation); };
+    AllocationProperties properties(rootDeviceIndex, true, 128 * MemoryConstants::kiloByte, AllocationType::buffer, false, device->getDeviceBitfield());
+    std::vector<NEO::osHandle> firstHandles{6};
+    std::unique_ptr<GraphicsAllocation, decltype(freeAllocation)> firstAllocation(memoryManager->createGraphicsAllocationFromMultipleSharedHandles(firstHandles, properties, false, false, true, nullptr), freeAllocation);
+    ASSERT_NE(nullptr, firstAllocation);
+    auto reusedBo = static_cast<DrmAllocation *>(firstAllocation.get())->getBO();
+    reusedBo->setPatIndex(reusedBoPatIndex);
+
+    mock->outputHandle = 100u;
+    std::vector<NEO::osHandle> secondHandles{6, 7};
+    std::unique_ptr<GraphicsAllocation, decltype(freeAllocation)> secondAllocation(memoryManager->createGraphicsAllocationFromMultipleSharedHandles(secondHandles, properties, false, false, true, nullptr), freeAllocation);
+    ASSERT_NE(nullptr, secondAllocation);
+    auto &secondBos = static_cast<DrmAllocation *>(secondAllocation.get())->getBOs();
+
+    EXPECT_EQ(reusedBo, secondBos[0]);
+    EXPECT_EQ(reusedBoPatIndex, reusedBo->peekPatIndex());
+    EXPECT_NE(reusedBoPatIndex, secondBos[1]->peekPatIndex());
 }
 
 HWTEST_TEMPLATED_F(DrmMemoryManagerTestImpl, whenSettingNumHandlesThenTheyAreRetrievedCorrectly) {

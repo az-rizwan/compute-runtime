@@ -55,7 +55,7 @@ GEN12LPTEST_F(CommandEncoderTest, WhenAdjustComputeModeIsCalledThenStateComputeM
 
     auto expectedScmCmd = FamilyType::cmdInitStateComputeMode;
     expectedScmCmd.setForceNonCoherent(FORCE_NON_COHERENT::FORCE_NON_COHERENT_FORCE_GPU_NON_COHERENT);
-    expectedScmCmd.setMaskBits(FamilyType::stateComputeModeForceNonCoherentMask);
+    expectedScmCmd.setMask(FamilyType::stateComputeModeForceNonCoherentMask);
 
     auto scmCmd = reinterpret_cast<STATE_COMPUTE_MODE *>(ptrOffset(cmdContainer.getCommandStream()->getCpuBase(), usedSpaceBefore));
     EXPECT_TRUE(memcmp(&expectedScmCmd, scmCmd, sizeof(STATE_COMPUTE_MODE)) == 0);
@@ -182,7 +182,7 @@ GEN12LPTEST_F(CommandEncodeStatesTest, givenGen12LpPlatformWhenAdjustPipelineSel
     EXPECT_EQ(mask, pipelineSelectCmd->getMaskBits());
     EXPECT_EQ(PIPELINE_SELECT::PIPELINE_SELECTION_GPGPU, pipelineSelectCmd->getPipelineSelection());
     EXPECT_EQ(true, pipelineSelectCmd->getMediaSamplerDopClockGateEnable());
-    EXPECT_EQ(false, pipelineSelectCmd->getSpecialModeEnable());
+    EXPECT_EQ(false, pipelineSelectCmd->getSystolicModeEnable());
 
     cmdContainer->systolicModeSupportRef() = true;
     sizeUsed = cmdStream.getUsed();
@@ -197,7 +197,7 @@ GEN12LPTEST_F(CommandEncodeStatesTest, givenGen12LpPlatformWhenAdjustPipelineSel
     EXPECT_EQ(mask, pipelineSelectCmd->getMaskBits());
     EXPECT_EQ(PIPELINE_SELECT::PIPELINE_SELECTION_GPGPU, pipelineSelectCmd->getPipelineSelection());
     EXPECT_EQ(true, pipelineSelectCmd->getMediaSamplerDopClockGateEnable());
-    EXPECT_EQ(true, pipelineSelectCmd->getSpecialModeEnable());
+    EXPECT_EQ(true, pipelineSelectCmd->getSystolicModeEnable());
 
     descriptor.kernelAttributes.flags.usesSystolicPipelineSelectMode = false;
     sizeUsed = cmdStream.getUsed();
@@ -210,5 +210,5 @@ GEN12LPTEST_F(CommandEncodeStatesTest, givenGen12LpPlatformWhenAdjustPipelineSel
     EXPECT_EQ(mask, pipelineSelectCmd->getMaskBits());
     EXPECT_EQ(PIPELINE_SELECT::PIPELINE_SELECTION_GPGPU, pipelineSelectCmd->getPipelineSelection());
     EXPECT_EQ(true, pipelineSelectCmd->getMediaSamplerDopClockGateEnable());
-    EXPECT_EQ(false, pipelineSelectCmd->getSpecialModeEnable());
+    EXPECT_EQ(false, pipelineSelectCmd->getSystolicModeEnable());
 }

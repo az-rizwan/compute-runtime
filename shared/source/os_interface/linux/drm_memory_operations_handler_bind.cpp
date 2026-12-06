@@ -25,15 +25,46 @@
 
 namespace NEO {
 
+namespace {
+void markAlwaysResident(GraphicsAllocation &allocation, uint32_t contextId) {
+    allocation.updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, contextId);
+    if (auto parentAllocation = allocation.getParentAllocation()) {
+        parentAllocation->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, contextId);
+    }
+}
+} // namespace
+
 DrmMemoryOperationsHandlerBind::DrmMemoryOperationsHandlerBind(const RootDeviceEnvironment &rootDeviceEnvironment, uint32_t rootDeviceIndex)
-    : DrmMemoryOperationsHandler(rootDeviceEnvironment, rootDeviceIndex) {};
+    : DrmMemoryOperationsHandler(rootDeviceEnvironment, rootDeviceIndex) {
+    setKeepDriverAllocationsResidentByDefault(true);
+};
+
+void DrmMemoryOperationsHandlerBind::setKeepDriverAllocationsResidentByDefault(bool keepResident) {
+    this->keepDriverAllocationsResident = debugManager.flags.KeepDriverAllocationsResident.getIfNotDefault(keepResident);
+}
 
 DrmMemoryOperationsHandlerBind::~DrmMemoryOperationsHandlerBind() = default;
 
+namespace {
+bool isEngineInResidencyScope(const EngineControl &engine, const Device &device) {
+    return (engine.osContext->getDeviceBitfield() & device.getDeviceBitfield()).any();
+}
+} // namespace
+
+const EngineControlContainer &DrmMemoryOperationsHandlerBind::getEnginesForResidency(Device *device) const {
+    // with per-context VMs every registered context has its own VM
+    if (rootDeviceEnvironment.osInterface->getDriverModel()->as<Drm>()->isPerContextVMRequired()) {
+        return rootDeviceEnvironment.executionEnvironment.memoryManager->getRegisteredEngines(rootDeviceIndex);
+    }
+    return device->getAllEngines();
+}
+
 MemoryOperationsStatus DrmMemoryOperationsHandlerBind::makeResident(Device *device, ArrayRef<GraphicsAllocation *> gfxAllocations, bool isDummyExecNeeded, const bool forcePagingFence) {
-    auto &engines = device->getAllEngines();
     MemoryOperationsStatus result = MemoryOperationsStatus::success;
-    for (const auto &engine : engines) {
+    for (const auto &engine : getEnginesForResidency(device)) {
+        if (!isEngineInResidencyScope(engine, *device)) {
+            continue;
+        }
         engine.commandStreamReceiver->initializeResources(device->getPreemptionMode());
         result = this->makeResidentWithinOsContext(engine.osContext, gfxAllocations, false, forcePagingFence, true);
         if (result != MemoryOperationsStatus::success) {
@@ -143,10 +174,16 @@ MemoryOperationsStatus DrmMemoryOperationsHandlerBind::makeResidentWithinOsConte
                 }
             }
             if (!evictable) {
-                drmAllocation->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, osContext->getContextId());
-                if (auto parentAllocation = drmAllocation->getParentAllocation()) {
-                    parentAllocation->updateResidencyTaskCount(GraphicsAllocation::objectAlwaysResident, osContext->getContextId());
-                }
+                markAlwaysResident(*drmAllocation, osContext->getContextId());
+            }
+        }
+    }
+
+    if (evictable && this->keepDriverAllocationsResident) {
+        auto memoryManager = this->rootDeviceEnvironment.executionEnvironment.memoryManager.get();
+        for (auto gfxAllocation : gfxAllocations) {
+            if (!memoryManager->isExternalAllocation(gfxAllocation->getAllocationType())) {
+                markAlwaysResident(*gfxAllocation, osContext->getContextId());
             }
         }
     }
@@ -155,10 +192,12 @@ MemoryOperationsStatus DrmMemoryOperationsHandlerBind::makeResidentWithinOsConte
 }
 
 MemoryOperationsStatus DrmMemoryOperationsHandlerBind::evict(Device *device, GraphicsAllocation &gfxAllocation) {
-    auto &engines = device->getAllEngines();
     auto retVal = MemoryOperationsStatus::success;
     gfxAllocation.setLockedMemory(false);
-    for (const auto &engine : engines) {
+    for (const auto &engine : getEnginesForResidency(device)) {
+        if (!isEngineInResidencyScope(engine, *device)) {
+            continue;
+        }
         retVal = this->evictWithinOsContext(engine.osContext, gfxAllocation);
         if (retVal != MemoryOperationsStatus::success) {
             return retVal;
@@ -202,8 +241,10 @@ int DrmMemoryOperationsHandlerBind::evictImpl(OsContext *osContext, GraphicsAllo
 MemoryOperationsStatus DrmMemoryOperationsHandlerBind::isResident(Device *device, GraphicsAllocation &gfxAllocation) {
     std::lock_guard<std::mutex> lock(mutex);
     bool isResident = true;
-    auto &engines = device->getAllEngines();
-    for (const auto &engine : engines) {
+    for (const auto &engine : getEnginesForResidency(device)) {
+        if (!isEngineInResidencyScope(engine, *device)) {
+            continue;
+        }
         isResident &= gfxAllocation.isAlwaysResident(engine.osContext->getContextId());
     }
 
@@ -245,8 +286,8 @@ MemoryOperationsStatus DrmMemoryOperationsHandlerBind::evictUnusedAllocations(bo
     auto allocLock = memoryManager->acquireAllocLock();
 
     for (const auto status : {
-             this->evictUnusedAllocationsImpl(memoryManager->getSysMemAllocs(), waitForCompletion),
-             this->evictUnusedAllocationsImpl(memoryManager->getLocalMemAllocs(this->rootDeviceIndex), waitForCompletion)}) {
+             this->evictUnusedAllocationsImpl(memoryManager->getSysMemAllocs(), waitForCompletion, true),
+             this->evictUnusedAllocationsImpl(memoryManager->getLocalMemAllocs(this->rootDeviceIndex), waitForCompletion, true)}) {
 
         if (status == MemoryOperationsStatus::gpuHangDetectedDuringOperation) {
             return MemoryOperationsStatus::gpuHangDetectedDuringOperation;

@@ -9,6 +9,7 @@
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/libult/linux/drm_mock.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/linux/mock_drm_allocation.h"
 #include "shared/test/common/mocks/linux/mock_drm_memory_manager.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
@@ -283,13 +284,15 @@ TEST_F(DrmMemoryOperationsHandlerBaseTestFlushDummyExec, givenUsmHostPtrFragment
     sharedFragmentHandle.bo = &sharedFragmentBo;
     secondFragmentHandle.bo = &secondFragmentBo;
     MockDrmAllocation firstAllocation(0u, AllocationType::bufferHostMemory, MemoryPool::system4KBPages);
-    firstAllocation.fragmentsStorage.fragmentCount = 2;
-    firstAllocation.fragmentsStorage.fragmentStorageData[0].osHandleStorage = &firstFragmentHandle;
-    firstAllocation.fragmentsStorage.fragmentStorageData[1].osHandleStorage = &sharedFragmentHandle;
+    firstAllocation.fragmentsStorage = std::make_unique<OsHandleStorage>();
+    firstAllocation.fragmentsStorage->fragmentCount = 2;
+    firstAllocation.fragmentsStorage->fragmentStorageData[0].osHandleStorage = &firstFragmentHandle;
+    firstAllocation.fragmentsStorage->fragmentStorageData[1].osHandleStorage = &sharedFragmentHandle;
     MockDrmAllocation secondAllocation(0u, AllocationType::bufferHostMemory, MemoryPool::system4KBPages);
-    secondAllocation.fragmentsStorage.fragmentCount = 2;
-    secondAllocation.fragmentsStorage.fragmentStorageData[0].osHandleStorage = &sharedFragmentHandle;
-    secondAllocation.fragmentsStorage.fragmentStorageData[1].osHandleStorage = &secondFragmentHandle;
+    secondAllocation.fragmentsStorage = std::make_unique<OsHandleStorage>();
+    secondAllocation.fragmentsStorage->fragmentCount = 2;
+    secondAllocation.fragmentsStorage->fragmentStorageData[0].osHandleStorage = &sharedFragmentHandle;
+    secondAllocation.fragmentsStorage->fragmentStorageData[1].osHandleStorage = &secondFragmentHandle;
     drmMemoryOperationsHandler->residency = {drmAllocation, &firstAllocation, &secondAllocation};
 
     EXPECT_EQ(MemoryOperationsStatus::success, drmMemoryOperationsHandler->flushDummyExec(device.get(), ArrayRef<GraphicsAllocation *>(&allocationPtr, 1)));
@@ -301,8 +304,8 @@ TEST_F(DrmMemoryOperationsHandlerBaseTestFlushDummyExec, givenUsmHostPtrFragment
     }
 
     drmMemoryOperationsHandler->residency.clear();
-    firstAllocation.fragmentsStorage.fragmentCount = 0;
-    secondAllocation.fragmentsStorage.fragmentCount = 0;
+    firstAllocation.fragmentsStorage->fragmentCount = 0;
+    secondAllocation.fragmentsStorage->fragmentCount = 0;
 }
 
 HWTEST2_F(DrmMemoryOperationsHandlerBaseTestFlushDummyExec, givenDirectSubmissionLightWhenFreeGraphicsMemoryThenStopDirectSubmission, IsXeLpg) {

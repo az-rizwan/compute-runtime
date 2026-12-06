@@ -532,7 +532,7 @@ TEST_F(BindlessHeapsHelperTests, givenBindlessHeapHelperWhenCreatedThenAllocateA
     EXPECT_EQ(0u, bindlessHeapHelper->allocatePoolIndex);
     EXPECT_EQ(0u, bindlessHeapHelper->releasePoolIndex);
 
-    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](auto it) { return it == false; }));
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == false; }));
 }
 
 TEST_F(BindlessHeapsHelperTests, givenFreeSlotsExceedingThresholdInResuePoolWhenNewSlotsAllocatedThenSlotsAreAllocatedFromReusePool) {
@@ -563,7 +563,7 @@ TEST_F(BindlessHeapsHelperTests, givenFreeSlotsExceedingThresholdInResuePoolWhen
     EXPECT_EQ(0u, bindlessHeapHelper->allocatePoolIndex);
     EXPECT_EQ(1u, bindlessHeapHelper->releasePoolIndex);
 
-    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](auto it) { return it == true; }));
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == true; }));
 }
 
 TEST_F(BindlessHeapsHelperTests, givenReusePoolExhaustedWhenNewSlotsAllocatedThenSlotsAreNotResuedAndStateCacheDirtyFlagsAreNotSet) {
@@ -612,7 +612,7 @@ TEST_F(BindlessHeapsHelperTests, givenReusePoolExhaustedWhenNewSlotsAllocatedThe
 
     EXPECT_FALSE(bindlessHeapHelper->allocateFromReusePool);
 
-    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](auto it) { return it == false; }));
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == false; }));
 
     EXPECT_EQ(bindlessHeapHelper->surfaceStateInHeapVectorReuse[allocatePoolIndex][0].size(), 0u);
     EXPECT_EQ(bindlessHeapHelper->surfaceStateInHeapVectorReuse[allocatePoolIndex][1].size(), 0u);
@@ -690,7 +690,7 @@ TEST_F(BindlessHeapsHelperTests, givenReleasedSlotsToSecondPoolWhenThresholdReac
 
     EXPECT_EQ(0u, bindlessHeapHelper->allocatePoolIndex);
     EXPECT_EQ(1u, bindlessHeapHelper->releasePoolIndex);
-    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](auto it) { return it == true; }));
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == true; }));
     EXPECT_TRUE(bindlessHeapHelper->allocateFromReusePool);
 
     allocatePoolIndex = bindlessHeapHelper->allocatePoolIndex;
@@ -741,9 +741,108 @@ TEST_F(BindlessHeapsHelperTests, givenFreeSlotsInReusePoolForONeSizeWhenAllocati
     EXPECT_EQ(bindlessHeapHelper->surfaceStateInHeapVectorReuse[allocatePoolIndex][1].size(), 0u);
 }
 
-TEST_F(BindlessHeapsHelperTests, givenBindlessHelperWhenGettingAndClearingDirtyStateForContextThenCorrectFlagIsReturnedAndCleared) {
+TEST_F(BindlessHeapsHelperTests, givenSlotsAllocatedFromReusePoolWhenContextsInvalidatedStateCacheAndNextSlotIsReusedThenStateCacheIsDirtyAgainForAllContexts) {
     auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
-    bindlessHeapHelper->stateCacheDirtyForContext.resize(4);
+    bindlessHeapHelper->reuseSlotCountThreshold = 4;
+
+    size_t size = bindlessHeapHelper->surfaceStateSize;
+
+    SurfaceStateInHeapInfo ssInHeapInfos[5];
+    for (auto &ssInHeapInfo : ssInHeapInfos) {
+        ssInHeapInfo = bindlessHeapHelper->allocateSSInHeap(size, nullptr, BindlessHeapsHelper::BindlesHeapType::globalSsh);
+    }
+    for (auto &ssInHeapInfo : ssInHeapInfos) {
+        bindlessHeapHelper->releaseSSToReusePool(ssInHeapInfo);
+    }
+
+    auto firstReusedSlot = bindlessHeapHelper->allocateSSInHeap(size, nullptr, BindlessHeapsHelper::BindlesHeapType::globalSsh);
+    EXPECT_TRUE(bindlessHeapHelper->allocateFromReusePool);
+    EXPECT_EQ(ssInHeapInfos[4].ssPtr, firstReusedSlot.ssPtr);
+    EXPECT_FALSE(ssInHeapInfos[4].reusedFromPool);
+    EXPECT_TRUE(firstReusedSlot.reusedFromPool);
+
+    ASSERT_FALSE(bindlessHeapHelper->stateCacheDirtyForContext.empty());
+    std::fill(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), false);
+
+    auto secondReusedSlot = bindlessHeapHelper->allocateSSInHeap(size, nullptr, BindlessHeapsHelper::BindlesHeapType::globalSsh);
+    EXPECT_TRUE(bindlessHeapHelper->allocateFromReusePool);
+    EXPECT_EQ(ssInHeapInfos[3].ssPtr, secondReusedSlot.ssPtr);
+
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == true; }));
+}
+
+TEST_F(BindlessHeapsHelperTests, givenThresholdReachedWhenAllocatingSizeWithoutReusableSlotsThenNewSlotIsAllocatedAndStateCacheIsNotDirty) {
+    auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
+    bindlessHeapHelper->reuseSlotCountThreshold = 4;
+
+    size_t size = bindlessHeapHelper->surfaceStateSize;
+
+    SurfaceStateInHeapInfo ssInHeapInfos[5];
+    for (auto &ssInHeapInfo : ssInHeapInfos) {
+        ssInHeapInfo = bindlessHeapHelper->allocateSSInHeap(size, nullptr, BindlessHeapsHelper::BindlesHeapType::globalSsh);
+    }
+    for (auto &ssInHeapInfo : ssInHeapInfos) {
+        bindlessHeapHelper->releaseSSToReusePool(ssInHeapInfo);
+    }
+
+    auto imageSlot = bindlessHeapHelper->allocateSSInHeap(NEO::BindlessImageSlot::max * size, nullptr, BindlessHeapsHelper::BindlesHeapType::globalSsh);
+    EXPECT_NE(nullptr, imageSlot.ssPtr);
+    EXPECT_FALSE(imageSlot.reusedFromPool);
+    EXPECT_TRUE(bindlessHeapHelper->allocateFromReusePool);
+
+    ASSERT_FALSE(bindlessHeapHelper->stateCacheDirtyForContext.empty());
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &it) { return it == false; }));
+}
+
+TEST_F(BindlessHeapsHelperTests, givenBindlessHelperWhenMarkingStateDirtyForAllContextsThenEveryContextIsDirty) {
+    auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
+    bindlessHeapHelper->stateCacheDirtyForContext = std::vector<std::atomic<bool>>(4);
+
+    bindlessHeapHelper->markStateDirtyForAllContexts();
+
+    for (uint32_t contextId = 0; contextId < 4; contextId++) {
+        EXPECT_TRUE(bindlessHeapHelper->getStateDirtyForContext(contextId));
+    }
+}
+
+TEST_F(BindlessHeapsHelperTests, givenSlotReusedFromPoolWhenMarkingStateDirtyAfterItsWriteThenContextsAreDirtyOnlyAfterFirstWrite) {
+    auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
+    bindlessHeapHelper->stateCacheDirtyForContext = std::vector<std::atomic<bool>>(4);
+
+    SurfaceStateInHeapInfo surfaceStateInfo{};
+    surfaceStateInfo.reusedFromPool = true;
+
+    bindlessHeapHelper->markStateDirtyAfterReusedSlotWrite(surfaceStateInfo);
+    EXPECT_FALSE(surfaceStateInfo.reusedFromPool);
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &dirty) { return dirty.load(); }));
+
+    std::fill(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), false);
+    bindlessHeapHelper->markStateDirtyAfterReusedSlotWrite(surfaceStateInfo);
+    EXPECT_TRUE(std::none_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &dirty) { return dirty.load(); }));
+}
+
+TEST_F(BindlessHeapsHelperTests, givenAllocationWithSlotReusedFromPoolWhenMarkingStateDirtyAfterItsWriteThenContextsAreDirtyOnlyAfterFirstWrite) {
+    auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
+    bindlessHeapHelper->stateCacheDirtyForContext = std::vector<std::atomic<bool>>(4);
+
+    MockGraphicsAllocation allocation;
+    SurfaceStateInHeapInfo surfaceStateInfo{};
+    surfaceStateInfo.reusedFromPool = true;
+    allocation.setBindlessInfo(surfaceStateInfo);
+
+    bindlessHeapHelper->markStateDirtyAfterReusedSlotWrite(allocation);
+    EXPECT_FALSE(allocation.getBindlessInfo().reusedFromPool);
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &dirty) { return dirty.load(); }));
+
+    std::fill(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), false);
+    bindlessHeapHelper->markStateDirtyAfterReusedSlotWrite(allocation);
+    EXPECT_TRUE(std::none_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &dirty) { return dirty.load(); }));
+}
+
+TEST_F(BindlessHeapsHelperTests, givenBindlessHelperWhenGettingClearingAndMarkingDirtyStateForContextsThenFlagsAreUpdatedWithoutOwnership) {
+    auto bindlessHeapHelper = std::make_unique<MockBindlesHeapsHelper>(getDevice(), false);
+    bindlessHeapHelper->stateCacheDirtyForContext = std::vector<std::atomic<bool>>(4);
+    auto ownershipTaken = bindlessHeapHelper->obtainUniqueOwnershipCalled.load();
 
     EXPECT_FALSE(bindlessHeapHelper->getStateDirtyForContext(1));
     bindlessHeapHelper->stateCacheDirtyForContext.at(3) = true;
@@ -751,6 +850,11 @@ TEST_F(BindlessHeapsHelperTests, givenBindlessHelperWhenGettingAndClearingDirtyS
 
     bindlessHeapHelper->clearStateDirtyForContext(3);
     EXPECT_FALSE(bindlessHeapHelper->getStateDirtyForContext(3));
+
+    bindlessHeapHelper->markStateDirtyForAllContexts();
+    EXPECT_TRUE(bindlessHeapHelper->getStateDirtyForContext(1));
+
+    EXPECT_EQ(ownershipTaken, bindlessHeapHelper->obtainUniqueOwnershipCalled.load());
 }
 
 TEST_F(BindlessHeapsHelperTests, givenBindlessHeapHelperWhenHeapsAreCreatedThenSshAllocationsAreResident) {

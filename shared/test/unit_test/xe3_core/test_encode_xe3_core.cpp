@@ -22,6 +22,7 @@
 #include "shared/test/common/helpers/default_hw_info.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
+#include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_release_helper.h"
 #include "shared/test/common/test_macros/header/per_product_test_definitions.h"
 #include "shared/test/common/test_macros/test.h"
@@ -30,7 +31,6 @@
 #include "shared/test/unit_test/mocks/mock_dispatch_kernel_encoder_interface.h"
 
 using namespace NEO;
-HWTEST_EXCLUDE_PRODUCT(XeHPAndLaterEncodeMiFlushDWTest, whenMiFlushDwIsProgrammedThenSetFlushCcsAndLlc, IGFX_XE3_CORE);
 HWTEST_EXCLUDE_PRODUCT(CommandEncoderTests, whenEncodeMemoryPrefetchCalledThenDoNothing, IGFX_XE3_CORE);
 
 using CommandEncoderSbaTestXe3 = Test<DeviceFixture>;
@@ -68,7 +68,7 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenInterfaceDescriptorDataWhenAdjustI
     MockDevice mockDevice;
     uint32_t threadsPerGroup = 1;
     uint32_t threadGroups[] = {walkerCmd.getThreadGroupIdXDimension(), walkerCmd.getThreadGroupIdYDimension(), walkerCmd.getThreadGroupIdZDimension()};
-    EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, mockDevice, *defaultHwInfo, threadGroups, 0, 1, 0, threadsPerGroup, walkerCmd);
+    EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, mockDevice, *defaultHwInfo, threadGroups, 0, 1, 0, threadsPerGroup, false, walkerCmd);
     EXPECT_EQ(2u, iddArg.getBindingTableEntryCount());
     EXPECT_EQ(INTERFACE_DESCRIPTOR_DATA::SAMPLER_COUNT_BETWEEN_1_AND_4_SAMPLERS_USED, iddArg.getSamplerCount());
 }
@@ -83,11 +83,11 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenDebugVariableSetwhenProgramingStat
     constexpr uint64_t gpuVa = 0x100000;
     constexpr size_t numCachelines = 3;
 
-    const GraphicsAllocation allocation(0, 1u /*num gmms*/, AllocationType::buffer, nullptr, gpuVa, 0, 4096, MemoryPool::localMemory, MemoryManager::maxOsContextCount);
+    const MockGraphicsAllocation allocation(mockExecutionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), AllocationType::buffer, nullptr, gpuVa, 4096, MemoryPool::localMemory);
 
     auto rootDeviceEnv = mockExecutionEnvironment.rootDeviceEnvironments[0].get();
     auto usage = CacheSettingsHelper::getGmmUsageType(allocation.getAllocationType(), false, rootDeviceEnv->getProductHelper(), *rootDeviceEnv->getHardwareInfo());
-    uint32_t mocs = rootDeviceEnv->getGmmHelper()->getMOCS(usage);
+    uint32_t mocs = rootDeviceEnv->getGmmHelper()->getMOCS(*allocation.getDefaultGmm(), usage);
 
     static constexpr std::array<uint32_t, 7> expectedSizes = {{
         MemoryConstants::cacheLineSize - 1,
@@ -146,8 +146,7 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenIsaAllocationWhenProgrammingPrefet
         memset(buffer, 0, sizeof(STATE_PREFETCH));
         LinearStream linearStream(buffer, sizeof(buffer));
 
-        const GraphicsAllocation allocation(0, 1u /*num gmms*/, isaType, nullptr,
-                                            1234, 0, 4096, MemoryPool::localMemory, MemoryManager::maxOsContextCount);
+        const MockGraphicsAllocation allocation(mockExecutionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), isaType, nullptr, 1234, 4096, MemoryPool::localMemory);
 
         EncodeMemoryPrefetch<FamilyType>::programMemoryPrefetch(linearStream, allocation, 123, 0, *mockExecutionEnvironment.rootDeviceEnvironments[0]);
         EXPECT_EQ(sizeof(STATE_PREFETCH), linearStream.getUsed());
@@ -169,8 +168,7 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenDebugFlagSetWhenProgramPrefetchCal
         memset(buffer, 0, sizeof(STATE_PREFETCH));
         LinearStream linearStream(buffer, sizeof(buffer));
 
-        const GraphicsAllocation allocation(0, 1u /*num gmms*/, isaType,
-                                            nullptr, 1234, 0, 4096, MemoryPool::localMemory, MemoryManager::maxOsContextCount);
+        const MockGraphicsAllocation allocation(mockExecutionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), isaType, nullptr, 1234, 4096, MemoryPool::localMemory);
 
         debugManager.flags.EnableMemoryPrefetch.set(0);
         EXPECT_EQ(0u, EncodeMemoryPrefetch<FamilyType>::getSizeForMemoryPrefetch(100, *mockExecutionEnvironment.rootDeviceEnvironments[0]));
@@ -192,8 +190,7 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenDebugFlagSetWhenProgrammingPrefetc
     DebugManagerStateRestore restore;
     debugManager.flags.ForceCsStallForStatePrefetch.set(1);
 
-    const GraphicsAllocation allocation(0, 1u /*num gmms*/, AllocationType::buffer,
-                                        nullptr, 1234, 0, 4096, MemoryPool::localMemory, MemoryManager::maxOsContextCount);
+    const MockGraphicsAllocation allocation(mockExecutionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), AllocationType::buffer, nullptr, 1234, 4096, MemoryPool::localMemory);
     uint8_t buffer[sizeof(STATE_PREFETCH)] = {};
 
     LinearStream linearStream(buffer, sizeof(buffer));
@@ -215,7 +212,7 @@ XE3_CORETEST_F(CommandEncodeXe3CoreTest, givenOffsetWhenProgrammingStatePrefetch
     constexpr uint64_t gpuVa = 0x100000;
     constexpr uint32_t gpuVaOffset = 0x10000;
 
-    const GraphicsAllocation allocation(0, 1u /*num gmms*/, AllocationType::buffer, nullptr, gpuVa, 0, 4096, MemoryPool::localMemory, MemoryManager::maxOsContextCount);
+    const MockGraphicsAllocation allocation(mockExecutionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), AllocationType::buffer, nullptr, gpuVa, 4096, MemoryPool::localMemory);
 
     memset(buffer, 0, sizeof(buffer));
     LinearStream linearStream(buffer, sizeof(buffer));
@@ -562,7 +559,7 @@ XE3_CORETEST_F(Xe3SbaTest, givenSpecificProductFamilyWhenAppendingSbaThenProgram
 
     StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
 
-    EXPECT_EQ(2, sbaCmd.getL1CacheControlCachePolicy());
+    EXPECT_EQ(2, sbaCmd.getL1CacheControl());
 }
 
 XE3_CORETEST_F(Xe3SbaTest, givenL1CachingOverrideWhenStateBaseAddressIsProgrammedThenItMatchesTheOverrideValue) {
@@ -576,11 +573,11 @@ XE3_CORETEST_F(Xe3SbaTest, givenL1CachingOverrideWhenStateBaseAddressIsProgramme
 
     StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
 
-    EXPECT_EQ(0u, sbaCmd.getL1CacheControlCachePolicy());
+    EXPECT_EQ(0u, sbaCmd.getL1CacheControl());
 
     debugManager.flags.ForceStatelessL1CachingPolicy.set(1u);
 
     StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
 
-    EXPECT_EQ(1u, sbaCmd.getL1CacheControlCachePolicy());
+    EXPECT_EQ(1u, sbaCmd.getL1CacheControl());
 }

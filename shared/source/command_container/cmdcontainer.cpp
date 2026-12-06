@@ -15,7 +15,6 @@
 #include "shared/source/execution_environment/execution_environment.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/api_specific_config.h"
-#include "shared/source/helpers/basic_math.h"
 #include "shared/source/helpers/bindless_heaps_helper.h"
 #include "shared/source/helpers/debug_helpers.h"
 #include "shared/source/helpers/gfx_core_helper.h"
@@ -207,7 +206,7 @@ CommandContainer::ErrorCode CommandContainer::initialize(Device *device, Allocat
 }
 
 void CommandContainer::addToResidencyContainer(GraphicsAllocation *alloc) {
-    if (alloc == nullptr) {
+    if (alloc == nullptr || alloc->isUserManagedResidency()) {
         return;
     }
     if (alloc->getResidencyContainerStamp() == this->residencyContainerStamp) {
@@ -280,6 +279,8 @@ void CommandContainer::reset() {
     getDeallocationContainer().clear();
     sshAllocations.clear();
 
+    numAppendedCommands = 0;
+
     auto defaultCmdBuffersCnt = 1u + this->useSecondaryCommandStream;
 
     this->handleCmdBufferAllocations(defaultCmdBuffersCnt);
@@ -319,7 +320,9 @@ void CommandContainer::reset() {
 size_t CommandContainer::getAlignedCmdBufferSize() const {
     auto finalTotalCommandBufferSize = CommandContainer::totalCmdBufferSize;
     if (this->estimatedNumberOfCommands > 0) {
-        finalTotalCommandBufferSize = static_cast<size_t>(Math::nextPowerOfTwo(this->estimatedNumberOfCommands * estimatedCmdBufferSizePerCommand + cmdBufferReservedSize));
+        // when chaining, size the next buffer only for the commands that are still expected
+        const size_t remainingCommands = (this->numAppendedCommands < this->estimatedNumberOfCommands) ? (this->estimatedNumberOfCommands - this->numAppendedCommands) : 1u;
+        finalTotalCommandBufferSize = remainingCommands * estimatedCmdBufferSizePerCommand + cmdBufferReservedSize;
     }
     if (debugManager.flags.OverrideCmdListCmdBufferSizeInKb.get() > 0) {
         finalTotalCommandBufferSize = static_cast<size_t>(debugManager.flags.OverrideCmdListCmdBufferSizeInKb.get()) * MemoryConstants::kiloByte + cmdBufferReservedSize;
@@ -411,7 +414,7 @@ void CommandContainer::createAndAssignNewHeap(HeapType heapType, size_t size) {
 
 void CommandContainer::handleCmdBufferAllocations(size_t startIndex) {
     if (immediateReusableAllocationList != nullptr && !immediateReusableAllocationList->peekIsEmpty() && reusableAllocationList != nullptr) {
-        reusableAllocationList->splice(*immediateReusableAllocationList->detachNodes());
+        reusableAllocationList->spliceFrom(*immediateReusableAllocationList);
     }
     auto &poolAllocator = this->device->getCommandBufferPoolAllocator();
     for (size_t i = startIndex; i < cmdBufferAllocations.size(); i++) {
@@ -424,7 +427,7 @@ void CommandContainer::handleCmdBufferAllocations(size_t startIndex) {
             if (isHandleFenceCompletionRequired) {
                 this->device->getMemoryManager()->handleFenceCompletion(cmdBufferAllocation);
             }
-            reusableAllocationList->pushFrontOne(*cmdBufferAllocation);
+            reusableAllocationList->pushTailOne(*cmdBufferAllocation);
         } else {
             this->device->getMemoryManager()->freeGraphicsMemory(cmdBufferAllocation);
         }
@@ -727,7 +730,9 @@ void CommandContainer::storeAllocationAndFlushTagUpdate(GraphicsAllocation *allo
             poolAllocator.isPoolBuffer(allocation->getParentAllocation())) {
             DEBUG_BREAK_IF(!allocation->isView());
             std::erase(residencyContainer, allocation);
-            poolAllocator.free(allocation);
+            EngineCompletionSnapshot snapshot;
+            this->device->getMemoryManager()->captureEngineCompletionSnapshot(*allocation, snapshot);
+            poolAllocator.free(allocation, snapshot);
         } else {
             this->immediateReusableAllocationList->pushTailOne(*allocation);
         }

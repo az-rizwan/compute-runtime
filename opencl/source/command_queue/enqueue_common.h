@@ -6,6 +6,7 @@
  */
 
 #pragma once
+#include "shared/source/command_container/implicit_scaling.h"
 #include "shared/source/command_stream/command_stream_receiver.h"
 #include "shared/source/command_stream/wait_status.h"
 #include "shared/source/direct_submission/relaxed_ordering_helper.h"
@@ -343,7 +344,17 @@ cl_int CommandQueueHw<GfxFamily>::enqueueHandler(Surface **surfacesForResidency,
                 node->setPacketsUsed(getGpgpuCommandStreamReceiver().getActivePartitions());
             }
 
+            const bool programPartitionOffset = computeCommandStreamReceiver.isMultiTileOperationEnabled() &&
+                                                (computeCommandStreamReceiver.getTimeStampPostSyncWriteOffset() != computeCommandStreamReceiver.getImmWritePostSyncWriteOffset());
+            if (programPartitionOffset) {
+                ImplicitScalingDispatch<GfxFamily>::dispatchOffsetRegister(commandStream, computeCommandStreamReceiver.getTimeStampPostSyncWriteOffset(), isCopyOnly);
+            }
+
             TimestampPacketHelper::nonStallingContextEndNodeSignal<GfxFamily>(commandStream, *node, getGpgpuCommandStreamReceiver().isMultiTileOperationEnabled());
+
+            if (programPartitionOffset) {
+                ImplicitScalingDispatch<GfxFamily>::dispatchOffsetRegister(commandStream, computeCommandStreamReceiver.getImmWritePostSyncWriteOffset(), isCopyOnly);
+            }
         }
 
         if (isFlushWithPostSyncWrite) {
@@ -471,7 +482,9 @@ cl_int CommandQueueHw<GfxFamily>::enqueueHandler(Surface **surfacesForResidency,
             eventBuilder.getEvent()->flushStamp->replaceStampObject(this->flushStamp->getStampReference());
         }
 
-        this->latestSentEnqueueType = enqueueProperties.operation;
+        if (enqueueProperties.operation != EnqueueProperties::Operation::enqueueWithoutSubmission) {
+            this->latestSentEnqueueType = enqueueProperties.operation;
+        }
     }
 
     if (completionStamp.taskCount > CompletionStamp::notReady) {
@@ -617,6 +630,7 @@ BlitProperties CommandQueueHw<GfxFamily>::processDispatchForBlitEnqueue(CommandS
 
     auto blitProperties = ClBlitProperties::constructProperties(blitDirection, blitCommandStreamReceiver,
                                                                 multiDispatchInfo.peekBuiltinOpParams());
+    blitProperties.highPriority = blitCommandStreamReceiver.getOsContext().isHighPriority();
     if (!queueBlocked) {
         eventsRequest.fillCsrDependenciesForTimestampPacketContainer(blitProperties.csrDependencies, blitCommandStreamReceiver,
                                                                      CsrDependencies::DependenciesType::all);
@@ -907,11 +921,6 @@ CompletionStamp CommandQueueHw<GfxFamily>::enqueueNonBlocked(
     ioh = &getIndirectHeap(IndirectHeap::Type::indirectObject, 0u);
 
     auto dcFlush = shouldFlushDC(commandType, printfHandler) || containsImageFromBuffer;
-    if (!device->isFullRangeSvm()) {
-        if (std::any_of(csr.getResidencyAllocations().begin(), csr.getResidencyAllocations().end(), [](const auto allocation) { return allocation->isFlushL3Required(); })) {
-            dcFlush |= true;
-        }
-    }
 
     auto memoryCompressionState = csr.getMemoryCompressionState(auxTranslationRequired);
     bool hasStallingCmds = enqueueProperties.hasStallingCmds || (!relaxedOrderingEnabled && (eventsRequest.numEventsInWaitList > 0 || timestampPacketDependencies.previousEnqueueNodes.peekNodes().size() > 0));

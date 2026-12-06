@@ -21,7 +21,6 @@
 #include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/memory_manager/memory_operations_handler.h"
-#include "shared/source/os_interface/device_factory.h"
 #include "shared/source/utilities/pool_allocators.h"
 
 #include "level_zero/core/source/cmdlist/cmdlist.h"
@@ -39,6 +38,14 @@
 static_assert(sizeof(NEO::InOrderExecEventData) <= ZE_MAX_IPC_HANDLE_SIZE, "InOrderExecEventData is bigger than ZE_MAX_IPC_HANDLE_SIZE");
 
 namespace L0 {
+namespace {
+NEO::GraphicsAllocation *importCbAllocationForIpc(Context &context, Device &device, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation,
+                                                  unsigned int processId, void *reservedHandleData, bool isOpaqueHandle) {
+    NEO::SvmAllocationData importedAllocData(device.getRootDeviceIndex());
+    return context.importMemHandle(device.toHandle(), handle, allocationType, isHostIpcAllocation, processId, 0, reservedHandleData, false, isOpaqueHandle, 0u, importedAllocData).first;
+}
+} // namespace
+
 template Event *Event::create<uint64_t>(EventPool *, const ze_event_desc_t *, Device *, ze_result_t &);
 template Event *Event::create<uint32_t>(EventPool *, const ze_event_desc_t *, Device *, ze_result_t &);
 template Event *Event::create<uint64_t>(const EventDescriptor &, Device *, ze_result_t &);
@@ -119,15 +126,7 @@ ze_result_t EventPool::initialize(DriverHandle *driver, Context *context, uint32
     if (this->isDeviceEventPoolAllocation) {
         this->isHostVisibleEventPoolAllocation = !(isEventPoolDeviceAllocationFlagSet());
 
-        const auto isTimestampPoolingEnabled = [neoDevice]() -> bool {
-            if (NEO::debugManager.flags.EnableTimestampPoolAllocator.get() != -1) {
-                return NEO::debugManager.flags.EnableTimestampPoolAllocator.get();
-            }
-            return NEO::DeviceFactory::isHwModeSelected() &&
-                   neoDevice->getProductHelper().is2MBLocalMemAlignmentEnabled();
-        }();
-
-        if (isTimestampPoolingEnabled &&
+        if (NEO::TimestampPoolTraits::isEnabled(neoDevice->getProductHelper()) &&
             !isIpcPoolFlagSet()) {
             auto sharedTsAlloc = neoDevice->getDeviceTimestampPoolAllocator().allocate(this->eventPoolSize);
             if (sharedTsAlloc) {
@@ -456,9 +455,8 @@ ImportedCbAllocationsForIpc Event::importCbAllocationsForIpcFor2WaySharing(Devic
     const auto hasHostIpcHandle = (importedInOrderExecEventData.hostAllocIpcHandle != 0);
 
     deviceAlloc = NEO::makeUniqueGraphicsAllocation(memoryManager,
-                                                    context->getMemHandlePtr(device.toHandle(), importedInOrderExecEventData.deviceAllocIpcHandle, NEO::DeviceAllocNodeType<true>::getAllocationType(),
-                                                                             !hasHostIpcHandle, importedInOrderExecEventData.exporterProcessId, 0, nullptr, false, useOpaqueHandle, 0u)
-                                                        .first);
+                                                    importCbAllocationForIpc(*context, device, importedInOrderExecEventData.deviceAllocIpcHandle, NEO::DeviceAllocNodeType<true>::getAllocationType(),
+                                                                             !hasHostIpcHandle, importedInOrderExecEventData.exporterProcessId, nullptr, useOpaqueHandle));
 
     if (!deviceAlloc) {
         out.result = ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -470,7 +468,7 @@ ImportedCbAllocationsForIpc Event::importCbAllocationsForIpcFor2WaySharing(Devic
     }
 
     if (hasHostIpcHandle) {
-        out.hostAlloc = context->getMemHandlePtr(device.toHandle(), importedInOrderExecEventData.hostAllocIpcHandle, NEO::DeviceAllocNodeType<false>::getAllocationType(), true, importedInOrderExecEventData.exporterProcessId, 0, nullptr, false, useOpaqueHandle, 0u).first;
+        out.hostAlloc = importCbAllocationForIpc(*context, device, importedInOrderExecEventData.hostAllocIpcHandle, NEO::DeviceAllocNodeType<false>::getAllocationType(), true, importedInOrderExecEventData.exporterProcessId, nullptr, useOpaqueHandle);
 
         if (!out.hostAlloc) {
             out.result = ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
@@ -488,9 +486,9 @@ ImportedCbAllocationsForIpc Event::importCbAllocationsForIpcFor2WaySharing(Devic
     return out;
 }
 
-bool Event::isCbIpcCommunicationUpdateNeeded(uint64_t newCounterDeviceGpuVa) const {
+bool Event::isCbIpcCommunicationUpdateNeeded(uint64_t newCounterDeviceGpuVa, uint64_t newCounterHostGpuVa) const {
     return (inOrderExecHelper.is2WayIpcSharingEnabled() &&
-            (newCounterDeviceGpuVa != inOrderExecHelper.getBaseDeviceAddress()));
+            ((newCounterDeviceGpuVa != inOrderExecHelper.getBaseDeviceAddress()) || (newCounterHostGpuVa != inOrderExecHelper.getBaseHostGpuAddress())));
 }
 
 ze_result_t Event::exportCbAllocationsFor2WayIpcSharing(bool allowEventWithoutAssignedData) {
@@ -526,25 +524,26 @@ ze_result_t Event::exportCbAllocationsFor2WayIpcSharing(bool allowEventWithoutAs
         exportedIpcServerHandles.push_back(handle);
     }
 
-    // make sure that exporter will not attempt to refresh itself
-    inOrderExecHelper.setLatestImported2WayIpcData(handle, deviceOffset, NEO::SysCalls::getProcessId());
+    uint64_t hostHandle = 0;
+    size_t hostOffset = 0;
 
     if (inOrderExecHelper.isHostStorageDuplicated()) {
         auto hostAlloc = inOrderExecHelper.getHostCounterAllocation();
-        if (int retCode = hostAlloc->createInternalHandle(memoryManager, 0, handle, nullptr); retCode != 0) {
+        if (int retCode = hostAlloc->createInternalHandle(memoryManager, 0, hostHandle, nullptr); retCode != 0) {
             return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
         }
         memoryManager->registerIpcExportedAllocation(hostAlloc);
         if (context->isSocketHandleSharingSupported()) {
-            context->registerIpcHandleWithServer(handle);
-            exportedIpcServerHandles.push_back(handle);
+            context->registerIpcHandleWithServer(hostHandle);
+            exportedIpcServerHandles.push_back(hostHandle);
         }
 
-        auto hostOffset = ptrDiff(inOrderExecHelper.getBaseHostCpuAddress(), hostAlloc->getUnderlyingBuffer());
-        inOrderExecHelper.setHostAllocIpcHandle(handle, hostOffset);
-    } else {
-        inOrderExecHelper.setHostAllocIpcHandle(0, 0);
+        hostOffset = ptrDiff(inOrderExecHelper.getBaseHostCpuAddress(), hostAlloc->getUnderlyingBuffer());
     }
+    inOrderExecHelper.setHostAllocIpcHandle(hostHandle, hostOffset);
+
+    // make sure that exporter will not attempt to refresh itself
+    inOrderExecHelper.setLatestImported2WayIpcData(handle, deviceOffset, hostHandle, hostOffset, NEO::SysCalls::getProcessId());
 
     inOrderExecHelper.setHasImportedIpcAllocs(false);
 
@@ -563,7 +562,8 @@ void Event::refreshImported2WayIpcCbData() {
 
     inOrderExecHelper.assignAllocationsFromImport(*device->getNEODevice()->getMemoryManager(), *imported.deviceAlloc, *imported.hostAlloc);
 
-    inOrderExecHelper.setLatestImported2WayIpcData(inOrderExecEventData->deviceAllocIpcHandle, inOrderExecEventData->deviceIpcAllocOffset, inOrderExecEventData->exporterProcessId);
+    inOrderExecHelper.setLatestImported2WayIpcData(inOrderExecEventData->deviceAllocIpcHandle, inOrderExecEventData->deviceIpcAllocOffset, inOrderExecEventData->hostAllocIpcHandle,
+                                                   inOrderExecEventData->hostIpcAllocOffset, inOrderExecEventData->exporterProcessId);
 }
 
 ze_result_t Event::openCounterBasedIpcHandle(const IpcCounterBasedEventData &ipcData, ze_event_handle_t *eventHandle,
@@ -581,7 +581,7 @@ ze_result_t Event::openCounterBasedIpcHandle(const IpcCounterBasedEventData &ipc
     ImportedCbAllocationsForIpc imported;
 
     if (useOpaqueHandle) {
-        // Non-empty reservedHandleData: exporter captured a fallback handle for getMemHandlePtr to
+        // Non-empty reservedHandleData: exporter captured a fallback handle for importMemHandle to
         // retry with if the primary import fails. Only the 2-way path populates it on export.
         static const uint8_t emptyReservedHandleData[sizeof(ipcData.reservedHandleData)] = {0};
         void *reservedHandleData = nullptr;
@@ -590,7 +590,7 @@ ze_result_t Event::openCounterBasedIpcHandle(const IpcCounterBasedEventData &ipc
         }
 
         communicationAlloc = NEO::makeUniqueGraphicsAllocation(memoryManager,
-                                                               context->getMemHandlePtr(device->toHandle(), ipcData.communicationAllocHandle, NEO::InOrderExecEventDataNodeType::getAllocationType(), true, ipcData.processId, 0, reservedHandleData, false, true, 0u).first);
+                                                               importCbAllocationForIpc(*context, *device, ipcData.communicationAllocHandle, NEO::InOrderExecEventDataNodeType::getAllocationType(), true, ipcData.processId, reservedHandleData, true));
 
         if (!communicationAlloc) {
             return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -604,7 +604,7 @@ ze_result_t Event::openCounterBasedIpcHandle(const IpcCounterBasedEventData &ipc
         }
     } else {
         // 1-way path never carries reserved handle data - pass nullptr.
-        imported.deviceAlloc = context->getMemHandlePtr(device->toHandle(), ipcData.oneWayAllocCounterHandle, NEO::DeviceAllocNodeType<true>::getAllocationType(), true, ipcData.processId, 0, nullptr, false, false, 0u).first;
+        imported.deviceAlloc = importCbAllocationForIpc(*context, *device, ipcData.oneWayAllocCounterHandle, NEO::DeviceAllocNodeType<true>::getAllocationType(), true, ipcData.processId, nullptr, false);
 
         if (!imported.deviceAlloc) {
             return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -652,7 +652,8 @@ ze_result_t Event::openCounterBasedIpcHandle(const IpcCounterBasedEventData &ipc
         inOrderExecHelper.assignData(inOrderExecEventData->counterValue, inOrderExecEventData->counterOffset, inOrderExecEventData->devicePartitions, inOrderExecEventData->hostPartitions,
                                      imported.deviceAlloc, imported.hostAlloc, deviceGpuVa, hostGpuVa, hostCpuVa, 0, 0, (imported.deviceAlloc != imported.hostAlloc), true);
 
-        inOrderExecHelper.setLatestImported2WayIpcData(inOrderExecEventData->deviceAllocIpcHandle, inOrderExecEventData->deviceIpcAllocOffset, inOrderExecEventData->exporterProcessId);
+        inOrderExecHelper.setLatestImported2WayIpcData(inOrderExecEventData->deviceAllocIpcHandle, inOrderExecEventData->deviceIpcAllocOffset, inOrderExecEventData->hostAllocIpcHandle,
+                                                       inOrderExecEventData->hostIpcAllocOffset, inOrderExecEventData->exporterProcessId);
     } else {
         auto node = device->getInOrderSharableEventDataAllocator()->getTag();
         node->initialize();
@@ -902,7 +903,7 @@ ze_result_t EventPool::openEventPoolIpcHandle(const ze_ipc_event_pool_handle_t &
                                                                                              false,
                                                                                              nullptr);
 
-    // Primary import failed - retry via the reserved fallback handle (mirrors getMemHandlePtr).
+    // Primary import failed - retry via the reserved fallback handle (mirrors importMemHandle).
     if (alloc == nullptr && reservedHandleData != nullptr) {
         int fallbackFd = memoryManager->getImportHandleFromReservedHandleData(reservedHandleData, rootDeviceIndex);
         if (fallbackFd != -1) {
@@ -913,6 +914,11 @@ ze_result_t EventPool::openEventPoolIpcHandle(const ze_ipc_event_pool_handle_t &
                                                                             eventPool->isHostVisibleEventPoolAllocation,
                                                                             false,
                                                                             nullptr);
+            // Host IPC imports consume the fd; a failed device import leaves it owned by us.
+            if (alloc == nullptr && !eventPool->isHostVisibleEventPoolAllocation) {
+                uint64_t fallbackHandle = static_cast<uint64_t>(fallbackFd);
+                memoryManager->closeInternalHandle(fallbackHandle, 0u, nullptr);
+            }
         }
     }
 
@@ -1107,18 +1113,18 @@ void Event::setIsCompleted() {
     unsetCmdQueue();
 }
 
-void Event::updateInOrderExecState(std::shared_ptr<NEO::InOrderExecInfo> &newInOrderExecInfo, uint64_t signalValue, uint32_t allocationOffset) {
+void Event::updateInOrderExecState(std::shared_ptr<NEO::InOrderExecInfo> &newInOrderExecInfo, uint64_t signalValue, uint32_t allocationOffset, uint32_t hostCounterSlot) {
     resetCompletionStatus();
     clearCleanupTaskCounts();
 
-    const bool ipcExportUpdateNeeded = isCbIpcCommunicationUpdateNeeded(newInOrderExecInfo->getBaseDeviceAddress());
+    const bool ipcExportUpdateNeeded = isCbIpcCommunicationUpdateNeeded(newInOrderExecInfo->getBaseDeviceAddress(), newInOrderExecInfo->getBaseHostGpuAddress(hostCounterSlot));
 
     if (ipcExportUpdateNeeded) {
         unregisterExportedIpcHandles();
         inOrderExecHelper.releaseImportedAllocations(*device->getNEODevice()->getMemoryManager());
     }
 
-    inOrderExecHelper.updateInOrderExecState(newInOrderExecInfo, signalValue, allocationOffset);
+    inOrderExecHelper.updateInOrderExecState(newInOrderExecInfo, signalValue, allocationOffset, hostCounterSlot);
 
     if (ipcExportUpdateNeeded) {
         exportCbAllocationsFor2WayIpcSharing(false);
@@ -1138,19 +1144,18 @@ uint64_t Event::getInOrderIncrementValue(uint32_t partitionCount) const {
 }
 
 void Event::setLatestUsedCmdQueue(CommandQueue *newCmdQ) {
-    this->latestUsedCmdQueue = newCmdQ;
+    this->latestUsedCmdQueue.store(newCmdQ, std::memory_order_release);
 }
 
 void Event::unsetCmdQueue() {
+    auto cmdQueue = this->latestUsedCmdQueue.exchange(nullptr, std::memory_order_acq_rel);
+    if (!cmdQueue) {
+        return;
+    }
+
     for (auto &csr : csrs) {
-        csr->unregisterClient(latestUsedCmdQueue);
+        csr->unregisterClient(cmdQueue);
     }
-
-    if (latestUsedCmdQueue) {
-        latestUsedCmdQueue->setCsrClientRegistered(false);
-    }
-
-    latestUsedCmdQueue = nullptr;
 }
 
 void Event::setReferenceTs(uint64_t currentCpuTimeStamp) {

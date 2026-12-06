@@ -39,7 +39,6 @@
 #include "aubstream/stepping_values.h"
 #include "clos_matchers.h"
 #include "gtest/gtest.h"
-#include "leo_matchers.h"
 #include "ocl_igc_shared/indirect_access_detection/version.h"
 #include "test_traits_common.h"
 
@@ -471,6 +470,25 @@ HWTEST2_F(ProductHelperTest, givenProductHelperWhenGetCpuCopyThresholdThenReturn
     EXPECT_EQ(0u, productHelper->getCpuCopyThreshold(TransferType::sharedUsmToSharedUsm));
 }
 
+HWTEST2_F(ProductHelperTest, givenProductHelperWhenGetCpuCopyThresholdForNonStagedHostPtrThenReturnDefaultThresholds, IsNotCRI) {
+    constexpr TransferType transferTypes[] = {
+        TransferType::unknown,
+        TransferType::deviceUsmToDeviceUsm,
+        TransferType::deviceUsmToHostUsm,
+        TransferType::deviceUsmToHostNonUsm,
+        TransferType::hostUsmToDeviceUsm,
+        TransferType::hostUsmToHostUsm,
+        TransferType::hostUsmToHostNonUsm,
+        TransferType::hostNonUsmToDeviceUsm,
+        TransferType::hostNonUsmToHostUsm,
+        TransferType::hostNonUsmToHostNonUsm,
+        TransferType::sharedUsmToSharedUsm};
+
+    for (auto transferType : transferTypes) {
+        EXPECT_EQ(productHelper->getCpuCopyThreshold(transferType), productHelper->getCpuCopyThresholdForNonStagedHostPtr(transferType));
+    }
+}
+
 HWTEST2_F(ProductHelperTest, givenProductHelperWhenAskedIfDisableScratchPagesIsSupportedForDebuggerThenReturnTrue, IsNotDG2) {
     EXPECT_TRUE(productHelper->isDisableScratchPagesRequiredForDebugger());
 }
@@ -516,7 +534,11 @@ HWTEST2_F(ProductHelperTest, givenProductHelperAndForceTlbFlushNotSetWhenAskedIf
 }
 
 HWTEST2_F(ProductHelperTest, givenProductHelperWhenAskedGetSharedSystemPatIndexThenReturnDefaultValue, IsPVC) {
-    EXPECT_EQ(0ull, productHelper->getSharedSystemPatIndex());
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(-1);
+    EXPECT_EQ(CommonConstants::unsupportedPatIndex, productHelper->getSharedSystemPatIndex());
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
+    EXPECT_EQ(CommonConstants::unvalidatedPatIndex, productHelper->getSharedSystemPatIndex());
 }
 
 HWTEST2_F(ProductHelperTest, givenProductHelperWhenAskedUseSharedSystemUsmThenReturnDefaultValue, IsPVC) {
@@ -577,10 +599,10 @@ HWTEST_F(ProductHelperTest, givenNotLockableAllocationWhenGettingIsBlitCopyRequi
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    MockGmm mockGmm(gmmHelper, nullptr, 100, 100, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements);
-    auto *mockGmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(mockGmm.resourceParamsData.data());
+    auto mockGmm = std::make_unique<MockGmm>(gmmHelper, nullptr, 100, 100, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements);
+    auto *mockGmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(mockGmm->resourceParamsData.data());
     mockGmmResourceParams->Flags.Info.NotLockable = true;
-    graphicsAllocation.setDefaultGmm(&mockGmm);
+    graphicsAllocation.setDefaultGmm(std::move(mockGmm));
 
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
 
@@ -602,7 +624,7 @@ HWTEST_F(ProductHelperTest, givenNotLockableAllocationWhenGettingIsBlitCopyRequi
     EXPECT_FALSE(productHelper->isBlitCopyRequiredForLocalMemory(rootDeviceEnvironment, graphicsAllocation));
 }
 
-HWTEST_F(ProductHelperTest, givenSamplerStateWhenAdjustSamplerStateThenNothingIsChanged) {
+HWTEST2_F(ProductHelperTest, givenSamplerStateWhenAdjustSamplerStateThenNothingIsChanged, HasSamplerState) {
     using SAMPLER_STATE = typename FamilyType::SAMPLER_STATE;
 
     auto state = FamilyType::cmdInitSamplerState;
@@ -1131,6 +1153,30 @@ HWTEST_F(ProductHelperTest, givenOverrideBcsWriteSplitDebugFlagWhenAskingIfWrite
     EXPECT_TRUE(productHelper->isWriteSplitRequired(true));
 }
 
+HWTEST_F(ProductHelperTest, givenProductHelperWhenAskingForCopyOffloadWriteEngineSupportThenReturnValueBasedOnDebugFlag) {
+    DebugManagerStateRestore restorer;
+
+    EXPECT_FALSE(productHelper->isCopyOffloadWriteEngineSupported());
+
+    debugManager.flags.CopyOffloadWriteEngine.set(0);
+    EXPECT_FALSE(productHelper->isCopyOffloadWriteEngineSupported());
+
+    debugManager.flags.CopyOffloadWriteEngine.set(1);
+    EXPECT_TRUE(productHelper->isCopyOffloadWriteEngineSupported());
+}
+
+HWTEST2_F(ProductHelperTest, givenProductHelperWhenAskingForDedicatedHighPriorityCopyEngineSupportThenReturnTrueByDefaultAndRespectDebugFlag, IsNotCRI) {
+    DebugManagerStateRestore restorer;
+
+    EXPECT_TRUE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
+
+    debugManager.flags.SkipHpBcsInitialization.set(0);
+    EXPECT_TRUE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
+
+    debugManager.flags.SkipHpBcsInitialization.set(1);
+    EXPECT_FALSE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
+}
+
 HWTEST_F(ProductHelperTest, givenProductHelperWhenCheckingIfWalkerPreemptionFallbackIsRequiredThenFalseReturned) {
     for (auto preemptionMode : {PreemptionMode::Disabled, PreemptionMode::MidBatch, PreemptionMode::ThreadGroup, PreemptionMode::MidThread}) {
         for (bool hostWaitablePostSync : {true, false}) {
@@ -1219,6 +1265,11 @@ HWTEST2_F(ProductHelperTest, givenProductHelperBeforeXe2WhenOverrideDirectSubmis
     EXPECT_EQ(5000ull, timeoutUs);
 }
 
+TEST(ProductHelperDefaultTest, givenDefaultProductHelperWhenCheckingLowPriorityContextGroupSupportThenTrueIsReturned) {
+    auto productHelper = ProductHelperHw<IGFX_UNKNOWN>::create();
+    EXPECT_TRUE(productHelper->isLowPriorityContextGroupSupported());
+}
+
 HWTEST_F(ProductHelperTest, givenProductHelperWhenGettingIsPrimaryContextsAggregationSupportedThenReturnCorrectValue) {
     EXPECT_FALSE(productHelper->isPrimaryContextsAggregationSupported());
 }
@@ -1237,18 +1288,6 @@ HWTEST_F(ProductHelperTest, givenProductHelperWhenAskingForRegularCmdListDualStr
 
     debugManager.flags.OverrideDualStreamCopyOffloadForRegularSupport.set(1);
     EXPECT_TRUE(productHelper->isDualStreamCopyOffloadForRegularCmdListSupported());
-}
-
-HWTEST_F(ProductHelperTest, givenProductHelperWhenAskingForGraphPatchPreambleBarrierSupportThenReturnValueBasedOnDebugFlagAndQwordInOrderCounterSupport) {
-    DebugManagerStateRestore restorer;
-
-    EXPECT_FALSE(productHelper->isGraphPatchPreambleBarrierSupported());
-
-    debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(0);
-    EXPECT_FALSE(productHelper->isGraphPatchPreambleBarrierSupported());
-
-    debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(1);
-    EXPECT_EQ(FamilyType::isQwordInOrderCounter, productHelper->isGraphPatchPreambleBarrierSupported());
 }
 
 HWTEST_F(ProductHelperTest, givenProductHelperWhenCallingUseAdditionalBlitPropertiesWithBlitPropertiesThenFalseReturned) {
@@ -1284,8 +1323,8 @@ HWTEST2_F(ProductHelperTest, givenProductHelperWhenGettingMinMiddleSizeForBuilti
     EXPECT_EQ(std::numeric_limits<size_t>::max(), productHelper->getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess());
 }
 
-HWTEST_F(ProductHelperTest, givenProductHelperWhenAskingShouldRegisterEnqueuedWalkerWithProfilingThenFalseReturned) {
-    EXPECT_FALSE(productHelper->shouldRegisterEnqueuedWalkerWithProfiling());
+HWTEST2_F(ProductHelperTest, givenProductHelperWhenGettingMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSizeThenMaxSizeIsReturned, IsNotCRI) {
+    EXPECT_EQ(std::numeric_limits<size_t>::max(), productHelper->getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize());
 }
 
 HWTEST_F(ProductHelperTest, givenProductHelperWhenAskedIsDeviceCapsReaderSupportedThenReturnFalse) {
@@ -1322,10 +1361,6 @@ HWTEST2_F(ProductHelperTest, givenPatIndexWhenCheckIsCoherentAllocationThenRetur
     }
 }
 
-HWTEST2_F(ProductHelperTest, givenProductHelperWhenAskingIsLEOSupportedThenFalseReturned, IsNotLeoSupported) {
-    EXPECT_FALSE(productHelper->isLEOSupported());
-}
-
 HWTEST_F(ProductHelperTest, givenDefaultSettingsWhenAskingIsPostSyncRequiredForAllWalkersThenFalseReturned) {
     EXPECT_FALSE(productHelper->isPostSyncRequiredForAllWalkers());
 }
@@ -1334,10 +1369,6 @@ HWTEST2_F(ProductHelperTest, givenIsaSizeExceedingDefaultLimitWhenGettingIsaPref
     constexpr uint32_t isaSize = 4 * MemoryConstants::kiloByte;
 
     EXPECT_EQ(static_cast<uint32_t>(MemoryConstants::kiloByte), productHelper->getIsaPrefetchSize(isaSize));
-}
-
-HWTEST_F(ProductHelperTest, givenProductHelperWhenAskingIfDirectSubmissionContextGroupIdleDetectionIsEnabledThenTrueReturned) {
-    EXPECT_TRUE(productHelper->isDirectSubmissionContextGroupIdleDetectionEnabled());
 }
 
 HWTEST_F(ProductHelperTest, givenIsaSizeSmallerThanDefaultLimitWhenGettingIsaPrefetchSizeThenIsaSizeIsReturned) {

@@ -94,19 +94,15 @@ ze_result_t KernelImmutableData::initialize(NEO::KernelInfo *kernelInfo, Device 
         crossThreadDataArrayRef = ArrayRef<uint8_t>(this->crossThreadDataTemplate.get(), crossThreadDataSize);
     }
 
+    const auto &gfxCoreHelper = device->getNEODevice()->getGfxCoreHelper();
+    const auto surfaceStateSize = gfxCoreHelper.getRenderSurfaceStateSize(device->getNEODevice()->getRootDeviceEnvironment());
+    this->surfaceStateHeapSize = static_cast<uint32_t>(kernelInfo->getSurfaceStateHeapSize(surfaceStateSize));
+
     if (kernelInfo->heapInfo.surfaceStateHeapSize != 0) {
-        this->surfaceStateHeapSize = kernelInfo->heapInfo.surfaceStateHeapSize;
         surfaceStateHeapTemplate = std::make_unique_for_overwrite<uint8_t[]>(surfaceStateHeapSize);
         memcpy_s(surfaceStateHeapTemplate.get(), surfaceStateHeapSize,
                  kernelInfo->heapInfo.pSsh, surfaceStateHeapSize);
     } else if (NEO::KernelDescriptor::isBindlessAddressingKernel(kernelInfo->kernelDescriptor)) {
-        auto &gfxCoreHelper = device->getNEODevice()->getGfxCoreHelper();
-        auto surfaceStateSize = static_cast<uint32_t>(gfxCoreHelper.getRenderSurfaceStateSize(device->getNEODevice()->getRootDeviceEnvironment()));
-
-        this->surfaceStateHeapSize = (kernelInfo->kernelDescriptor.kernelAttributes.numArgsStateful +
-                                      kernelInfo->kernelDescriptor.kernelAttributes.numBindlessImages) *
-                                     surfaceStateSize;
-
         DEBUG_BREAK_IF(kernelInfo->kernelDescriptor.kernelAttributes.numArgsStateful != kernelInfo->kernelDescriptor.getBindlessOffsetToSurfaceState().size());
         surfaceStateHeapTemplate = std::make_unique<uint8_t[]>(surfaceStateHeapSize);
     }
@@ -376,7 +372,7 @@ ze_result_t KernelImp::getAllocationProperties(uint32_t *pCount, ze_kernel_alloc
             pAllocationProperties[allocIndex].base = residencyContainer[i]->getGpuAddress();
             if (auto svmAlloc = svmAllocsManager->getSVMAlloc(reinterpret_cast<const void *>(residencyContainer[i]->getGpuAddress()))) {
                 pAllocationProperties[allocIndex].size = svmAlloc->size;
-                pAllocationProperties[allocIndex].type = Context::parseUSMType(svmAlloc->memoryType);
+                pAllocationProperties[allocIndex].type = Context::parseUSMType(*svmAlloc);
             } else {
                 pAllocationProperties[allocIndex].size = residencyContainer[i]->getUnderlyingBufferSize();
                 pAllocationProperties[allocIndex].type = ZE_MEMORY_TYPE_UNKNOWN;
@@ -1032,6 +1028,39 @@ ze_result_t KernelImp::setArgSampler(uint32_t argIndex, size_t argSize, const vo
     NEO::patchNonPointer<uint32_t, uint32_t>(getCrossThreadDataSpan(), arg.metadataPayload.samplerNormalizedCoords, samplerDesc.isNormalized ? static_cast<uint32_t>(SamplerPatchValues::normalizedCoordsTrue) : static_cast<uint32_t>(SamplerPatchValues::normalizedCoordsFalse));
 
     return ZE_RESULT_SUCCESS;
+}
+
+auto KernelImp::getArgumentValue(uint32_t argIndex, std::vector<uint8_t> &immediateValueBuffer) const -> KernelArgumentValue {
+    const auto &arg = getImmutableData()->getDescriptor().payloadMappings.explicitArgs[argIndex];
+    switch (arg.type) {
+    case NEO::ArgDescriptor::argTPointer:
+        if (arg.getTraits().getAddressQualifier() == NEO::KernelArgMetadata::AddrLocal) {
+            return {nullptr, privateState.slmArgSizes[argIndex]};
+        }
+        return {&privateState.kernelArgInfos[argIndex].value, sizeof(void *)};
+    case NEO::ArgDescriptor::argTValue: {
+        const auto &elements = arg.as<NEO::ArgDescValue>().elements;
+        const size_t argSize = arg.getTraits().argByValSize;
+        if (elements.empty()) {
+            return {nullptr, argSize};
+        }
+        const auto firstElementOffset = elements[0].offset;
+        const bool isContiguousInCrossThreadData = std::all_of(elements.begin(), elements.end(), [firstElementOffset](const auto &element) {
+            return element.offset == firstElementOffset + element.sourceOffset;
+        });
+        if (isContiguousInCrossThreadData) {
+            return {ptrOffset(getCrossThreadData(), firstElementOffset), argSize};
+        }
+        immediateValueBuffer.assign(argSize, 0U);
+        for (const auto &element : elements) {
+            memcpy_s(immediateValueBuffer.data() + element.sourceOffset, argSize - element.sourceOffset,
+                     ptrOffset(getCrossThreadData(), element.offset), element.size);
+        }
+        return {immediateValueBuffer.data(), argSize};
+    }
+    default:
+        return {};
+    }
 }
 
 ze_result_t KernelImp::getKernelName(size_t *pSize, char *pName) {
@@ -1708,7 +1737,7 @@ bool KernelImp::checkKernelContainsStatefulAccess() {
     return containsStatefulAccess && isUserKernel && isGeneratedByIgc;
 }
 
-uint8_t KernelImp::getRequiredSlmAlignment(uint32_t argIndex) const {
+uint16_t KernelImp::getRequiredSlmAlignment(uint32_t argIndex) const {
     const auto &allArgs = getImmutableData()->getDescriptor().payloadMappings.explicitArgs;
     UNRECOVERABLE_IF(allArgs[argIndex].getTraits().getAddressQualifier() != NEO::KernelArgMetadata::AddrLocal);
     const auto &nextArg = allArgs[argIndex].as<NEO::ArgDescPointer>();

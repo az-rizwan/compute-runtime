@@ -12,6 +12,7 @@
 #include "shared/test/common/test_macros/mock_method_macros.h"
 
 namespace NEO {
+class GmmHelper;
 class MemoryManager;
 
 inline constexpr uint32_t mockRootDeviceIndex = 0u;
@@ -30,7 +31,6 @@ class MockGraphicsAllocation : public MemoryAllocation {
     using MemoryAllocation::memoryPool;
     using MemoryAllocation::objectNotResident;
     using MemoryAllocation::objectNotUsed;
-    using MemoryAllocation::residency;
     using MemoryAllocation::size;
     using MemoryAllocation::usageInfos;
 
@@ -41,6 +41,8 @@ class MockGraphicsAllocation : public MemoryAllocation {
     MockGraphicsAllocation(void *buffer, uint64_t gpuAddr, size_t sizeIn);
 
     MockGraphicsAllocation(uint32_t rootDeviceIndex, void *buffer, size_t sizeIn);
+
+    MockGraphicsAllocation(GmmHelper *gmmHelper, AllocationType allocationType, void *buffer, uint64_t gpuAddr, size_t sizeIn, MemoryPool pool);
 
     void resetInspectionIds() {
         for (auto &id : inspectionIds) {
@@ -56,14 +58,9 @@ class MockGraphicsAllocation : public MemoryAllocation {
         handle = internalHandle;
         return peekInternalHandleResult;
     }
-    void updateCompletionDataForAllocationAndFragments(uint64_t newFenceValue, uint32_t contextId) override {
-        updateCompletionDataForAllocationAndFragmentsCalledtimes++;
-        MemoryAllocation::updateCompletionDataForAllocationAndFragments(newFenceValue, contextId);
-    }
 
     ADDMETHOD(hasAllocationReadOnlyType, bool, false, false, (), ());
     ADDMETHOD_VOIDRETURN(setAsReadOnly, false, (), ());
-    uint64_t updateCompletionDataForAllocationAndFragmentsCalledtimes = 0;
     int peekInternalHandleResult = 0;
     uint64_t internalHandle = 0;
 };

@@ -7,13 +7,17 @@
 
 #include "shared/source/command_stream/command_stream_receiver.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/hw_info.h"
 #include "shared/source/os_interface/os_context.h"
+#include "shared/source/xe3p_core/hw_cmds_base.h"
+#include "shared/source/xe3p_core/hw_info_xe3p_core.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_device.h"
-#include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/core/test/unit_tests/fixtures/device_fixture.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_device.h"
+
+#include "per_product_test_definitions.h"
 
 namespace L0 {
 namespace ult {
@@ -170,16 +174,17 @@ XE3P_CORETEST_F(CommandQueueGroupTest, givenContextGroupSupportAndCCSEngineEnabl
     }
 
     CommandStreamReceiver *lowPriorityCsr = nullptr;
-    ze_result_t res = mockDevice.getCsrForLowPriority(&lowPriorityCsr, false);
+    ze_result_t res = mockDevice.getCsrForLowPriority(&lowPriorityCsr, aub_stream::ENGINE_CCS);
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
     ASSERT_NE(nullptr, lowPriorityCsr);
-    EXPECT_FALSE(lowPriorityCsr->getOsContext().isPartOfContextGroup());
+    EXPECT_TRUE(lowPriorityCsr->getOsContext().isPartOfContextGroup());
     EXPECT_EQ(nullptr, lowPriorityCsr->getOsContext().getPrimaryContext());
 }
 
 XE3P_CORETEST_F(CommandQueueGroupTest, givenContextGroupSupportAndBcsEngineEnabledWhenGettingCsrForOrdinalAndIndexThenSecondaryEnginesAreReturned) {
     DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.SkipHpBcsInitialization.set(0);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
     debugManager.flags.EnableBlitterOperationsSupport.set(1);
     debugManager.flags.ContextGroupSize.set(8);

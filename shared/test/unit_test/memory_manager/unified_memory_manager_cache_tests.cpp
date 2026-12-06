@@ -11,14 +11,18 @@
 #include "shared/source/memory_manager/unified_memory_reuse_cleaner.h"
 #include "shared/source/os_interface/device_factory.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/helpers/engine_descriptor_helper.h"
 #include "shared/test/common/helpers/raii_product_helper.h"
+#include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_ail_configuration.h"
+#include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_cpu_page_fault_manager.h"
 #include "shared/test/common/mocks/mock_debugger.h"
 #include "shared/test/common/mocks/mock_deferred_deleter.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
+#include "shared/test/common/mocks/mock_os_context.h"
 #include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/mocks/mock_svm_manager.h"
 #include "shared/test/common/mocks/mock_usm_memory_reuse_cleaner.h"
@@ -231,6 +235,25 @@ TEST(SvmAllocationCacheSimpleTest, givenExportedAllocationWhenInsertingAllocatio
     SvmAllocationData svmAllocData(mockRootDeviceIndex);
     svmAllocData.gpuAllocations.addAllocation(&gpuGfxAllocation);
     svmAllocData.isExportedAllocation = true;
+
+    EXPECT_FALSE(allocationCache.insert(1u, ptr, &svmAllocData, FreePolicyType::none));
+    EXPECT_TRUE(allocationCache.allocations.empty());
+}
+
+TEST(SvmAllocationCacheSimpleTest, givenAllocationWithAtomicAccessSetWhenInsertingAllocationThenDoNotInsert) {
+    SVMAllocsManager::SvmAllocationCache allocationCache;
+    MockMemoryManager memoryManager;
+    MockSVMAllocsManager svmAllocsManager(&memoryManager);
+
+    allocationCache.memoryManager = &memoryManager;
+    allocationCache.svmAllocsManager = &svmAllocsManager;
+    memoryManager.usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+
+    void *ptr = addrToPtr(0xFULL);
+    MockGraphicsAllocation gpuGfxAllocation;
+    SvmAllocationData svmAllocData(mockRootDeviceIndex);
+    svmAllocData.gpuAllocations.addAllocation(&gpuGfxAllocation);
+    svmAllocData.isAtomicAccessSet = true;
 
     EXPECT_FALSE(allocationCache.insert(1u, ptr, &svmAllocData, FreePolicyType::none));
     EXPECT_TRUE(allocationCache.allocations.empty());
@@ -613,46 +636,6 @@ HWTEST_F(SvmDeviceAllocationCacheTest, givenOclApiSpecificConfigAndProductHelper
     }
 }
 
-HWTEST_F(SvmDeviceAllocationCacheTest, givenUsmReuseSupportedWhenInitializingCachesNotEnabledByDefaultThenNoCacheIsCreated) {
-    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
-    MockDevice *device = deviceFactory->rootDevices[0];
-    RAIIProductHelperFactory<MockProductHelper> raii(*device->getExecutionEnvironment()->rootDeviceEnvironments[0]);
-    auto &hwInfo = *device->getRootDeviceEnvironmentRef().getMutableHardwareInfo();
-    raii.mockProductHelper->isDeviceUsmAllocationReuseSupportedResult = true;
-    raii.mockProductHelper->isHostUsmAllocationReuseSupportedResult = true;
-    hwInfo.caps.sharedUsmAllocationReuseSupported = true;
-    device->initUsmReuseLimits();
-    device->getMemoryManager()->initUsmReuseLimits();
-
-    auto enabledByDefaultSvmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
-    enabledByDefaultSvmManager->initUsmAllocationsCaches(*device, true);
-    EXPECT_NE(nullptr, enabledByDefaultSvmManager->usmDeviceAllocationsCache);
-    EXPECT_NE(nullptr, enabledByDefaultSvmManager->usmHostAllocationsCache);
-    EXPECT_NE(nullptr, enabledByDefaultSvmManager->usmSharedAllocationsCache);
-
-    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
-    svmManager->initUsmAllocationsCaches(*device, false);
-    EXPECT_EQ(nullptr, svmManager->usmDeviceAllocationsCache);
-    EXPECT_EQ(nullptr, svmManager->usmHostAllocationsCache);
-    EXPECT_EQ(nullptr, svmManager->usmSharedAllocationsCache);
-}
-
-TEST_F(SvmDeviceAllocationCacheTest, givenDebugKeysSetWhenInitializingCachesNotEnabledByDefaultThenCachesAreCreated) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(8);
-    debugManager.flags.ExperimentalEnableHostAllocationCache.set(2);
-    debugManager.flags.ExperimentalEnableSharedAllocationCache.set(8);
-    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
-    MockDevice *device = deviceFactory->rootDevices[0];
-    device->initUsmReuseLimits();
-    device->getMemoryManager()->initUsmReuseLimits();
-    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
-    svmManager->initUsmAllocationsCaches(*device, false);
-    EXPECT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
-    EXPECT_NE(nullptr, svmManager->usmHostAllocationsCache);
-    EXPECT_NE(nullptr, svmManager->usmSharedAllocationsCache);
-}
-
 TEST_F(SvmDeviceAllocationCacheTest, givenAllocationCacheEnabledWhenDirectSubmissionLightActiveThenCleanerDisabled) {
     auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
     DebugManagerStateRestore restore;
@@ -750,6 +733,63 @@ TEST_F(SvmDeviceAllocationCacheTest, givenAllocationCacheEnabledWhenFreeingDevic
 
     svmManager->cleanupUSMAllocCaches();
     EXPECT_EQ(nullptr, svmManager->usmDeviceAllocationsCache);
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenNotLockableAllocationInCacheWhenLockableDeviceAllocationIsRequestedThenCachedAllocationIsNotReused) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    auto device = deviceFactory->rootDevices[0];
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
+
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    auto cachedAllocation = svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, cachedAllocation);
+    EXPECT_FALSE(svmManager->getSVMAlloc(cachedAllocation)->gpuAllocations.getDefaultGraphicsAllocation()->storageInfo.isLockable);
+    svmManager->freeSVMAlloc(cachedAllocation);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    unifiedMemoryProperties.makeDeviceBufferLockable = true;
+    auto lockableAllocation = svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, lockableAllocation);
+    EXPECT_NE(cachedAllocation, lockableAllocation);
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    unifiedMemoryProperties.makeDeviceBufferLockable = false;
+    EXPECT_EQ(cachedAllocation, svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, unifiedMemoryProperties));
+    EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    svmManager->freeSVMAlloc(lockableAllocation);
+    svmManager->freeSVMAlloc(cachedAllocation);
+    svmManager->cleanupUSMAllocCaches();
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenLockableAllocationInCacheWhenLockableDeviceAllocationIsRequestedThenCachedAllocationIsReused) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    auto device = deviceFactory->rootDevices[0];
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
+
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    unifiedMemoryProperties.makeDeviceBufferLockable = true;
+    auto cachedAllocation = svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, cachedAllocation);
+    svmManager->getSVMAlloc(cachedAllocation)->gpuAllocations.getDefaultGraphicsAllocation()->storageInfo.isLockable = true;
+    svmManager->freeSVMAlloc(cachedAllocation);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    EXPECT_EQ(cachedAllocation, svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, unifiedMemoryProperties));
+    EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    svmManager->freeSVMAlloc(cachedAllocation);
+    svmManager->cleanupUSMAllocCaches();
 }
 
 TEST_F(SvmDeviceAllocationCacheTest, givenAllocationCacheEnabledWhenFreeingSamePtrMultipleTimesThenNoError) {
@@ -1373,6 +1413,229 @@ TEST_F(SvmDeviceAllocationCacheTest, givenDeferFreedCachedAllocationWithPendingW
     svmManager->cleanupUSMAllocCaches();
 }
 
+namespace {
+void setIntegratedDevice(MockDevice &device, bool isIntegratedDevice) {
+    device.executionEnvironment->rootDeviceEnvironments[device.getRootDeviceIndex()]->getMutableHardwareInfo()->capabilityTable.isIntegratedDevice = isIntegratedDevice;
+}
+} // namespace
+
+struct SvmDeviceAllocationCacheReuseLimitTest : public SvmDeviceAllocationCacheTest {
+    void SetUp() override {
+        SvmDeviceAllocationCacheTest::SetUp();
+        debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    }
+    void TearDown() override {
+        this->svmManager->cleanupUSMAllocCaches();
+        this->svmManager.reset();
+        this->deviceFactory.reset();
+        SvmDeviceAllocationCacheTest::TearDown();
+    }
+    static constexpr size_t cachedAllocationSize = MemoryConstants::pageSize64k;
+    static constexpr size_t missAllocationSize = 2 * MemoryConstants::pageSize2M;
+    DebugManagerStateRestore restore;
+    std::unique_ptr<UltDeviceFactory> deviceFactory;
+    MockMemoryManager *memoryManager = nullptr;
+    std::unique_ptr<MockSVMAllocsManager> svmManager;
+};
+
+struct SvmDeviceAllocationCacheMissTest : public SvmDeviceAllocationCacheReuseLimitTest {
+    void SetUp() override {
+        SvmDeviceAllocationCacheReuseLimitTest::SetUp();
+        this->deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+        this->device = this->deviceFactory->rootDevices[0];
+        setIntegratedDevice(*this->device, false);
+        this->memoryManager = reinterpret_cast<MockMemoryManager *>(this->device->getMemoryManager());
+        this->svmManager = std::make_unique<MockSVMAllocsManager>(this->memoryManager);
+        this->device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+        this->svmManager->initUsmAllocationsCaches(*this->device);
+        ASSERT_NE(nullptr, this->svmManager->usmDeviceAllocationsCache);
+    }
+    void setReuseLimitThresholdRelativeToMissAllocation(size_t offset) {
+        const auto usedLocalMemory = this->memoryManager->getUsedLocalMemorySize(this->device->getRootDeviceIndex());
+        this->device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, usedLocalMemory + missAllocationSize + offset);
+    }
+    MockDevice *device = nullptr;
+};
+
+TEST_F(SvmDeviceAllocationCacheMissTest, givenCacheMissReachingReuseLimitThresholdWhenAllocatingThenCacheIsTrimmedBeforeAllocating) {
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    svmManager->freeSVMAlloc(svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, unifiedMemoryProperties));
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    setReuseLimitThresholdRelativeToMissAllocation(0);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, unifiedMemoryProperties);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SvmDeviceAllocationCacheMissTest, givenCacheMissBelowReuseLimitThresholdWhenAllocatingThenCacheIsNotTrimmed) {
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    svmManager->freeSVMAlloc(svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, unifiedMemoryProperties));
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    setReuseLimitThresholdRelativeToMissAllocation(1);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, unifiedMemoryProperties);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SvmDeviceAllocationCacheMissTest, givenCachedAllocationStillInUseWhenCacheMissReachesReuseLimitThresholdThenItIsQueuedForDeferredFreeWithoutWaiting) {
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    svmManager->freeSVMAllocDefer(svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, unifiedMemoryProperties));
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    memoryManager->deferAllocInUse = true;
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, unifiedMemoryProperties);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(1u, svmManager->getNumDeferFreeAllocs());
+
+    memoryManager->deferAllocInUse = false;
+    svmManager->freeSVMAllocDeferImpl();
+    EXPECT_EQ(0u, svmManager->getNumDeferFreeAllocs());
+    svmManager->freeSVMAlloc(ptr);
+}
+
+struct SvmDeviceAllocationCacheMissIntegratedTest : public SvmDeviceAllocationCacheMissTest {
+    void SetUp() override {
+        SvmDeviceAllocationCacheMissTest::SetUp();
+        setIntegratedDevice(*this->device, true);
+        this->memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    }
+    void setHostReuseLimitThresholdRelativeToMissAllocation(size_t offset) {
+        const auto usedSystemMemory = this->memoryManager->getUsedSystemMemorySize();
+        this->memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, usedSystemMemory + missAllocationSize + offset);
+    }
+};
+
+TEST_F(SvmDeviceAllocationCacheMissIntegratedTest, givenIntegratedDeviceAndCacheMissReachingHostReuseLimitThresholdWhenAllocatingThenCacheIsTrimmedBeforeAllocating) {
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    svmManager->freeSVMAlloc(svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, unifiedMemoryProperties));
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    setHostReuseLimitThresholdRelativeToMissAllocation(0);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, unifiedMemoryProperties);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SvmDeviceAllocationCacheMissIntegratedTest, givenIntegratedDeviceAndCacheMissBelowHostReuseLimitThresholdWhenAllocatingThenCacheIsNotTrimmed) {
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    svmManager->freeSVMAlloc(svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, unifiedMemoryProperties));
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    setHostReuseLimitThresholdRelativeToMissAllocation(1);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, unifiedMemoryProperties);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    svmManager->freeSVMAlloc(ptr);
+}
+
+struct SvmDeviceAllocationCacheMultiDeviceTest : public SvmDeviceAllocationCacheReuseLimitTest {
+    void SetUp() override {
+        SvmDeviceAllocationCacheReuseLimitTest::SetUp();
+        this->deviceFactory = std::make_unique<UltDeviceFactory>(2, 0);
+        for (auto device : this->deviceFactory->rootDevices) {
+            this->rootDeviceIndicesPerDevice[device->getRootDeviceIndex()].pushUnique(device->getRootDeviceIndex());
+            this->deviceBitfieldsPerDevice[device->getRootDeviceIndex()] = {{device->getRootDeviceIndex(), device->getDeviceBitfield()}};
+            setIntegratedDevice(*device, false);
+            device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+        }
+        this->memoryManager = reinterpret_cast<MockMemoryManager *>(this->deviceFactory->rootDevices[0]->getMemoryManager());
+        this->memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+        this->deviceFactory->rootDevices[0]->executionEnvironment->unifiedMemoryReuseCleaner.reset(new MockUnifiedMemoryReuseCleaner(false));
+        this->svmManager = std::make_unique<MockSVMAllocsManager>(this->memoryManager);
+        this->svmManager->initUsmAllocationsCaches(*this->deviceFactory->rootDevices[0]);
+        ASSERT_NE(nullptr, this->svmManager->usmDeviceAllocationsCache);
+        for (auto device : this->deviceFactory->rootDevices) {
+            auto properties = this->createDeviceMemoryProperties(device);
+            this->svmManager->freeSVMAlloc(this->svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, properties));
+        }
+        ASSERT_EQ(2u, this->svmManager->usmDeviceAllocationsCache->allocations.size());
+    }
+    UnifiedMemoryProperties createDeviceMemoryProperties(MockDevice *device) {
+        const auto rootDeviceIndex = device->getRootDeviceIndex();
+        UnifiedMemoryProperties properties(InternalMemoryType::deviceUnifiedMemory, 1, this->rootDeviceIndicesPerDevice[rootDeviceIndex], this->deviceBitfieldsPerDevice[rootDeviceIndex]);
+        properties.device = device;
+        return properties;
+    }
+    uint32_t getCachedRootDeviceIndex(size_t cacheIndex) {
+        return this->svmManager->usmDeviceAllocationsCache->allocations[cacheIndex].svmData->device->getRootDeviceIndex();
+    }
+    std::array<RootDeviceIndicesContainer, 2> rootDeviceIndicesPerDevice;
+    std::array<std::map<uint32_t, DeviceBitfield>, 2> deviceBitfieldsPerDevice;
+};
+
+TEST_F(SvmDeviceAllocationCacheMultiDeviceTest, givenTwoRootDevicesWhenCacheMissReachesReuseLimitThresholdOnOneThenOnlyItsCachedAllocationsAreTrimmed) {
+    auto device0 = this->deviceFactory->rootDevices[0];
+    device0->usmReuseInfo.init(1 * MemoryConstants::gigaByte, memoryManager->getUsedLocalMemorySize(device0->getRootDeviceIndex()) + missAllocationSize);
+    auto properties = this->createDeviceMemoryProperties(device0);
+    auto ptr = svmManager->createUnifiedMemoryAllocation(missAllocationSize, properties);
+    EXPECT_NE(nullptr, ptr);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(1u, this->getCachedRootDeviceIndex(0));
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SvmDeviceAllocationCacheMultiDeviceTest, givenTwoRootDevicesAndOneUnderMemoryPressureWhenTrimOldInCachesCalledThenOnlyItsCachedAllocationsAreTrimmed) {
+    auto mockUnifiedMemoryReuseCleaner = reinterpret_cast<MockUnifiedMemoryReuseCleaner *>(this->deviceFactory->rootDevices[0]->executionEnvironment->unifiedMemoryReuseCleaner.get());
+    const auto oldTimePoint = std::chrono::high_resolution_clock::now() - UnifiedMemoryReuseCleaner::limitedHoldTime;
+    for (auto &cachedAllocation : svmManager->usmDeviceAllocationsCache->allocations) {
+        cachedAllocation.saveTime = oldTimePoint;
+    }
+    this->deviceFactory->rootDevices[0]->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    mockUnifiedMemoryReuseCleaner->trimOldInCaches();
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(1u, this->getCachedRootDeviceIndex(0));
+}
+
+struct SvmDeviceAllocationCacheSubDeviceTest : public SvmDeviceAllocationCacheReuseLimitTest {
+    void SetUp() override {
+        SvmDeviceAllocationCacheReuseLimitTest::SetUp();
+        debugManager.flags.EnableLocalMemory.set(1);
+        this->deviceFactory = std::make_unique<UltDeviceFactory>(1, 2);
+        this->rootDevice = this->deviceFactory->rootDevices[0];
+        this->subDevice = this->deviceFactory->subDevices[0];
+        setIntegratedDevice(*this->rootDevice, false);
+        this->memoryManager = reinterpret_cast<MockMemoryManager *>(this->rootDevice->getMemoryManager());
+        this->subDevice->usmReuseInfo.init(1 * MemoryConstants::gigaByte, subDeviceThreshold);
+        this->rootDevice->usmReuseInfo.init(1 * MemoryConstants::gigaByte, rootDeviceThreshold);
+        this->svmManager = std::make_unique<MockSVMAllocsManager>(this->memoryManager);
+        this->svmManager->initUsmAllocationsCaches(*this->rootDevice);
+        ASSERT_NE(nullptr, this->svmManager->usmDeviceAllocationsCache);
+        this->svmManager->freeSVMAlloc(this->svmManager->createUnifiedMemoryAllocation(cachedAllocationSize, this->createSubDeviceMemoryProperties()));
+        ASSERT_EQ(1u, this->svmManager->usmDeviceAllocationsCache->allocations.size());
+    }
+    size_t allocateOnSubDeviceWithAdditionalRootUsage(uint64_t additionalUsage) {
+        auto &usedLocalMemory = this->memoryManager->localMemAllocsSize[this->rootDevice->getRootDeviceIndex()];
+        usedLocalMemory += static_cast<size_t>(additionalUsage);
+        auto ptr = this->svmManager->createUnifiedMemoryAllocation(missAllocationSize, this->createSubDeviceMemoryProperties());
+        usedLocalMemory -= static_cast<size_t>(additionalUsage);
+        EXPECT_NE(nullptr, ptr);
+        this->svmManager->freeSVMAlloc(ptr);
+        return this->svmManager->usmDeviceAllocationsCache->allocations.size();
+    }
+    UnifiedMemoryProperties createSubDeviceMemoryProperties() {
+        return this->createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, this->subDevice);
+    }
+    MockDevice *rootDevice = nullptr;
+    SubDevice *subDevice = nullptr;
+    static constexpr uint64_t subDeviceThreshold = 1 * MemoryConstants::gigaByte;
+    static constexpr uint64_t rootDeviceThreshold = 2 * MemoryConstants::gigaByte;
+};
+
+TEST_F(SvmDeviceAllocationCacheSubDeviceTest, givenRootDeviceUsageAboveOneTileThresholdButBelowRootThresholdWhenCacheMissOnSubDeviceThenCacheIsNotTrimmed) {
+    EXPECT_EQ(2u, allocateOnSubDeviceWithAdditionalRootUsage(subDeviceThreshold));
+}
+
+TEST_F(SvmDeviceAllocationCacheSubDeviceTest, givenRootDeviceUsageReachingRootThresholdWhenCacheMissOnSubDeviceThenCacheIsTrimmed) {
+    EXPECT_EQ(1u, allocateOnSubDeviceWithAdditionalRootUsage(rootDeviceThreshold));
+}
+
 TEST_F(SvmDeviceAllocationCacheTest, givenAllocationWithIsInternalAllocationSetWhenAllocatingAfterFreeThenDoNotReuseAllocation) {
     auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
     DebugManagerStateRestore restore;
@@ -1399,6 +1662,35 @@ TEST_F(SvmDeviceAllocationCacheTest, givenAllocationWithIsInternalAllocationSetW
     svmManager->freeSVMAlloc(testedAllocation);
     EXPECT_EQ(svmManager->usmDeviceAllocationsCache->allocations.size(), 1u);
 
+    svmManager->cleanupUSMAllocCaches();
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenCachedAllocationWithDifferentIpcHandleTypeFlagsWhenAllocatingAfterFreeThenIpcHandleTypeFlagsAreTakenFromRequest) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    auto device = deviceFactory->rootDevices[0];
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
+
+    constexpr uint32_t defaultIpcHandleTypeFlag = 0x1u;
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device);
+    unifiedMemoryProperties.ipcHandleTypeFlags = NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible;
+    auto cachedPtr = svmManager->createUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, cachedPtr);
+    svmManager->freeSVMAlloc(cachedPtr);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    unifiedMemoryProperties.ipcHandleTypeFlags = defaultIpcHandleTypeFlag;
+    auto ptr = svmManager->createUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    EXPECT_EQ(cachedPtr, ptr);
+    auto svmData = svmManager->getSVMAlloc(ptr);
+    ASSERT_NE(nullptr, svmData);
+    EXPECT_EQ(defaultIpcHandleTypeFlag, svmData->ipcHandleTypeFlags);
+
+    svmManager->freeSVMAlloc(ptr);
     svmManager->cleanupUSMAllocCaches();
 }
 
@@ -1600,6 +1892,90 @@ TEST_F(SvmDeviceAllocationCachePendingPeerWorkTest, givenDeferFreedCachedAllocat
     EXPECT_EQ(ptr, releasedPeerOwnerPtrs[0]);
 }
 
+TEST_F(SvmDeviceAllocationCachePendingPeerWorkTest, givenCachedAllocationWithPendingPeerWorkWhenDeviceAllocCacheOfRootDeviceIsTrimmedThenItIsDeferredWithoutWaiting) {
+    svmManager->freeSVMAllocDefer(ptr);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    const auto waitsBefore = memoryManager->waitForEnginesCompletionCalled;
+
+    svmManager->trimUSMDeviceAllocCacheOfRootDevice(device->getRootDeviceIndex());
+
+    EXPECT_TRUE(svmManager->usmDeviceAllocationsCache->allocations.empty());
+    EXPECT_EQ(1u, svmManager->getNumDeferFreeAllocs());
+    EXPECT_EQ(waitsBefore, memoryManager->waitForEnginesCompletionCalled);
+    EXPECT_TRUE(releasedPeerOwnerPtrs.empty());
+
+    completePeerWork();
+    svmManager->freeSVMAllocDeferImpl();
+    EXPECT_EQ(0u, svmManager->getNumDeferFreeAllocs());
+}
+
+TEST_F(SvmDeviceAllocationCachePeerTest, givenCachedAndDeferFreedDeviceAllocationsWhenGettingRecycledDeviceMemorySizeThenOnlyDeviceMemoryOfThisDeviceIsCounted) {
+    EXPECT_EQ(0u, svmManager->getRecycledDeviceMemorySize(*device));
+    svmManager->freeSVMAlloc(ptr);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(allocationSize, svmManager->getRecycledDeviceMemorySize(*device));
+
+    MockGraphicsAllocation deviceGraphicsAllocation(device->getRootDeviceIndex(), nullptr, 3 * allocationSize);
+    SvmAllocationData deferFreedDeviceAllocation(device->getRootDeviceIndex());
+    deferFreedDeviceAllocation.device = device;
+    deferFreedDeviceAllocation.memoryType = InternalMemoryType::deviceUnifiedMemory;
+    deferFreedDeviceAllocation.gpuAllocations.addAllocation(&deviceGraphicsAllocation);
+    MockGraphicsAllocation hostGraphicsAllocation(device->getRootDeviceIndex(), nullptr, 5 * allocationSize);
+    SvmAllocationData deferFreedHostAllocation(device->getRootDeviceIndex());
+    deferFreedHostAllocation.device = device;
+    deferFreedHostAllocation.memoryType = InternalMemoryType::hostUnifiedMemory;
+    deferFreedHostAllocation.gpuAllocations.addAllocation(&hostGraphicsAllocation);
+    auto &deferFreeAllocs = svmManager->svmDeferFreeAllocs.allocations;
+    deferFreeAllocs.emplace(reinterpret_cast<const void *>(0x1000), deferFreedDeviceAllocation);
+    deferFreeAllocs.emplace(reinterpret_cast<const void *>(0x2000), deferFreedHostAllocation);
+
+    EXPECT_EQ(4 * allocationSize, svmManager->getRecycledDeviceMemorySize(*device));
+
+    SvmAllocationData importedDeviceAllocation(deferFreedDeviceAllocation);
+    importedDeviceAllocation.isImportedAllocation = true;
+    deferFreeAllocs.emplace(reinterpret_cast<const void *>(0x3000), importedDeviceAllocation);
+    EXPECT_EQ(4 * allocationSize, svmManager->getRecycledDeviceMemorySize(*device));
+
+    memoryManager->memoryBackingGuaranteed = false;
+    EXPECT_EQ(0u, svmManager->getRecycledDeviceMemorySize(*device));
+    memoryManager->memoryBackingGuaranteed = true;
+    deferFreeAllocs.clear();
+
+    UltDeviceFactory otherDeviceFactory{1, 0};
+    EXPECT_EQ(0u, svmManager->getRecycledDeviceMemorySize(*otherDeviceFactory.rootDevices[0]));
+}
+
+TEST(SvmRecycledDeviceMemoryTest, givenDeferFreedAllocationOfSubDeviceWhenGettingRecycledDeviceMemorySizeThenOnlyThatSubDeviceAndItsRootDeviceCountIt) {
+    UltDeviceFactory deviceFactory{2, 2};
+    MockSVMAllocsManager svmManager(deviceFactory.rootDevices[0]->getMemoryManager());
+    MockGraphicsAllocation graphicsAllocation(0u, nullptr, MemoryConstants::pageSize64k);
+    SvmAllocationData subDeviceAllocation(1u);
+    subDeviceAllocation.device = deviceFactory.subDevices[0];
+    subDeviceAllocation.memoryType = InternalMemoryType::deviceUnifiedMemory;
+    subDeviceAllocation.gpuAllocations.addAllocation(&graphicsAllocation);
+    SvmAllocationData allocationWithoutDevice(1u);
+    allocationWithoutDevice.memoryType = InternalMemoryType::deviceUnifiedMemory;
+    allocationWithoutDevice.gpuAllocations.addAllocation(&graphicsAllocation);
+    auto &deferFreeAllocs = svmManager.svmDeferFreeAllocs.allocations;
+    deferFreeAllocs.emplace(reinterpret_cast<const void *>(0x1000), subDeviceAllocation);
+    deferFreeAllocs.emplace(reinterpret_cast<const void *>(0x2000), allocationWithoutDevice);
+
+    EXPECT_EQ(MemoryConstants::pageSize64k, svmManager.getRecycledDeviceMemorySize(*deviceFactory.rootDevices[0]));
+    EXPECT_EQ(MemoryConstants::pageSize64k, svmManager.getRecycledDeviceMemorySize(*deviceFactory.subDevices[0]));
+    EXPECT_EQ(0u, svmManager.getRecycledDeviceMemorySize(*deviceFactory.subDevices[1]));
+    EXPECT_EQ(0u, svmManager.getRecycledDeviceMemorySize(*deviceFactory.rootDevices[1]));
+    deferFreeAllocs.clear();
+}
+
+TEST(SvmAllocationCacheReleaseTest, givenDeviceAllocationCacheNotInitializedWhenDeviceAllocCacheOfRootDeviceIsTrimmedThenNothingHappens) {
+    MockMemoryManager memoryManager;
+    MockSVMAllocsManager svmManager(&memoryManager);
+
+    svmManager.trimUSMDeviceAllocCacheOfRootDevice(0u);
+
+    EXPECT_EQ(nullptr, svmManager.usmDeviceAllocationsCache);
+}
+
 TEST_F(SvmDeviceAllocationCachePendingPeerWorkTest, givenCachedAllocationWithPendingPeerWorkWhenOldAllocationsAreTrimmedThenItIsDeferredWithItsPeerAllocationsUntilPeerWorkCompletes) {
     svmManager->freeSVMAllocDefer(ptr);
     ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
@@ -1709,6 +2085,7 @@ struct SvmDeviceAllocationCacheIndirectAccessTest : public SvmDeviceAllocationCa
     static constexpr size_t allocationSize = 10u;
     static constexpr TaskCountType packedTaskCount = 1u;
     static constexpr TaskCountType latestIndirectTaskCount = 5u;
+    static constexpr TaskCountType laterIndirectTaskCount = 9u;
     DebugManagerStateRestore restore;
     std::unique_ptr<UltDeviceFactory> deviceFactory;
     Device *device = nullptr;
@@ -1762,6 +2139,46 @@ TEST_F(SvmDeviceAllocationCacheIndirectAccessTest, givenAllocationNoLongerReside
     EXPECT_TRUE(gpuAllocation->isAlwaysResident(contextId));
 
     svmManager->freeSVMAlloc(reusedAllocation);
+}
+
+TEST_F(SvmDeviceAllocationCacheIndirectAccessTest, givenCachedAllocationWithIndirectSubmissionsAfterInsertWhenTrimmedAfterInsertTimeWorkCompletedThenItIsFreed) {
+    svmManager->freeSVMAllocDefer(ptr);
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    svmManager->indirectAllocationsResidency.at(csr).latestSentTaskCount = laterIndirectTaskCount;
+    *csr->getTagAddress() = latestIndirectTaskCount;
+
+    svmManager->usmDeviceAllocationsCache->trimOldAllocs(std::chrono::high_resolution_clock::now(), true);
+
+    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
+    EXPECT_EQ(0u, svmManager->getNumClaimableDeferFreeAllocs());
+}
+
+TEST_F(SvmDeviceAllocationCacheIndirectAccessTest, givenCachedAllocationWithInsertTimeWorkPendingWhenTrimmedThenItIsDeferredUntilThatWorkCompletes) {
+    svmManager->freeSVMAllocDefer(ptr);
+    svmManager->indirectAllocationsResidency.at(csr).latestSentTaskCount = laterIndirectTaskCount;
+    *csr->getTagAddress() = latestIndirectTaskCount - 1;
+
+    svmManager->usmDeviceAllocationsCache->trimOldAllocs(std::chrono::high_resolution_clock::now(), true);
+
+    EXPECT_NE(nullptr, svmManager->getSVMAlloc(ptr));
+    EXPECT_EQ(1u, svmManager->getNumClaimableDeferFreeAllocs());
+
+    *csr->getTagAddress() = latestIndirectTaskCount;
+    svmManager->freeSVMAllocDeferImpl();
+    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
+}
+
+HWTEST_F(SvmDeviceAllocationCacheIndirectAccessTest, givenCachedAllocationWithIndirectSubmissionsAfterInsertWhenTrimmedBlockingThenItWaitsOnlyForInsertTimeWork) {
+    auto &ultCsr = deviceFactory->rootDevices[0]->getUltCommandStreamReceiver<FamilyType>();
+    ultCsr.callBaseWaitForCompletionWithTimeout = false;
+    svmManager->freeSVMAllocDefer(ptr);
+    svmManager->indirectAllocationsResidency.at(csr).latestSentTaskCount = laterIndirectTaskCount;
+    *csr->getTagAddress() = latestIndirectTaskCount - 1;
+
+    svmManager->usmDeviceAllocationsCache->trim();
+
+    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
+    EXPECT_EQ(latestIndirectTaskCount, ultCsr.latestWaitForCompletionWithTimeoutTaskCount.load());
 }
 
 TEST_F(SvmDeviceAllocationCacheTest, givenUsmReuseCleanerWhenTrimOldInCachesCalledThenOldAllocationsAreRemovedIfDeferredDeleterHasNoWork) {
@@ -1857,7 +2274,94 @@ TEST_F(SvmDeviceAllocationCacheTest, givenDirectSubmissionLightWhenTrimOldInCach
     EXPECT_EQ(0u, mockUnifiedMemoryReuseCleaner->allocationCaches.size());
 }
 
-TEST_F(SvmDeviceAllocationCacheTest, givenUsmReuseCleanerWhenTrimOldInCachesCalledAndShouldLimitUsmReuseThenAllOldAllocationsAreRemovedEvenIfDeferredDeleterHasWork) {
+namespace {
+struct TrimOldInCachesScenario {
+    bool trimAllAllocations = false;
+    bool directSubmissionLightActive = false;
+    bool ringRunning = false;
+    bool ownershipBusy = false;
+    bool underMemoryPressure = false;
+};
+
+size_t getCachedAllocationsCountAfterTrimOldInCaches(const TrimOldInCachesScenario &scenario) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    debugManager.flags.ExperimentalEnableHostAllocationCache.set(0);
+    debugManager.flags.ExperimentalEnableSharedAllocationCache.set(0);
+    auto device = deviceFactory->rootDevices[0];
+    auto memoryManager = reinterpret_cast<MockMemoryManager *>(device->getMemoryManager());
+    memoryManager->usmReuseInfo.init(0u, UsmReuseInfo::notLimited);
+    memoryManager->setDeferredDeleter(nullptr);
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    device->executionEnvironment->unifiedMemoryReuseCleaner.reset(new MockUnifiedMemoryReuseCleaner(scenario.trimAllAllocations));
+    auto mockUnifiedMemoryReuseCleaner = reinterpret_cast<MockUnifiedMemoryReuseCleaner *>(device->executionEnvironment->unifiedMemoryReuseCleaner.get());
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+
+    OsContextMock osContext(0u, EngineDescriptorHelper::getDefaultDescriptor());
+    osContext.mockDirectSubmissionLightActive = scenario.directSubmissionLightActive;
+    MockCommandStreamReceiver csr(*device->executionEnvironment, 0u, device->getDeviceBitfield());
+    csr.isDirectSubmissionRingRunningReturnValue = scenario.ringRunning;
+    csr.tryObtainUniqueOwnershipFails = scenario.ownershipBusy;
+    memoryManager->allRegisteredEngines[0].emplace_back(&csr, &osContext);
+
+    RootDeviceIndicesContainer rootDeviceIndices{mockRootDeviceIndex};
+    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    unifiedMemoryProperties.device = device;
+    auto allocation = svmManager->createUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    auto allocation2 = svmManager->createUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    svmManager->freeSVMAlloc(allocation);
+    svmManager->freeSVMAlloc(allocation2);
+    const auto oldTimePoint = std::chrono::high_resolution_clock::now() - UnifiedMemoryReuseCleaner::maxHoldTime;
+    for (auto &cachedAllocation : svmManager->usmDeviceAllocationsCache->allocations) {
+        cachedAllocation.saveTime = oldTimePoint;
+    }
+    if (scenario.underMemoryPressure) {
+        memoryManager->usmReuseInfo.init(0u, 0u);
+    }
+
+    mockUnifiedMemoryReuseCleaner->trimOldInCaches();
+    const auto cachedAllocationsCount = svmManager->usmDeviceAllocationsCache->allocations.size();
+
+    memoryManager->allRegisteredEngines[0].pop_back();
+    svmManager->cleanupUSMAllocCaches();
+    return cachedAllocationsCount;
+}
+
+} // namespace
+
+TEST_F(SvmDeviceAllocationCacheTest, givenTrimAllAllocationsAndDirectSubmissionLightRingRunningWhenTrimOldInCachesCalledThenNoAllocationIsRemoved) {
+    EXPECT_EQ(2u, getCachedAllocationsCountAfterTrimOldInCaches({.trimAllAllocations = true, .directSubmissionLightActive = true, .ringRunning = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenTrimAllAllocationsAndDirectSubmissionLightRingStoppedWhenTrimOldInCachesCalledThenAllOldAllocationsAreRemoved) {
+    EXPECT_EQ(0u, getCachedAllocationsCountAfterTrimOldInCaches({.trimAllAllocations = true, .directSubmissionLightActive = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenTrimAllAllocationsAndDirectSubmissionLightCsrOwnedByOtherThreadWhenTrimOldInCachesCalledThenNoAllocationIsRemoved) {
+    EXPECT_EQ(2u, getCachedAllocationsCountAfterTrimOldInCaches({.trimAllAllocations = true, .directSubmissionLightActive = true, .ownershipBusy = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenTrimAllAllocationsAndNonLightDirectSubmissionRingRunningWhenTrimOldInCachesCalledThenAllOldAllocationsAreRemoved) {
+    EXPECT_EQ(0u, getCachedAllocationsCountAfterTrimOldInCaches({.trimAllAllocations = true, .ringRunning = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenNoTrimAllAllocationsAndDirectSubmissionLightRingRunningWhenTrimOldInCachesCalledThenOneOldAllocationIsRemoved) {
+    EXPECT_EQ(1u, getCachedAllocationsCountAfterTrimOldInCaches({.directSubmissionLightActive = true, .ringRunning = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenTrimAllAllocationsAndDirectSubmissionLightRingRunningAndMemoryPressureWhenTrimOldInCachesCalledThenAllOldAllocationsAreRemoved) {
+    EXPECT_EQ(0u, getCachedAllocationsCountAfterTrimOldInCaches({.trimAllAllocations = true, .directSubmissionLightActive = true, .ringRunning = true, .underMemoryPressure = true}));
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenNoRegisteredAllocationCachesWhenCheckingIfAnyDirectSubmissionLightRingIsRunningThenFalseIsReturned) {
+    MockUnifiedMemoryReuseCleaner cleaner(true);
+    EXPECT_FALSE(cleaner.isAnyDirectSubmissionLightRingRunning());
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenUsmReuseCleanerWhenTrimOldInCachesCalledAndDiscreteDeviceShouldLimitUsmReuseThenAllOldAllocationsAreRemovedEvenIfDeferredDeleterHasWork) {
     auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
     DebugManagerStateRestore restore;
     debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
@@ -1892,9 +2396,51 @@ TEST_F(SvmDeviceAllocationCacheTest, givenUsmReuseCleanerWhenTrimOldInCachesCall
     svmManager->usmDeviceAllocationsCache->allocations[1].saveTime = oldTimePoint;
 
     memoryManager->setDeferredDeleter(new MockDeferredDeleter);
-    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    setIntegratedDevice(*device, false);
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
     mockUnifiedMemoryReuseCleaner->trimOldInCaches();
     EXPECT_EQ(0u, svmManager->usmDeviceAllocationsCache->allocations.size());
+
+    svmManager->cleanupUSMAllocCaches();
+}
+
+TEST_F(SvmDeviceAllocationCacheTest, givenDiscreteDeviceAndOnlyHostMemoryPressureWhenTrimOldInCachesCalledThenOnlyHostCacheIsTrimmedWhileDeferredDeleterHasWork) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    debugManager.flags.ExperimentalEnableHostAllocationCache.set(1);
+    debugManager.flags.ExperimentalEnableSharedAllocationCache.set(0);
+    auto device = deviceFactory->rootDevices[0];
+    setIntegratedDevice(*device, false);
+    auto memoryManager = reinterpret_cast<MockMemoryManager *>(device->getMemoryManager());
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    device->executionEnvironment->unifiedMemoryReuseCleaner.reset(new MockUnifiedMemoryReuseCleaner(false));
+    auto mockUnifiedMemoryReuseCleaner = reinterpret_cast<MockUnifiedMemoryReuseCleaner *>(device->executionEnvironment->unifiedMemoryReuseCleaner.get());
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
+    ASSERT_NE(nullptr, svmManager->usmHostAllocationsCache);
+    ASSERT_EQ(2u, mockUnifiedMemoryReuseCleaner->allocationCaches.size());
+
+    auto deviceAllocation = svmManager->createUnifiedMemoryAllocation(10u, createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device));
+    auto hostAllocation = svmManager->createHostUnifiedMemoryAllocation(10u, createMemoryProperties(InternalMemoryType::hostUnifiedMemory, nullptr));
+    ASSERT_NE(nullptr, deviceAllocation);
+    ASSERT_NE(nullptr, hostAllocation);
+    svmManager->freeSVMAlloc(deviceAllocation);
+    svmManager->freeSVMAlloc(hostAllocation);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    ASSERT_EQ(1u, svmManager->usmHostAllocationsCache->allocations.size());
+
+    const auto oldTimePoint = std::chrono::high_resolution_clock::now() - UnifiedMemoryReuseCleaner::limitedHoldTime;
+    svmManager->usmDeviceAllocationsCache->allocations[0].saveTime = oldTimePoint;
+    svmManager->usmHostAllocationsCache->allocations[0].saveTime = oldTimePoint;
+
+    memoryManager->setDeferredDeleter(new MockDeferredDeleter);
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    mockUnifiedMemoryReuseCleaner->trimOldInCaches();
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(0u, svmManager->usmHostAllocationsCache->allocations.size());
 
     svmManager->cleanupUSMAllocCaches();
 }
@@ -2613,6 +3159,41 @@ TEST_F(SvmHostAllocationCacheTest, givenHostOutOfMemoryWhenAllocatingThenCacheIs
 
     svmManager->cleanupUSMAllocCaches();
     EXPECT_EQ(nullptr, svmManager->usmHostAllocationsCache);
+}
+
+TEST_F(SvmHostAllocationCacheTest, givenMultiRootHostAllocationFailingOnSecondRootDeviceWhenAllocatingThenRetryAfterCacheTrimAllocatesMemoryForAllRootDevices) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(2, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableHostAllocationCache.set(1);
+    auto device = deviceFactory->rootDevices[0];
+    auto memoryManager = static_cast<MockMemoryManager *>(device->getMemoryManager());
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmHostAllocationsCache);
+
+    RootDeviceIndicesContainer multiRootDeviceIndices{0u, 1u};
+    std::map<uint32_t, DeviceBitfield> multiRootDeviceBitfields{{0u, mockDeviceBitfield}, {1u, mockDeviceBitfield}};
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, 1, multiRootDeviceIndices, multiRootDeviceBitfields);
+
+    memoryManager->isMockHostMemoryManager = true;
+    memoryManager->forceFailureInAllocationWithHostPointer = true;
+    memoryManager->singleFailureInAllocationWithHostPointer = true;
+
+    auto ptr = svmManager->createHostUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, ptr);
+    EXPECT_EQ(4u, memoryManager->allocateGraphicsMemoryWithPropertiesCount);
+
+    auto svmData = svmManager->getSVMAlloc(ptr);
+    ASSERT_NE(nullptr, svmData);
+    for (auto rootDeviceIndex : multiRootDeviceIndices) {
+        auto allocation = svmData->gpuAllocations.getGraphicsAllocation(rootDeviceIndex);
+        ASSERT_NE(nullptr, allocation);
+        EXPECT_EQ(ptr, allocation->getUnderlyingBuffer());
+    }
+
+    svmManager->freeSVMAlloc(ptr);
+    svmManager->cleanupUSMAllocCaches();
 }
 
 TEST_F(SvmHostAllocationCacheTest, givenAllocationInUsageWhenAllocatingAfterFreeThenDoNotReuseAllocation) {
@@ -3520,6 +4101,76 @@ TEST_F(SvmSharedAllocationCacheTest, givenSharedReuseBudgetExceededWhenFreeingDe
     svmManager->cleanupUSMAllocCaches();
 }
 
+TEST_F(SvmSharedAllocationCacheTest, givenDiscreteDeviceAndOnlyHostMemoryPressureWhenFreeingSharedAllocationThenItIsNotSavedForReuse) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.EnableLocalMemory.set(1);
+    debugManager.flags.UseKmdMigration.set(1);
+    debugManager.flags.ExperimentalEnableSharedAllocationCache.set(1);
+    void *cmdQ = reinterpret_cast<void *>(0x12345);
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    auto device = deviceFactory->rootDevices[0];
+    setIntegratedDevice(*device, false);
+    auto memoryManager = reinterpret_cast<MockMemoryManager *>(device->getMemoryManager());
+    memoryManager->unifiedSharedMemoryUseGpuVaAsCpuPtr = true;
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    initReuseBudgets(*device, 1 * MemoryConstants::gigaByte);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmSharedAllocationsCache);
+
+    auto allocation = svmManager->createSharedUnifiedMemoryAllocation(2 * MemoryConstants::megaByte, createSharedMemoryProperties(device), &cmdQ);
+    ASSERT_NE(nullptr, allocation);
+
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    svmManager->freeSVMAlloc(allocation);
+    EXPECT_EQ(0u, svmManager->usmSharedAllocationsCache->allocations.size());
+
+    svmManager->cleanupUSMAllocCaches();
+}
+
+TEST_F(SvmSharedAllocationCacheTest, givenDiscreteDeviceAndOnlyHostMemoryPressureWhenTrimOldInCachesCalledThenSharedCacheIsTrimmedAndDeviceCacheIsNot) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.EnableLocalMemory.set(1);
+    debugManager.flags.UseKmdMigration.set(1);
+    debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
+    debugManager.flags.ExperimentalEnableSharedAllocationCache.set(1);
+    void *cmdQ = reinterpret_cast<void *>(0x12345);
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    auto device = deviceFactory->rootDevices[0];
+    setIntegratedDevice(*device, false);
+    auto memoryManager = reinterpret_cast<MockMemoryManager *>(device->getMemoryManager());
+    memoryManager->unifiedSharedMemoryUseGpuVaAsCpuPtr = true;
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    device->executionEnvironment->unifiedMemoryReuseCleaner.reset(new MockUnifiedMemoryReuseCleaner(false));
+    auto mockUnifiedMemoryReuseCleaner = reinterpret_cast<MockUnifiedMemoryReuseCleaner *>(device->executionEnvironment->unifiedMemoryReuseCleaner.get());
+    initReuseBudgets(*device, 1 * MemoryConstants::gigaByte);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmDeviceAllocationsCache);
+    ASSERT_NE(nullptr, svmManager->usmSharedAllocationsCache);
+
+    auto deviceAllocation = svmManager->createUnifiedMemoryAllocation(allocationSizeBasis, createMemoryProperties(InternalMemoryType::deviceUnifiedMemory, device));
+    auto sharedAllocation = svmManager->createSharedUnifiedMemoryAllocation(2 * MemoryConstants::megaByte, createSharedMemoryProperties(device), &cmdQ);
+    ASSERT_NE(nullptr, deviceAllocation);
+    ASSERT_NE(nullptr, sharedAllocation);
+    svmManager->freeSVMAlloc(deviceAllocation);
+    svmManager->freeSVMAlloc(sharedAllocation);
+    ASSERT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    ASSERT_EQ(1u, svmManager->usmSharedAllocationsCache->allocations.size());
+
+    const auto oldTimePoint = std::chrono::high_resolution_clock::now() - UnifiedMemoryReuseCleaner::limitedHoldTime;
+    svmManager->usmDeviceAllocationsCache->allocations[0].saveTime = oldTimePoint;
+    svmManager->usmSharedAllocationsCache->allocations[0].saveTime = oldTimePoint;
+
+    memoryManager->setDeferredDeleter(new MockDeferredDeleter);
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, alwaysLimited);
+    mockUnifiedMemoryReuseCleaner->trimOldInCaches();
+    EXPECT_EQ(1u, svmManager->usmDeviceAllocationsCache->allocations.size());
+    EXPECT_EQ(0u, svmManager->usmSharedAllocationsCache->allocations.size());
+
+    svmManager->cleanupUSMAllocCaches();
+}
+
 TEST_F(SvmSharedAllocationCacheTest, givenSharedAllocationCacheEnabledWhenSettingCommandStreamReceiverThenIndirectAccessFlagSetCorrectly) {
     auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
     auto device = deviceFactory->rootDevices[0];
@@ -3775,6 +4426,36 @@ TEST_F(SvmSharedAllocationCacheTest, givenDualStorageSharedAllocationWhenReusedW
     svmManager->cleanupUSMAllocCaches();
 }
 
+TEST_F(SvmHostAllocationCacheTest, givenCachedAllocationWithDifferentIpcHandleTypeFlagsWhenAllocatingAfterFreeThenIpcHandleTypeFlagsAreTakenFromRequest) {
+    auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
+    DebugManagerStateRestore restore;
+    debugManager.flags.ExperimentalEnableHostAllocationCache.set(1);
+    auto device = deviceFactory->rootDevices[0];
+    auto memoryManager = reinterpret_cast<MockMemoryManager *>(device->getMemoryManager());
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+    memoryManager->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
+    svmManager->initUsmAllocationsCaches(*device);
+    ASSERT_NE(nullptr, svmManager->usmHostAllocationsCache);
+
+    constexpr uint32_t defaultIpcHandleTypeFlag = 0x1u;
+    auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::hostUnifiedMemory, nullptr);
+    unifiedMemoryProperties.ipcHandleTypeFlags = NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible;
+    auto cachedPtr = svmManager->createHostUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, cachedPtr);
+    svmManager->freeSVMAlloc(cachedPtr);
+    ASSERT_EQ(1u, svmManager->usmHostAllocationsCache->allocations.size());
+
+    unifiedMemoryProperties.ipcHandleTypeFlags = defaultIpcHandleTypeFlag;
+    auto ptr = svmManager->createHostUnifiedMemoryAllocation(10u, unifiedMemoryProperties);
+    EXPECT_EQ(cachedPtr, ptr);
+    auto svmData = svmManager->getSVMAlloc(ptr);
+    ASSERT_NE(nullptr, svmData);
+    EXPECT_EQ(defaultIpcHandleTypeFlag, svmData->ipcHandleTypeFlags);
+
+    svmManager->freeSVMAlloc(ptr);
+    svmManager->cleanupUSMAllocCaches();
+}
+
 TEST_F(SvmHostAllocationCacheTest, givenAllocationWrappingExternalHostPtrWhenFreedThenItIsNotPutIntoCache) {
     auto deviceFactory = std::make_unique<UltDeviceFactory>(1, 1);
     DebugManagerStateRestore restore;
@@ -3786,8 +4467,7 @@ TEST_F(SvmHostAllocationCacheTest, givenAllocationWrappingExternalHostPtrWhenFre
     svmManager->initUsmAllocationsCaches(*device);
     ASSERT_NE(nullptr, svmManager->usmHostAllocationsCache);
 
-    auto externalStorage = alignedMalloc(allocationSizeBasis, MemoryConstants::pageSize);
-    ASSERT_NE(nullptr, externalStorage);
+    auto externalStorage = reinterpret_cast<void *>(0x100000);
 
     auto unifiedMemoryProperties = createMemoryProperties(InternalMemoryType::hostUnifiedMemory, nullptr);
     unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(externalStorage);
@@ -3799,7 +4479,6 @@ TEST_F(SvmHostAllocationCacheTest, givenAllocationWrappingExternalHostPtrWhenFre
     EXPECT_EQ(0u, svmManager->usmHostAllocationsCache->allocations.size());
 
     svmManager->cleanupUSMAllocCaches();
-    alignedFree(externalStorage);
 }
 
 TEST_F(SvmHostAllocationCacheTest, givenCachedAllocationWhenAllocatingWithExternalHostPtrThenCacheIsNotUsed) {
@@ -3837,6 +4516,9 @@ TEST_F(SvmHostAllocationCacheTest, givenCachedAllocationWhenAllocatingWithExtern
 namespace {
 struct MockGenericAllocationReuseCache : public AllocationReuseCache {
     bool isEmpty() override { return this->emptyCache; }
+    void trimOldAllocsUnderMemoryPressure(std::chrono::high_resolution_clock::time_point trimTimePoint) override {
+        this->trimOldAllocsUnderMemoryPressureCalled++;
+    }
     void trimOldAllocs(std::chrono::high_resolution_clock::time_point trimTimePoint, bool trimAll) override {
         this->trimOldAllocsCalled++;
         this->lastTrimAll = trimAll;
@@ -3845,31 +4527,28 @@ struct MockGenericAllocationReuseCache : public AllocationReuseCache {
 
     MemoryManager *memoryManager = nullptr;
     uint32_t trimOldAllocsCalled = 0u;
+    uint32_t trimOldAllocsUnderMemoryPressureCalled = 0u;
     bool lastTrimAll = false;
     bool emptyCache = true;
 };
 } // namespace
 
-TEST(UnifiedMemoryReuseCleanerGenericCacheTest, givenRegisteredGenericAllocationCacheWhenTrimmingOldInCachesThenItIsTrimmedWithTrimAllOnlyUnderMemoryPressureUntilUnregistered) {
+TEST(UnifiedMemoryReuseCleanerGenericCacheTest, givenRegisteredGenericAllocationCacheWhenTrimmingOldInCachesThenItIsTrimmedUnderMemoryPressureAndByAgeUntilUnregistered) {
     MockMemoryManager memoryManager;
-    memoryManager.usmReuseInfo.init(MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
     MockGenericAllocationReuseCache allocationCache;
     allocationCache.memoryManager = &memoryManager;
     MockUnifiedMemoryReuseCleaner reuseCleaner(false);
 
     reuseCleaner.registerAllocationCache(&allocationCache);
     reuseCleaner.trimOldInCaches();
+    EXPECT_EQ(1u, allocationCache.trimOldAllocsUnderMemoryPressureCalled);
     EXPECT_EQ(1u, allocationCache.trimOldAllocsCalled);
     EXPECT_FALSE(allocationCache.lastTrimAll);
 
-    memoryManager.usmReuseInfo.init(MemoryConstants::gigaByte, 0u);
-    reuseCleaner.trimOldInCaches();
-    EXPECT_EQ(2u, allocationCache.trimOldAllocsCalled);
-    EXPECT_TRUE(allocationCache.lastTrimAll);
-
     reuseCleaner.unregisterAllocationCache(&allocationCache);
     reuseCleaner.trimOldInCaches();
-    EXPECT_EQ(2u, allocationCache.trimOldAllocsCalled);
+    EXPECT_EQ(1u, allocationCache.trimOldAllocsUnderMemoryPressureCalled);
+    EXPECT_EQ(1u, allocationCache.trimOldAllocsCalled);
 }
 
 TEST(UnifiedMemoryReuseCleanerGenericCacheTest, givenRegisteredGenericAllocationCacheWhenItHoldsAllocationsThenCleanerIsNotEmpty) {

@@ -7,20 +7,17 @@
 
 #pragma once
 #include "shared/source/helpers/profiling_info.h"
-#include "shared/source/utilities/iflist.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
+#include "shared/source/utilities/stackvec.h"
 
 #include "level_zero/api/opencl/source/api/leo_cl_types.h"
 #include "level_zero/api/opencl/source/command_queue/leo_command_queue.h"
 #include "level_zero/api/opencl/source/helpers/leo_base_object.h"
 #include "level_zero/api/opencl/source/sharings/gl/leo_gl_arb_sync_event.h"
 
-#include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
-#include <span>
-#include <variant>
 #include <vector>
 
 namespace L0 {
@@ -44,27 +41,19 @@ class EventHandleSpan {
     static constexpr uint32_t maxInlineWaitEvents = 16u;
 
     EventHandleSpan() noexcept = default;
-    ~EventHandleSpan() = default;
     EventHandleSpan(const EventHandleSpan &) = delete;
     EventHandleSpan &operator=(const EventHandleSpan &) = delete;
     EventHandleSpan(EventHandleSpan &&) noexcept = default;
     EventHandleSpan &operator=(EventHandleSpan &&) noexcept = default;
 
-    explicit EventHandleSpan(cl_uint numEvents, const cl_event *eventWaitList) noexcept;
+    void reserve(size_t capacity) { this->handles.reserve(capacity); }
+    void append(ze_event_handle_t handle) { this->handles.push_back(handle); }
 
-    [[nodiscard]] uint32_t size() const noexcept { return count; }
-    [[nodiscard]] ze_event_handle_t *data() noexcept {
-        if (count == 0) {
-            return nullptr;
-        }
-        return std::holds_alternative<InlineStorage>(storage) ? std::get<InlineStorage>(storage).data() : std::get<HeapStorage>(storage).data();
-    }
+    [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(this->handles.size()); }
+    [[nodiscard]] ze_event_handle_t *data() noexcept { return this->handles.empty() ? nullptr : this->handles.data(); }
 
   private:
-    using InlineStorage = std::array<ze_event_handle_t, maxInlineWaitEvents>;
-    using HeapStorage = std::vector<ze_event_handle_t>;
-    std::variant<InlineStorage, HeapStorage> storage{InlineStorage{}};
-    uint32_t count = 0;
+    StackVec<ze_event_handle_t, maxInlineWaitEvents> handles;
 };
 
 static_assert(!std::is_copy_constructible_v<EventHandleSpan>);
@@ -80,7 +69,7 @@ class Event : public BaseObject<_cl_event> {
     static constexpr uint64_t asyncCompletionWaitTimeoutNs = 100'000'000ull;
 
     struct Callback {
-        typedef void(CL_CALLBACK *ClbFuncT)(cl_event, cl_int, void *);
+        using ClbFuncT = void(CL_CALLBACK *)(cl_event, cl_int, void *);
 
         Callback(cl_event event, ClbFuncT clb, cl_int type, void *data)
             : event(event), callbackFunction(clb), callbackExecutionStatusTarget(type), userData(data) {
@@ -106,7 +95,6 @@ class Event : public BaseObject<_cl_event> {
 
     explicit Event(cl_command_type commandType, NEO::LEO::CommandQueue *commandQueue);
     explicit Event(NEO::LEO::Context *context);
-    Event() = delete;
     ~Event() override;
 
     static std::pair<EventHandleSpan, ze_event_handle_t> setupEvents(cl_uint numEventsInWaitList, const cl_event *eventWaitList,
@@ -131,26 +119,26 @@ class Event : public BaseObject<_cl_event> {
     cl_int queryAndUpdateEventStatus();
     MOCKABLE_VIRTUAL ze_result_t queryKernelTimestamp(ze_kernel_timestamp_result_t &result);
 
-    cl_int peekExecutionStatus() const { return this->eventStatus.load(); };
+    cl_int peekExecutionStatus() const { return this->eventStatus.load(); }
 
     void addCallback(Callback::ClbFuncT fn, cl_int type, void *data);
-    bool peekHasCallbacks();
+    void makeResultsVisibleToHost();
+    bool peekHasCallbacks() const;
     void updateExecutionStatus();
     void abortExecutionDueToGpuHang();
 
-    void updateCommandType(cl_command_type newType) { this->commandType = newType; };
-    cl_command_type getCommandType() const { return this->commandType; };
-    bool isUserEvent() const { return std::holds_alternative<Context *>(oclObj); };
-    Context *getContext() const { return this->isUserEvent() ? std::get<Context *>(oclObj) : std::get<CommandQueue *>(oclObj)->getContext(); };
-    CommandQueue *getCommandQueue() const { return std::get<CommandQueue *>(oclObj); };
+    void updateCommandType(cl_command_type newType) { this->commandType = newType; }
+    cl_command_type getCommandType() const { return this->commandType; }
+    bool isUserEvent() const { return this->cmdQueue == nullptr; }
+    Context *getContext() const { return this->context; }
 
-    GlArbSyncEvent *getGlArbSyncEvent() const { return this->arbEvent.get(); };
-    void setGlArbSyncEvent(GlArbSyncEvent *arbEvent) { this->arbEvent.reset(arbEvent); };
+    GlArbSyncEvent *getGlArbSyncEvent() const { return this->arbEvent.get(); }
+    void setGlArbSyncEvent(GlArbSyncEvent *arbEvent) { this->arbEvent.reset(arbEvent); }
 
-    ze_event_handle_t getL0Handle() const { return this->eventHandle; };
+    ze_event_handle_t getL0Handle() const { return this->eventHandle; }
     L0::Event *getL0Object() const;
 
-    bool isPerfCountersEnabled() const { return perfCountersEnabled; };
+    bool isPerfCountersEnabled() const { return this->perfCountersEnabled; }
     TagNodeBase *getHwPerfCounterNode();
 
   protected:
@@ -160,12 +148,13 @@ class Event : public BaseObject<_cl_event> {
 
     void setQueueTimeStamp();
     void setSubmitTimeStamp();
-    void setupRelativeProfilingInfo(ProfilingInfo &profilingInfo);
 
     void executeCallbacks(cl_int executionStatus);
+    void completeExecution(cl_int executionStatus);
 
     std::mutex callbacksMtx;
     std::vector<Callback> callbacks;
+    std::atomic<bool> hasCallbacks = false;
 
     ProfilingInfo queueTimeStamp{};
     ProfilingInfo submitTimeStamp{};
@@ -181,7 +170,8 @@ class Event : public BaseObject<_cl_event> {
 
     ze_event_handle_t eventHandle = nullptr;
     EventBacking backing = EventBacking::counterBased;
-    std::variant<CommandQueue *, Context *> oclObj{};
+    CommandQueue *cmdQueue = nullptr;
+    Context *context = nullptr;
     TagNodeBase *perfCounterNode = nullptr;
     bool perfCountersEnabled = false;
 };

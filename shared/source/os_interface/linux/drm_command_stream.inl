@@ -16,10 +16,10 @@
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/flush_stamp.h"
 #include "shared/source/helpers/gfx_core_helper.h"
-#include "shared/source/memory_manager/residency.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
 #include "shared/source/os_interface/linux/drm_buffer_object.h"
 #include "shared/source/os_interface/linux/drm_command_stream.h"
+#include "shared/source/os_interface/linux/drm_gem_close_worker.h"
 #include "shared/source/os_interface/linux/drm_memory_manager.h"
 #include "shared/source/os_interface/linux/drm_memory_operations_handler.h"
 #include "shared/source/os_interface/linux/drm_neo.h"
@@ -75,6 +75,19 @@ inline DrmCommandStreamReceiver<GfxFamily>::~DrmCommandStreamReceiver() {
         this->waitForCompletionWithTimeout(WaitParams{false, false, false, 0}, this->peekTaskCount());
     }
 
+    // Pending submissions still write the completion fence into the tag allocation, and unbind in fault mode VMs does not wait for them
+    if (this->getTagAllocation() && !this->completionFenceValuePointer) {
+        const auto osContextLinux = static_cast<OsContextLinux *>(this->osContext);
+        const int64_t timeout = osContextLinux->isHangDetected() ? 1 : -1;
+        for (uint32_t contextIndex = 0; contextIndex < this->execCompletionValues.size(); contextIndex++) {
+            const auto completionValue = this->execCompletionValues[contextIndex];
+            const auto completionAddress = this->getCompletionAddress() + contextIndex * this->immWritePostSyncWriteOffset;
+            if (*reinterpret_cast<volatile TagAddressType *>(completionAddress) < completionValue) {
+                this->drm->waitUserFence(osContextLinux->getDrmContextIds()[contextIndex], completionAddress, completionValue, Drm::ValueWidth::u64, timeout, 0u, false, NEO::InterruptId::notUsed, nullptr);
+            }
+        }
+    }
+
     this->getMemoryManager()->drainGemCloseWorker();
 }
 
@@ -123,7 +136,7 @@ SubmissionStatus DrmCommandStreamReceiver<GfxFamily>::flush(BatchBuffer &batchBu
         return submissionStatus;
     }
 
-    if (this->vmBindAvailable) {
+    if (this->vmBindAvailable && !batchBuffer.commandBufferAllocation->isAlwaysResident(this->osContext->getContextId())) {
         allocationsForResidency.push_back(batchBuffer.commandBufferAllocation);
     }
 
@@ -263,6 +276,13 @@ int DrmCommandStreamReceiver<GfxFamily>::exec(const BatchBuffer &batchBuffer, ui
                        completionGpuAddress,
                        completionValue);
 
+    if (ret == 0) {
+        if (this->execCompletionValues.size() <= index) {
+            this->execCompletionValues.resize(index + 1, 0);
+        }
+        this->execCompletionValues[index] = completionValue;
+    }
+
     this->residency.clear();
 
     return ret;
@@ -293,9 +313,6 @@ void DrmCommandStreamReceiver<GfxFamily>::makeNonResident(GraphicsAllocation &gf
     if (gfxAllocation.isResident(this->osContext->getContextId())) {
         if (this->residency.size() != 0) {
             this->residency.clear();
-        }
-        for (auto fragmentId = 0u; fragmentId < gfxAllocation.fragmentsStorage.fragmentCount; fragmentId++) {
-            gfxAllocation.fragmentsStorage.fragmentStorageData[fragmentId].residency->resident[osContext->getContextId()] = false;
         }
     }
 

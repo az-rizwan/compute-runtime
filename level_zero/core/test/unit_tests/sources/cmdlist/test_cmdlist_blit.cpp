@@ -16,6 +16,7 @@
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
@@ -163,7 +164,7 @@ struct PauseOnBlitCopyTests : CopyOffloadInOrderFixture {
             auto semaphore = genCmdCast<MI_SEMAPHORE_WAIT *>(*it);
             if (semaphore && UnitTestHelper<FamilyType>::getSemaphoreWaitAddress(semaphore) == pauseAddress) {
                 EXPECT_EQ(MI_SEMAPHORE_WAIT::COMPARE_OPERATION_SAD_EQUAL_SDD, semaphore->getCompareOperation());
-                EXPECT_EQ(MI_SEMAPHORE_WAIT::WAIT_MODE_POLLING_MODE, semaphore->getWaitMode());
+                EXPECT_TRUE(NEO::UnitTestHelper<FamilyType>::isSemaphoreWaitPollingMode(semaphore));
                 if (UnitTestHelper<FamilyType>::getSemaphoreWaitData(semaphore) == static_cast<uint32_t>(DebugPauseState::hasUserStartConfirmation)) {
                     phases.push_back(Phase::startWait);
                 } else {
@@ -470,12 +471,9 @@ HWTEST2_F(PauseOnBlitCopyTests, givenNumberedPauseOnEnqueueWhenImmediateSubmissi
     const auto pauseSize = EncodeDebugPause<FamilyType>::getSize(device->getNEODevice()->getRootDeviceEnvironment(), false);
     std::vector<std::vector<uint8_t>> slots(4, std::vector<uint8_t>(pauseSize, 0));
     auto isNoop = [](const std::vector<uint8_t> &slot) { return std::all_of(slot.begin(), slot.end(), [](uint8_t value) { return value == 0; }); };
-    const PauseOnGpuProperties::PauseSelection bothPauses{.beforeWorkload = true, .afterWorkload = true};
 
-    std::list<void *> firstKernelSlots{slots[0].data(), slots[1].data()};
-    cmdList->programPauseOnEnqueueCommands(firstKernelSlots, bothPauses);
-    std::list<void *> secondKernelSlots{slots[2].data(), slots[3].data()};
-    cmdList->programPauseOnEnqueueCommands(secondKernelSlots, bothPauses);
+    cmdList->programPauseOnEnqueueCommands(slots[0].data(), slots[1].data());
+    cmdList->programPauseOnEnqueueCommands(slots[2].data(), slots[3].data());
 
     EXPECT_FALSE(isNoop(slots[0]));
     EXPECT_TRUE(isNoop(slots[1]));
@@ -512,12 +510,9 @@ HWTEST2_F(PauseOnBlitCopyTests, givenPauseOnEnqueueOnEachEnqueueWhenImmediateSub
     const auto pauseSize = EncodeDebugPause<FamilyType>::getSize(device->getNEODevice()->getRootDeviceEnvironment(), false);
     std::vector<std::vector<uint8_t>> slots(4, std::vector<uint8_t>(pauseSize, 0));
     auto isNoop = [](const std::vector<uint8_t> &slot) { return std::all_of(slot.begin(), slot.end(), [](uint8_t value) { return value == 0; }); };
-    const PauseOnGpuProperties::PauseSelection bothPauses{.beforeWorkload = true, .afterWorkload = true};
 
-    std::list<void *> firstKernelSlots{slots[0].data(), slots[1].data()};
-    cmdList->programPauseOnEnqueueCommands(firstKernelSlots, bothPauses);
-    std::list<void *> secondKernelSlots{slots[2].data(), slots[3].data()};
-    cmdList->programPauseOnEnqueueCommands(secondKernelSlots, bothPauses);
+    cmdList->programPauseOnEnqueueCommands(slots[0].data(), slots[1].data());
+    cmdList->programPauseOnEnqueueCommands(slots[2].data(), slots[3].data());
 
     for (const auto &slot : slots) {
         EXPECT_FALSE(isNoop(slot));
@@ -526,14 +521,29 @@ HWTEST2_F(PauseOnBlitCopyTests, givenPauseOnEnqueueOnEachEnqueueWhenImmediateSub
     EXPECT_EQ(nullptr, cmdList->pendingSubmissionPauses.afterWorkloadCommand);
 }
 
+HWTEST2_F(PauseOnBlitCopyTests, givenPauseOnEnqueueOnEachEnqueueWhenOnlyOnePauseSlotIsReservedThenOnlyThatPauseIsProgrammed, IsAtLeastXeHpcCore) {
+    auto cmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
+    debugManager.flags.PauseOnEnqueue.set(-2);
+    const auto pauseSize = EncodeDebugPause<FamilyType>::getSize(device->getNEODevice()->getRootDeviceEnvironment(), false);
+    std::vector<uint8_t> beforeSlot(pauseSize, 0);
+    std::vector<uint8_t> afterSlot(pauseSize, 0);
+    auto isNoop = [](const std::vector<uint8_t> &slot) { return std::all_of(slot.begin(), slot.end(), [](uint8_t value) { return value == 0; }); };
+
+    cmdList->programPauseOnEnqueueCommands(beforeSlot.data(), nullptr);
+    EXPECT_FALSE(isNoop(beforeSlot));
+    EXPECT_TRUE(isNoop(afterSlot));
+
+    cmdList->programPauseOnEnqueueCommands(nullptr, afterSlot.data());
+    EXPECT_FALSE(isNoop(afterSlot));
+}
+
 HWTEST2_F(PauseOnBlitCopyTests, givenPendingSubmissionPausesWhenImmediateListFlushesThenNextSubmissionStartsNewPausePair, IsAtLeastXeHpcCore) {
     auto cmdList = createImmCmdList<FamilyType::gfxCoreFamily>();
     debugManager.flags.PauseOnEnqueue.set(0);
     const auto pauseSize = EncodeDebugPause<FamilyType>::getSize(device->getNEODevice()->getRootDeviceEnvironment(), false);
     std::vector<uint8_t> beforeSlot(pauseSize, 0);
     std::vector<uint8_t> afterSlot(pauseSize, 0);
-    std::list<void *> kernelSlots{beforeSlot.data(), afterSlot.data()};
-    cmdList->programPauseOnEnqueueCommands(kernelSlots, {.beforeWorkload = true, .afterWorkload = true});
+    cmdList->programPauseOnEnqueueCommands(beforeSlot.data(), afterSlot.data());
     EXPECT_TRUE(cmdList->pendingSubmissionPauses.beforeWorkloadProgrammed);
     EXPECT_EQ(afterSlot.data(), cmdList->pendingSubmissionPauses.afterWorkloadCommand);
 
@@ -759,6 +769,47 @@ HWTEST_F(AppendMemoryCopyTests, givenCopyOnlyCommandListWhenAppendBlitFillToExte
     void *ptr = reinterpret_cast<void *>(0x1234);
     auto ret = cmdList.appendMemoryFill(ptr, reinterpret_cast<void *>(&pattern), sizeof(pattern), 0x1000, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ret, ZE_RESULT_SUCCESS);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+class MockCommandListForMemFillAdditionalTimestamp : public MockCommandListForMemFill<gfxCoreFamily> {
+  public:
+    using BaseClass = MockCommandListForMemFill<gfxCoreFamily>;
+    using BaseClass::useAdditionalBlitProperties;
+
+    void setAdditionalBlitProperties(NEO::BlitProperties &blitProperties, L0::Event *signalEvent, uint64_t forceAggregatedEventIncValue, bool useAdditionalTimestamp) override {
+        useAdditionalTimestampPassed = useAdditionalTimestamp;
+    }
+    std::optional<bool> useAdditionalTimestampPassed;
+};
+
+HWTEST_F(AppendMemoryCopyTests, givenNonHighPriorityCopyOnlyCommandListWhenAppendBlitFillSplitIntoQueueSwitchChunksThenAdditionalTimestampIsUsed) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
+    debugManager.flags.TreatNonUsmForTransfersAsSharedSystem.set(0);
+    debugManager.flags.LimitBlitterMaxWidth.set(static_cast<int32_t>(BlitterConstants::maxBlitWidth));
+    debugManager.flags.LimitBlitterMaxHeight.set(static_cast<int32_t>(BlitterConstants::maxBlitHeight));
+    debugManager.flags.LimitBlitterMaxSetWidth.set(static_cast<int32_t>(64 * MemoryConstants::kiloByte));
+    debugManager.flags.LimitBlitterMaxSetHeight.set(static_cast<int32_t>(BlitterConstants::maxBlitHeight));
+    auto &hwInfo = *device->getNEODevice()->getRootDeviceEnvironment().getMutableHardwareInfo();
+    VariableBackup<uint64_t> sharedSystemMemCapabilities{&hwInfo.capabilityTable.sharedSystemMemCapabilities};
+    sharedSystemMemCapabilities = 0xf;
+
+    uint8_t pattern = 1;
+    void *ptr = reinterpret_cast<void *>(0x1234);
+    constexpr size_t fillSize = 4 * BlitterConstants::queueSwitchCopyChunkSize;
+
+    for (int32_t programQueueSwitchPoint : {0, 1}) {
+        debugManager.flags.ProgramQueueSwitchPointAfterBlit.set(programQueueSwitchPoint);
+        MockCommandListForMemFillAdditionalTimestamp<FamilyType::gfxCoreFamily> cmdList;
+        cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
+        cmdList.useAdditionalBlitProperties = true;
+
+        auto ret = cmdList.appendMemoryFill(ptr, &pattern, sizeof(pattern), fillSize, nullptr, 0, nullptr, copyParams);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, ret);
+        ASSERT_TRUE(cmdList.useAdditionalTimestampPassed.has_value());
+        EXPECT_EQ(programQueueSwitchPoint == 1, cmdList.useAdditionalTimestampPassed.value());
+    }
 }
 
 HWTEST_F(AppendMemoryCopyTests, givenCopyOnlyCommandListWhenAppendBlitFillToSharedSystemUsmThenSuccessReturned) {
@@ -1194,6 +1245,8 @@ HWTEST_F(AppendMemoryCopyTests, givenCopyCommandListWhenTimestampPassedToImageCo
 }
 
 HWTEST_F(AppendMemoryCopyTests, givenWaitWhenWhenAppendBlitCalledThenProgramSemaphore) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ProgramQueueSwitchPointAfterBlit.set(0);
     using MI_SEMAPHORE_WAIT = typename FamilyType::MI_SEMAPHORE_WAIT;
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::copy, 0u);
@@ -1289,12 +1342,6 @@ HWTEST2_F(AppendMemoryCopyTests, givenCopyCommandListWhenTiled1DArrayImagePassed
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::copy, 0u);
 
-    auto gmmSrc = std::make_unique<MockGmm>(device->getNEODevice()->getGmmHelper());
-    auto resourceInfoSrc = static_cast<MockGmmResourceInfo *>(gmmSrc->gmmResourceInfo.get());
-    resourceInfoSrc->mockResourceCreateParams.Flags.Info.Tile64 = 1;
-    resourceInfoSrc->mockResourceCreateParams.Type = GMM_RESOURCE_TYPE::RESOURCE_1D;
-    resourceInfoSrc->mockResourceCreateParams.ArraySize = 8;
-
     NEO::MockGraphicsAllocation mockAllocationSrc(0, 1u /*num gmms*/, NEO::AllocationType::internalHostMemory,
                                                   reinterpret_cast<void *>(0x1234), 0x1000, 0, sizeof(uint32_t),
                                                   MemoryPool::system4KBPages, MemoryManager::maxOsContextCount);
@@ -1302,8 +1349,14 @@ HWTEST2_F(AppendMemoryCopyTests, givenCopyCommandListWhenTiled1DArrayImagePassed
                                                   reinterpret_cast<void *>(0x1234), 0x1000, 0, sizeof(uint32_t),
                                                   MemoryPool::system4KBPages, MemoryManager::maxOsContextCount);
 
-    mockAllocationSrc.setGmm(gmmSrc.get(), 0);
-    mockAllocationDst.setGmm(gmmSrc.get(), 0);
+    for (auto mockAllocation : {&mockAllocationSrc, &mockAllocationDst}) {
+        auto gmm = std::make_unique<MockGmm>(device->getNEODevice()->getGmmHelper());
+        auto resourceInfo = static_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
+        resourceInfo->mockResourceCreateParams.Flags.Info.Tile64 = 1;
+        resourceInfo->mockResourceCreateParams.Type = GMM_RESOURCE_TYPE::RESOURCE_1D;
+        resourceInfo->mockResourceCreateParams.ArraySize = 8;
+        mockAllocation->setGmm(std::move(gmm), 0);
+    }
 
     size_t arrayLevels = 8;
     size_t depth = 1;
@@ -1324,12 +1377,6 @@ HWTEST2_F(AppendMemoryCopyTests, givenCopyCommandListWhenNotTiled1DArrayImagePas
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::copy, 0u);
 
-    auto gmmSrc = std::make_unique<MockGmm>(device->getNEODevice()->getGmmHelper());
-    auto resourceInfoSrc = static_cast<MockGmmResourceInfo *>(gmmSrc->gmmResourceInfo.get());
-    resourceInfoSrc->mockResourceCreateParams.Flags.Info.Tile64 = 0;
-    resourceInfoSrc->mockResourceCreateParams.Type = GMM_RESOURCE_TYPE::RESOURCE_1D;
-    resourceInfoSrc->mockResourceCreateParams.ArraySize = 8;
-
     NEO::MockGraphicsAllocation mockAllocationSrc(0, 1u /*num gmms*/, NEO::AllocationType::internalHostMemory,
                                                   reinterpret_cast<void *>(0x1234), 0x1000, 0, sizeof(uint32_t),
                                                   MemoryPool::system4KBPages, MemoryManager::maxOsContextCount);
@@ -1337,8 +1384,14 @@ HWTEST2_F(AppendMemoryCopyTests, givenCopyCommandListWhenNotTiled1DArrayImagePas
                                                   reinterpret_cast<void *>(0x1234), 0x1000, 0, sizeof(uint32_t),
                                                   MemoryPool::system4KBPages, MemoryManager::maxOsContextCount);
 
-    mockAllocationSrc.setGmm(gmmSrc.get(), 0);
-    mockAllocationDst.setGmm(gmmSrc.get(), 0);
+    for (auto mockAllocation : {&mockAllocationSrc, &mockAllocationDst}) {
+        auto gmm = std::make_unique<MockGmm>(device->getNEODevice()->getGmmHelper());
+        auto resourceInfo = static_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
+        resourceInfo->mockResourceCreateParams.Flags.Info.Tile64 = 0;
+        resourceInfo->mockResourceCreateParams.Type = GMM_RESOURCE_TYPE::RESOURCE_1D;
+        resourceInfo->mockResourceCreateParams.ArraySize = 8;
+        mockAllocation->setGmm(std::move(gmm), 0);
+    }
 
     size_t arrayLevels = 8;
     size_t depth = 1;
@@ -1426,18 +1479,18 @@ HWTEST2_F(AggregatedBcsSplitTests, givenLimitedEnginesCountWhenCreatingBcsSplitT
 
     BcsSplit bcsSplit(static_cast<L0::Device &>(*device));
 
-    bcsSplit.setupDevice(cmdList->getCsr(false), false);
+    bcsSplit.setupDevice(cmdList->getCsr(false), false, false);
 
     EXPECT_EQ(expectedEnginesCount, bcsSplit.cmdLists.size());
 
-    bcsSplit.releaseResources();
+    bcsSplit.releaseResources(false);
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, givenMaxCopySizePerEngineSetToOneWhenSelectingQueueThenReturnAllQueues, IsAtLeastXeHpcCore) {
     debugManager.flags.SplitBcsPerEngineMaxSize.set(1);
 
     BcsSplit bcsSplit(static_cast<L0::Device &>(*device));
-    bcsSplit.setupDevice(cmdList->getCsr(false), false);
+    bcsSplit.setupDevice(cmdList->getCsr(false), false, false);
 
     constexpr TransferDirection direction = TransferDirection::hostToLocal;
     const auto numQueues = bcsSplit.h2dCmdLists.size();
@@ -1446,11 +1499,11 @@ HWTEST2_F(AggregatedBcsSplitTests, givenMaxCopySizePerEngineSetToOneWhenSelectin
     const std::array<size_t, 4> sizes = {minimalSize, minimalSize * 2, minimalSize * numQueues, minimalSize * numQueues * 5};
 
     for (const auto size : sizes) {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, size);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, size, false);
         EXPECT_EQ(numQueues, queues.size());
     }
 
-    bcsSplit.releaseResources();
+    bcsSplit.releaseResources(false);
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, givenMaxCopySizePerEngineGreaterThanOneWhenSelectingQueueThenReturnAllQueues, IsAtLeastXeHpcCore) {
@@ -1459,7 +1512,7 @@ HWTEST2_F(AggregatedBcsSplitTests, givenMaxCopySizePerEngineGreaterThanOneWhenSe
     debugManager.flags.SplitBcsMask.set(static_cast<int32_t>(0b11110));
 
     BcsSplit bcsSplit(static_cast<L0::Device &>(*device));
-    bcsSplit.setupDevice(cmdList->getCsr(false), false);
+    bcsSplit.setupDevice(cmdList->getCsr(false), false, false);
 
     constexpr TransferDirection direction = TransferDirection::hostToLocal;
     const auto numQueues = bcsSplit.h2dCmdLists.size();
@@ -1469,36 +1522,36 @@ HWTEST2_F(AggregatedBcsSplitTests, givenMaxCopySizePerEngineGreaterThanOneWhenSe
     minimalSize = static_cast<size_t>(MemoryConstants::megaByte * 2);
 
     {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize, false);
         EXPECT_EQ(2u, queues.size());
     }
 
     {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, 2 * minimalSize);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, 2 * minimalSize, false);
         EXPECT_EQ(4u, queues.size());
     }
 
     {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, (2 * minimalSize) + 2);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, (2 * minimalSize) + 2, false);
         EXPECT_EQ(4u, queues.size());
     }
 
     {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize * numQueues);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize * numQueues, false);
         EXPECT_EQ(numQueues, queues.size());
     }
 
     {
-        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize * numQueues * 5);
+        auto queues = bcsSplit.getCmdListsForSplit(direction, minimalSize * numQueues * 5, false);
         EXPECT_EQ(numQueues, queues.size());
     }
 
-    bcsSplit.releaseResources();
+    bcsSplit.releaseResources(false);
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, givenUninitializedBcsSplitCallingZeDeviceGetAggregatedCopyOffloadIncrementValueThenInitialize, IsAtLeastXeHpcCore) {
     uint32_t incValue = 0;
-    bcsSplit->releaseResources();
+    bcsSplit->releaseResources(false);
     EXPECT_TRUE(bcsSplit->cmdLists.empty());
 
     auto deviceIncValue = device->getAggregatedCopyOffloadIncrementValue();
@@ -1553,6 +1606,17 @@ HWTEST2_F(AggregatedBcsSplitTests, givenCopyOffloadEnabledWhenCreatingCmdListThe
     ASSERT_EQ(ZE_RESULT_SUCCESS, returnValue);
 
     EXPECT_FALSE(mockCmdList2->isBcsSplitEnabled());
+}
+
+HWTEST2_F(AggregatedBcsSplitTests, givenSplitAllowedOnlyForCopyOffloadWhenCreatingImmediateCmdListThenSplitIsEnabledOnlyWithCopyOffload, IsAtLeastXeHpcCore) {
+    debugManager.flags.SplitBcsCopyOffloadOnly.set(1);
+    debugManager.flags.ForceCopyOperationOffloadForComputeCmdList.set(1);
+
+    auto copyOnlyCmdList = createCmdList(true);
+    EXPECT_FALSE(static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(copyOnlyCmdList.get())->isBcsSplitEnabled());
+
+    auto computeCmdList = createCmdList(false);
+    EXPECT_EQ(computeCmdList->isCopyOffloadEnabled(), static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(computeCmdList.get())->isBcsSplitEnabled());
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, givenCopyOffloadEnabledWhenAppendWithEventCalledThenDontProgramBarriers, IsAtLeastXeHpcCore) {
@@ -1686,6 +1750,7 @@ HWTEST2_F(AggregatedBcsSplitTests, givenCopyOffloadEnabledWhenAppendThenUseCopyQ
     }
 
     debugManager.flags.ForceCopyOperationOffloadForComputeCmdList.set(1);
+    debugManager.flags.CopyOffloadWriteEngine.set(0);
 
     ze_result_t returnValue;
     auto computeCommandList = createCmdList(false);
@@ -1732,21 +1797,130 @@ HWTEST_F(AggregatedBcsSplitTests, givenTransferDirectionWhenAskingIfSplitIsNeede
     auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
 
     for (auto transferDirection : {TransferDirection::localToLocal, TransferDirection::localToHost, TransferDirection::hostToLocal, TransferDirection::hostToHost, TransferDirection::remote}) {
-        bool required = cmdListHw->transferDirectionRequiresBcsSplit(transferDirection);
-        EXPECT_EQ(transferDirection != TransferDirection::localToLocal, required);
+        for (auto isRemoteRead : {false, true}) {
+            bool required = cmdListHw->transferDirectionRequiresBcsSplit(transferDirection, isRemoteRead);
+            EXPECT_EQ(transferDirection != TransferDirection::localToLocal, required);
+        }
     }
 }
 
-HWTEST2_F(AggregatedBcsSplitTests, givenPlatformSupporingAggregatedSplitModeWhenInitializingThenEnableInBcsSplitObject, IsAtLeastXeHpcCore) {
+HWTEST2_F(AggregatedBcsSplitTests, givenHostUsmWithCpuInaccessiblePoolWhenCheckingIfSplitIsNeededThenHostUsmIsTreatedAsSystemMemory, IsAtLeastXeHpcCore) {
+    auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
+
+    auto hostPtr = allocHostMem();
+    auto devicePtr = allocDeviceMem(device);
+
+    auto hostAllocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(hostPtr);
+    ASSERT_NE(nullptr, hostAllocData);
+    static_cast<NEO::MemoryAllocation *>(hostAllocData->gpuAllocations.getDefaultGraphicsAllocation())->overrideMemoryPool(NEO::MemoryPool::systemCpuInaccessible);
+
+    NEO::TransferDirection direction;
+    EXPECT_TRUE(cmdListHw->isAppendSplitNeeded(devicePtr, hostPtr, copySize, direction));
+    EXPECT_EQ(NEO::TransferDirection::hostToLocal, direction);
+
+    EXPECT_TRUE(cmdListHw->isAppendSplitNeeded(hostPtr, devicePtr, copySize, direction));
+    EXPECT_EQ(NEO::TransferDirection::localToHost, direction);
+
+    context->freeMem(hostPtr);
+    context->freeMem(devicePtr);
+}
+
+HWTEST2_F(AggregatedBcsSplitTests, givenAggregatedSplitModeCapWhenInitializingThenAggregatedModeInBcsSplitObjectMatchesCap, IsAtLeastXeHpcCore) {
     debugManager.flags.SplitBcsAggregatedEventsMode.set(-1);
 
-    BcsSplit bcsSplit(static_cast<L0::Device &>(*device));
+    auto &caps = device->getNEODevice()->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->caps;
 
-    bcsSplit.setupDevice(cmdList->getCsr(false), false);
+    for (const bool aggregatedModeEnabled : {false, true}) {
+        caps.bcsSplitAggregatedModeEnabled = aggregatedModeEnabled;
 
-    EXPECT_EQ(device->getL0GfxCoreHelper().bcsSplitAggregatedModeEnabled(), bcsSplit.events.isAggregatedEventMode());
+        BcsSplit bcsSplit(static_cast<L0::Device &>(*device));
 
-    bcsSplit.releaseResources();
+        bcsSplit.setupDevice(cmdList->getCsr(false), false, false);
+
+        EXPECT_EQ(aggregatedModeEnabled, bcsSplit.events.isAggregatedEventMode());
+
+        bcsSplit.releaseResources(false);
+    }
+}
+
+struct SingleH2DEngineAggregatedBcsSplitTests : public AggregatedBcsSplitTests {
+    void SetUp() override {
+        debugManager.flags.SplitBcsMaskH2D.set(0b10);
+        AggregatedBcsSplitTests::SetUp();
+    }
+
+    template <typename FamilyType>
+    void expectFullSplitIncrementInAggregatedEventAtomic(LinearStream &subCmdStream, size_t subOffset) {
+        using MI_ATOMIC = typename FamilyType::MI_ATOMIC;
+
+        auto &packages = bcsSplit->events.getEventResources().packages;
+        ASSERT_FALSE(packages.empty());
+        auto aggregatedEventAddress = packages[0]->subcopyEvents[0]->getInOrderExecEventHelper().getBaseDeviceAddress();
+        const auto expectedIncValue = static_cast<uint64_t>(device->getAggregatedCopyOffloadIncrementValue());
+
+        GenCmdList genCmdList;
+        ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(genCmdList, ptrOffset(subCmdStream.getCpuBase(), subOffset), (subCmdStream.getUsed() - subOffset)));
+
+        bool miAtomicFound = false;
+        for (auto itor = find<MI_ATOMIC *>(genCmdList.begin(), genCmdList.end()); itor != genCmdList.end(); itor = find<MI_ATOMIC *>(++itor, genCmdList.end())) {
+            auto miAtomicCmd = genCmdCast<MI_ATOMIC *>(*itor);
+            if (aggregatedEventAddress == miAtomicCmd->getMemoryAddress()) {
+                EXPECT_EQ(getLowPart(expectedIncValue), miAtomicCmd->getOperand1DataDword0());
+                EXPECT_EQ(getHighPart(expectedIncValue), miAtomicCmd->getOperand1DataDword1());
+                miAtomicFound = true;
+            }
+        }
+        EXPECT_TRUE(miAtomicFound);
+    }
+};
+
+HWTEST2_F(SingleH2DEngineAggregatedBcsSplitTests, givenFewerEnginesUsedThanCreatedWhenSubCopySignalsAggregatedEventWithAtomicThenFullSplitIncrementIsProgrammed, IsAtLeastXeHpcCore) {
+    auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
+    if (cmdListHw->isUsingAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+
+    ASSERT_EQ(1u, bcsSplit->h2dCmdLists.size());
+    ASSERT_LT(bcsSplit->h2dCmdLists.size(), bcsSplit->cmdLists.size());
+
+    auto hostPtr = allocHostMem();
+    auto devicePtr = allocDeviceMem(device);
+
+    auto subCmdList = static_cast<CommandListCoreFamily<FamilyType::gfxCoreFamily> *>(bcsSplit->h2dCmdLists[0]);
+    auto subCmdStream = subCmdList->getCmdContainer().getCommandStream();
+    auto subOffset = subCmdStream->getUsed();
+
+    cmdListHw->appendMemoryCopy(devicePtr, hostPtr, copySize, nullptr, 0, nullptr, copyParams);
+
+    expectFullSplitIncrementInAggregatedEventAtomic<FamilyType>(*subCmdStream, subOffset);
+
+    context->freeMem(hostPtr);
+    context->freeMem(devicePtr);
+}
+
+HWTEST2_F(SingleH2DEngineAggregatedBcsSplitTests, givenFewerEnginesUsedThanCreatedWhenRegionSubCopySignalsAggregatedEventWithAtomicThenFullSplitIncrementIsProgrammed, IsAtLeastXeHpcCore) {
+    auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
+    if (cmdListHw->isUsingAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+
+    ASSERT_EQ(1u, bcsSplit->h2dCmdLists.size());
+    ASSERT_LT(bcsSplit->h2dCmdLists.size(), bcsSplit->cmdLists.size());
+
+    auto hostPtr = allocHostMem();
+    auto devicePtr = allocDeviceMem(device);
+
+    auto subCmdList = static_cast<CommandListCoreFamily<FamilyType::gfxCoreFamily> *>(bcsSplit->h2dCmdLists[0]);
+    auto subCmdStream = subCmdList->getCmdContainer().getCommandStream();
+    auto subOffset = subCmdStream->getUsed();
+
+    ze_copy_region_t region = {0, 0, 0, static_cast<uint32_t>(copySize), 1, 1};
+    cmdListHw->appendMemoryCopyRegion(devicePtr, &region, 0, 0, hostPtr, &region, 0, 0, nullptr, 0, nullptr, copyParams);
+
+    expectFullSplitIncrementInAggregatedEventAtomic<FamilyType>(*subCmdStream, subOffset);
+
+    context->freeMem(hostPtr);
+    context->freeMem(devicePtr);
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, whenObtainCalledThenAggregatedEventsCreated, IsAtLeastXeHpcCore) {
@@ -1863,21 +2037,21 @@ HWTEST2_F(AggregatedBcsSplitTests, givenMarkerEventWhenCheckingCompletionThenRes
     auto ptr = allocHostMem();
 
     auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
-    *cmdListHw->inOrderExecInfo->getBaseHostAddress() = 0;
+    *cmdListHw->inOrderExecInfo->getBaseHostAddress(0) = 0;
 
     cmdListHw->appendMemoryCopy(ptr, ptr, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(cmdListHw->inOrderExecInfo->getCounterValue(), bcsSplit->events.getEventResources().packages[0]->marker->getInOrderExecBaseSignalValue());
 
     cmdListHw->appendMemoryCopy(ptr, ptr, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(cmdListHw->inOrderExecInfo->getCounterValue(), bcsSplit->events.getEventResources().packages[1]->marker->getInOrderExecBaseSignalValue());
-    *cmdListHw->inOrderExecInfo->getBaseHostAddress() = 2;
+    *cmdListHw->inOrderExecInfo->getBaseHostAddress(0) = 2;
 
     cmdListHw->appendMemoryCopy(ptr, ptr, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(cmdListHw->inOrderExecInfo->getCounterValue(), bcsSplit->events.getEventResources().packages[0]->marker->getInOrderExecBaseSignalValue());
 
     context->freeMem(ptr);
 
-    *cmdListHw->inOrderExecInfo->getBaseHostAddress() = 3;
+    *cmdListHw->inOrderExecInfo->getBaseHostAddress(0) = 3;
 }
 
 HWTEST2_F(AggregatedBcsSplitTests, givenUserPtrWhenAppendCalledThenCreateOnlyOneTempAlloc, IsAtLeastXeHpcCore) {
@@ -1886,17 +2060,10 @@ HWTEST2_F(AggregatedBcsSplitTests, givenUserPtrWhenAppendCalledThenCreateOnlyOne
 
     auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
 
-    auto &tempAllocList = device->getNEODevice()->getMemoryManager()->getTemporaryAllocationsList();
+    auto &tempAllocList = MockAllocationsList::whiteboxCast(device->getNEODevice()->getMemoryManager()->getTemporaryAllocationsList());
 
     auto countElements = [&tempAllocList]() {
-        auto current = tempAllocList.peekHead();
-        uint32_t count = 0;
-        while (current) {
-            count++;
-            current = current->next;
-        }
-
-        return count;
+        return static_cast<uint32_t>(tempAllocList.peekSize());
     };
 
     EXPECT_EQ(0u, countElements());
@@ -1939,6 +2106,438 @@ HWTEST2_F(AggregatedBcsSplitTests, givenFullCmdBufferWhenAppendCalledThenAllocat
     context->freeMem(ptr);
 }
 
+struct BcsSplitTestable : public BcsSplit {
+    using BcsSplit::BcsSplit;
+    using BcsSplit::clientCount;
+    using BcsSplit::collectRegularCsrs;
+    using BcsSplit::splitSettings;
+};
+
+HWTEST2_F(AggregatedBcsSplitTests, givenNoHighPrioritySecondaryEnginesWhenSetupDeviceWithHighPriorityThenFailWithoutCreatingCmdListsOrTakingClientReference, IsAtLeastXe2HpgCore) {
+    BcsSplitTestable testedBcsSplit(static_cast<L0::Device &>(*device));
+
+    EXPECT_FALSE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    EXPECT_EQ(0u, testedBcsSplit.clientCount);
+    EXPECT_TRUE(testedBcsSplit.cmdLists.empty());
+    EXPECT_TRUE(testedBcsSplit.hpCmdLists.empty());
+
+    EXPECT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, false));
+    EXPECT_EQ(1u, testedBcsSplit.clientCount);
+    EXPECT_EQ(expectedEnginesCount, testedBcsSplit.cmdLists.size());
+
+    testedBcsSplit.releaseResources(false);
+    EXPECT_TRUE(testedBcsSplit.cmdLists.empty());
+}
+
+HWTEST2_F(AggregatedBcsSplitTests, givenMultipleBcsSplitClientsNotDestroyedWhenDeviceBcsSplitResourcesAreReleasedThenAllResourcesAreReleasedAndFurtherReleasesAreIgnored, IsAtLeastXeHpcCore) {
+    auto testedBcsSplit = static_cast<BcsSplitTestable *>(bcsSplit);
+    auto &eventResources = testedBcsSplit->events.getEventResources();
+
+    auto cmdList2 = createCmdList(true);
+    EXPECT_EQ(2u, testedBcsSplit->clientCount);
+
+    ASSERT_NE(nullptr, testedBcsSplit->events.obtainForImmediateSplit(context, 123));
+    EXPECT_EQ(1u, eventResources.allocsForAggregatedEvents.size());
+
+    device->bcsSplitReleaseResources();
+    EXPECT_EQ(0u, testedBcsSplit->clientCount);
+    EXPECT_TRUE(testedBcsSplit->cmdLists.empty());
+    EXPECT_TRUE(eventResources.packages.empty());
+    EXPECT_TRUE(eventResources.allocsForAggregatedEvents.empty());
+
+    cmdList2.reset();
+    EXPECT_EQ(0u, testedBcsSplit->clientCount);
+}
+
+HWTEST2_F(AggregatedBcsSplitTests, givenHighPriorityQueuesNotSupportedWhenSetupDeviceWithHighPriorityThenOnlyRegularSplitCmdListsAreCreatedAndSelected, IsXeHpcCore) {
+    BcsSplitTestable testedBcsSplit(static_cast<L0::Device &>(*device));
+
+    EXPECT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    EXPECT_EQ(expectedEnginesCount, testedBcsSplit.cmdLists.size());
+    EXPECT_TRUE(testedBcsSplit.hpCmdLists.empty());
+
+    const size_t size = expectedEnginesCount * MemoryConstants::gigaByte;
+    EXPECT_EQ(testedBcsSplit.cmdLists.size(), testedBcsSplit.getCmdListsForSplit(TransferDirection::hostToHost, size, true).size());
+
+    testedBcsSplit.releaseResources(false);
+}
+
+struct HighPriorityBcsSplitTests : public AggregatedBcsSplitTests {
+    static constexpr uint32_t splitEnginesMask = 0b11110;
+
+    void SetUp() override {
+        debugManager.flags.ContextGroupSize.set(8);
+        debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
+        debugManager.flags.SplitBcsMaskH2D.set(splitEnginesMask);
+        debugManager.flags.SplitBcsMaskD2H.set(splitEnginesMask);
+        skipHpBcsInitialization = 1;
+        AggregatedBcsSplitTests::SetUp();
+    }
+
+    std::vector<NEO::SecondaryContexts *> getSplitSecondaryContexts() {
+        std::vector<NEO::SecondaryContexts *> splitSecondaryContexts;
+        auto &secondaryEngines = static_cast<NEO::MockDevice *>(device->getNEODevice())->secondaryEngines;
+        for (uint32_t engineId = 0; engineId < NEO::bcsInfoMaskSize; engineId++) {
+            if (!(splitEnginesMask & (1u << engineId))) {
+                continue;
+            }
+            auto it = secondaryEngines.find(NEO::EngineHelpers::getBcsEngineAtIdx(engineId));
+            splitSecondaryContexts.push_back(it == secondaryEngines.end() ? nullptr : &it->second);
+        }
+        return splitSecondaryContexts;
+    }
+
+    bool highPrioritySecondaryEnginesAvailable() {
+        auto splitSecondaryContexts = getSplitSecondaryContexts();
+        return std::all_of(splitSecondaryContexts.begin(), splitSecondaryContexts.end(), [](NEO::SecondaryContexts *secondaryContexts) {
+            return secondaryContexts && secondaryContexts->highPriorityEnginesTotal != 0;
+        });
+    }
+
+    std::vector<uint32_t> getSplitSecondaryCsrsOwningQueueCounts() {
+        std::vector<uint32_t> owningQueueCounts;
+        for (auto secondaryContexts : getSplitSecondaryContexts()) {
+            for (auto &engine : secondaryContexts->engines) {
+                owningQueueCounts.push_back(engine.commandStreamReceiver->getOwningQueueCount());
+            }
+        }
+        return owningQueueCounts;
+    }
+};
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenHighPriorityRequestedWhenSetupDeviceThenHighPrioritySplitCmdListsAreCreatedOnHighPriorityCsrs, IsAtLeastXe2HpgCore) {
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    BcsSplitTestable testedBcsSplit(static_cast<L0::Device &>(*device));
+
+    const auto owningQueueCountsBeforeSetup = getSplitSecondaryCsrsOwningQueueCounts();
+
+    EXPECT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    EXPECT_EQ(1u, testedBcsSplit.clientCount);
+
+    ASSERT_EQ(expectedEnginesCount, testedBcsSplit.cmdLists.size());
+    ASSERT_EQ(expectedEnginesCount, testedBcsSplit.hpCmdLists.size());
+
+    std::vector<NEO::CommandStreamReceiver *> hpCsrs;
+    for (auto hpCmdList : testedBcsSplit.hpCmdLists) {
+        hpCsrs.push_back(hpCmdList->getCsr(false));
+        EXPECT_EQ(1u, hpCsrs.back()->getOwningQueueCount());
+    }
+
+    for (uint32_t i = 0; i < expectedEnginesCount; i++) {
+        auto &regularOsContext = testedBcsSplit.cmdLists[i]->getCsr(false)->getOsContext();
+        auto &hpOsContext = testedBcsSplit.hpCmdLists[i]->getCsr(false)->getOsContext();
+
+        EXPECT_FALSE(regularOsContext.isHighPriority());
+        EXPECT_TRUE(hpOsContext.isHighPriority());
+        EXPECT_EQ(regularOsContext.getEngineType(), hpOsContext.getEngineType());
+    }
+
+    EXPECT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    EXPECT_EQ(2u, testedBcsSplit.clientCount);
+    EXPECT_EQ(expectedEnginesCount, testedBcsSplit.hpCmdLists.size());
+
+    testedBcsSplit.releaseResources(false);
+    EXPECT_EQ(expectedEnginesCount, testedBcsSplit.hpCmdLists.size());
+    for (auto hpCsr : hpCsrs) {
+        EXPECT_EQ(1u, hpCsr->getOwningQueueCount());
+    }
+
+    testedBcsSplit.releaseResources(false);
+    EXPECT_TRUE(testedBcsSplit.cmdLists.empty());
+    EXPECT_TRUE(testedBcsSplit.hpCmdLists.empty());
+    EXPECT_TRUE(testedBcsSplit.hpH2dCmdLists.empty());
+    EXPECT_TRUE(testedBcsSplit.hpD2hCmdLists.empty());
+    EXPECT_EQ(owningQueueCountsBeforeSetup, getSplitSecondaryCsrsOwningQueueCounts());
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenFewerHighPrioritySecondaryEnginesThanRequiredWhenSetupDeviceWithHighPriorityThenAcquiredHighPriorityCsrsAreReleased, IsAtLeastXe2HpgCore) {
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    BcsSplitTestable testedBcsSplit(static_cast<L0::Device &>(*device));
+    ASSERT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, false));
+
+    const auto owningQueueCountsBeforeHighPrioritySetup = getSplitSecondaryCsrsOwningQueueCounts();
+
+    debugManager.flags.SplitBcsRequiredEnginesCount.set(expectedEnginesCount + 1);
+    EXPECT_FALSE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    EXPECT_EQ(1u, testedBcsSplit.clientCount);
+    EXPECT_TRUE(testedBcsSplit.hpCmdLists.empty());
+    EXPECT_EQ(owningQueueCountsBeforeHighPrioritySetup, getSplitSecondaryCsrsOwningQueueCounts());
+
+    debugManager.flags.SplitBcsRequiredEnginesCount.set(expectedEnginesCount);
+    ASSERT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+    ASSERT_EQ(expectedEnginesCount, testedBcsSplit.hpCmdLists.size());
+    for (auto hpCmdList : testedBcsSplit.hpCmdLists) {
+        EXPECT_EQ(1u, hpCmdList->getCsr(false)->getOwningQueueCount());
+    }
+
+    testedBcsSplit.releaseResources(false);
+    testedBcsSplit.releaseResources(false);
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenHighPrioritySplitWhenGettingCmdListsForSplitThenHighPriorityCmdListsAreSelectedOnlyForHighPriority, IsAtLeastXe2HpgCore) {
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    BcsSplit testedBcsSplit(static_cast<L0::Device &>(*device));
+    ASSERT_TRUE(testedBcsSplit.setupDevice(cmdList->getCsr(false), false, true));
+
+    auto contains = [](const std::vector<L0::CommandList *> &cmdLists, L0::CommandList *cmdList) {
+        return std::find(cmdLists.begin(), cmdLists.end(), cmdList) != cmdLists.end();
+    };
+
+    const size_t size = expectedEnginesCount * MemoryConstants::gigaByte;
+
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::hostToLocal, size, true)) {
+        EXPECT_TRUE(contains(testedBcsSplit.hpH2dCmdLists, queue));
+    }
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::localToHost, size, true)) {
+        EXPECT_TRUE(contains(testedBcsSplit.hpD2hCmdLists, queue));
+    }
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::hostToHost, size, true)) {
+        EXPECT_TRUE(contains(testedBcsSplit.hpCmdLists, queue));
+    }
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::hostToLocal, size, false)) {
+        EXPECT_TRUE(contains(testedBcsSplit.h2dCmdLists, queue));
+    }
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::localToHost, size, false)) {
+        EXPECT_TRUE(contains(testedBcsSplit.d2hCmdLists, queue));
+    }
+    for (auto queue : testedBcsSplit.getCmdListsForSplit(TransferDirection::hostToHost, size, false)) {
+        EXPECT_TRUE(contains(testedBcsSplit.cmdLists, queue));
+    }
+
+    testedBcsSplit.releaseResources(false);
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenHighPriorityImmediateCmdListWithBcsSplitWhenAppendingCopyThenHighPrioritySplitCmdListsAreUsed, IsAtLeastXe2HpgCore) {
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    ze_result_t returnValue;
+    ze_command_queue_desc_t desc = {};
+    desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    desc.ordinal = queryCopyOrdinal();
+    desc.priority = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH;
+
+    DestroyableZeUniquePtr<L0::CommandList> hpCmdList(CommandList::createImmediate(device, &desc, false, NEO::EngineGroupType::copy, returnValue));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, returnValue);
+    *hpCmdList->getInOrderExecInfo()->getBaseHostAddress(0) = std::numeric_limits<uint64_t>::max();
+
+    auto hpCmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(hpCmdList.get());
+    ASSERT_TRUE(hpCmdListHw->isBcsSplitEnabled());
+
+    ASSERT_EQ(expectedEnginesCount, bcsSplit->hpCmdLists.size());
+
+    std::vector<TaskCountType> regularTaskCounts;
+    std::vector<TaskCountType> hpTaskCounts;
+    for (uint32_t i = 0; i < expectedEnginesCount; i++) {
+        regularTaskCounts.push_back(bcsSplit->cmdLists[i]->getCsr(false)->peekTaskCount());
+        hpTaskCounts.push_back(bcsSplit->hpCmdLists[i]->getCsr(false)->peekTaskCount());
+    }
+
+    auto hostPtr = allocHostMem();
+    auto devicePtr = allocDeviceMem(device);
+
+    hpCmdListHw->appendMemoryCopy(devicePtr, hostPtr, copySize, nullptr, 0, nullptr, copyParams);
+
+    uint32_t usedHpEngines = 0;
+    for (uint32_t i = 0; i < expectedEnginesCount; i++) {
+        EXPECT_EQ(regularTaskCounts[i], bcsSplit->cmdLists[i]->getCsr(false)->peekTaskCount());
+        if (bcsSplit->hpCmdLists[i]->getCsr(false)->peekTaskCount() > hpTaskCounts[i]) {
+            usedHpEngines++;
+        }
+    }
+    EXPECT_NE(0u, usedHpEngines);
+
+    context->freeMem(hostPtr);
+    context->freeMem(devicePtr);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+DestroyableZeUniquePtr<WhiteBox<L0::CommandListCoreFamily<gfxCoreFamily>>> createClosedRecordedBcsSplitCmdList(L0::Device *device, BcsSplit &bcsSplit) {
+    ze_result_t returnValue = ZE_RESULT_SUCCESS;
+    DestroyableZeUniquePtr<WhiteBox<L0::CommandListCoreFamily<gfxCoreFamily>>> cmdList(static_cast<WhiteBox<L0::CommandListCoreFamily<gfxCoreFamily>> *>(
+        CommandList::create(device, NEO::EngineGroupType::copy, ZE_COMMAND_LIST_FLAG_IN_ORDER, returnValue, false)));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
+    EXPECT_EQ(BcsSplitParams::BcsSplitMode::recorded, cmdList->bcsSplitMode);
+
+    const auto splitCmdListsCount = bcsSplit.cmdLists.size();
+    cmdList->getRegularCmdListsForSplit(splitCmdListsCount, 1, splitCmdListsCount);
+    EXPECT_EQ(splitCmdListsCount, cmdList->subCmdListsForRecordedBcsSplit.size());
+    cmdList->close();
+
+    return cmdList;
+}
+
+DestroyableZeUniquePtr<L0::CommandQueue> createCopyQueue(L0::Device *device, uint32_t copyOrdinal, ze_command_queue_priority_t priority, const ze_queue_priority_desc_t *priorityDesc) {
+    ze_command_queue_desc_t queueDesc = {};
+    queueDesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    queueDesc.pNext = priorityDesc;
+    queueDesc.ordinal = copyOrdinal;
+    queueDesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    queueDesc.priority = priority;
+
+    ze_command_queue_handle_t queueHandle = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, device->createCommandQueue(&queueDesc, &queueHandle));
+    return DestroyableZeUniquePtr<L0::CommandQueue>(L0::CommandQueue::fromHandle(queueHandle));
+}
+
+DestroyableZeUniquePtr<L0::CommandQueue> createCopyQueueWithPriority(L0::Device *device, uint32_t copyOrdinal, ze_command_queue_priority_t priority) {
+    return createCopyQueue(device, copyOrdinal, priority, nullptr);
+}
+
+DestroyableZeUniquePtr<L0::CommandQueue> createCopyQueueWithPriorityLevel(L0::Device *device, uint32_t copyOrdinal, int priorityLevel) {
+    ze_queue_priority_desc_t priorityDesc = {};
+    priorityDesc.stype = ZE_STRUCTURE_TYPE_QUEUE_PRIORITY_DESC;
+    priorityDesc.priority = priorityLevel;
+    return createCopyQueue(device, copyOrdinal, ZE_COMMAND_QUEUE_PRIORITY_NORMAL, &priorityDesc);
+}
+
+void executeOnQueue(L0::CommandQueue *queue, L0::CommandList *cmdList) {
+    ASSERT_NE(nullptr, queue);
+    auto cmdListHandle = cmdList->toHandle();
+    CommandListExecutionInternalOptions internalOptions = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, queue->executeCommandLists(1u, &cmdListHandle, nullptr, internalOptions));
+}
+
+std::vector<TaskCountType> getSplitCsrsTaskCounts(const std::vector<L0::CommandList *> &splitCmdLists) {
+    std::vector<TaskCountType> taskCounts;
+    for (auto splitCmdList : splitCmdLists) {
+        taskCounts.push_back(splitCmdList->getCsr(false)->peekTaskCount());
+    }
+    return taskCounts;
+}
+
+void expectAllTaskCountsIncreased(const std::vector<TaskCountType> &taskCountsBefore, const std::vector<TaskCountType> &taskCountsAfter) {
+    ASSERT_EQ(taskCountsBefore.size(), taskCountsAfter.size());
+    for (size_t i = 0; i < taskCountsBefore.size(); i++) {
+        EXPECT_GT(taskCountsAfter[i], taskCountsBefore[i]);
+    }
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenRecordedBcsSplitRegularCmdListWhenExecutedOnQueuesWithNegativePriorityLevelAndHighPriorityThenHighPrioritySplitCmdListsAreCreatedOnceAndUsed, IsAtLeastXe2HpgCore) {
+    if (!device->getProductHelper().useAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    auto testedBcsSplit = static_cast<BcsSplitTestable *>(bcsSplit);
+    auto regularCmdList = createClosedRecordedBcsSplitCmdList<FamilyType::gfxCoreFamily>(device, *bcsSplit);
+    EXPECT_TRUE(bcsSplit->hpCmdLists.empty());
+
+    const auto clientCountBeforeExecute = testedBcsSplit->clientCount;
+    const auto regularTaskCountsBeforeExecute = getSplitCsrsTaskCounts(bcsSplit->cmdLists);
+
+    auto priorityLevelQueue = createCopyQueueWithPriorityLevel(device, queryCopyOrdinal(), -1);
+    executeOnQueue(priorityLevelQueue.get(), regularCmdList.get());
+
+    ASSERT_EQ(expectedEnginesCount, bcsSplit->hpCmdLists.size());
+    EXPECT_EQ(clientCountBeforeExecute, testedBcsSplit->clientCount);
+    EXPECT_EQ(regularTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+    for (auto hpCmdList : bcsSplit->hpCmdLists) {
+        EXPECT_TRUE(hpCmdList->getCsr(false)->getOsContext().isHighPriority());
+        EXPECT_NE(0u, hpCmdList->getCsr(false)->peekTaskCount());
+    }
+
+    const auto hpCmdListsAfterFirstExecute = bcsSplit->hpCmdLists;
+    const auto hpTaskCountsBeforeSecondExecute = getSplitCsrsTaskCounts(bcsSplit->hpCmdLists);
+
+    auto highPriorityQueue = createCopyQueueWithPriority(device, queryCopyOrdinal(), ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH);
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+
+    EXPECT_EQ(hpCmdListsAfterFirstExecute, bcsSplit->hpCmdLists);
+    expectAllTaskCountsIncreased(hpTaskCountsBeforeSecondExecute, getSplitCsrsTaskCounts(bcsSplit->hpCmdLists));
+    EXPECT_EQ(regularTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenRecordedBcsSplitRegularCmdListWhenExecutedOnNormalPriorityQueuesThenRegularSplitCmdListsAreUsed, IsAtLeastXe2HpgCore) {
+    if (!device->getProductHelper().useAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+
+    auto regularCmdList = createClosedRecordedBcsSplitCmdList<FamilyType::gfxCoreFamily>(device, *bcsSplit);
+
+    auto normalPriorityQueue = createCopyQueueWithPriority(device, queryCopyOrdinal(), ZE_COMMAND_QUEUE_PRIORITY_NORMAL);
+    auto nonNegativePriorityLevelQueue = createCopyQueueWithPriorityLevel(device, queryCopyOrdinal(), 0);
+
+    for (auto queue : {normalPriorityQueue.get(), nonNegativePriorityLevelQueue.get()}) {
+        const auto regularTaskCountsBeforeExecute = getSplitCsrsTaskCounts(bcsSplit->cmdLists);
+
+        executeOnQueue(queue, regularCmdList.get());
+
+        EXPECT_TRUE(bcsSplit->hpCmdLists.empty());
+        expectAllTaskCountsIncreased(regularTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+    }
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenHighPrioritySplitCmdListsCountDifferentThanRegularWhenRecordedBcsSplitRegularCmdListExecutedOnHighPriorityQueueThenRegularSplitCmdListsAreUsed, IsAtLeastXe2HpgCore) {
+    if (!device->getProductHelper().useAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    auto regularCmdList = createClosedRecordedBcsSplitCmdList<FamilyType::gfxCoreFamily>(device, *bcsSplit);
+    auto highPriorityQueue = createCopyQueueWithPriority(device, queryCopyOrdinal(), ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH);
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+    ASSERT_EQ(expectedEnginesCount, bcsSplit->hpCmdLists.size());
+
+    auto removedHpCmdList = bcsSplit->hpCmdLists.back();
+    bcsSplit->hpCmdLists.pop_back();
+
+    const auto regularTaskCountsBeforeExecute = getSplitCsrsTaskCounts(bcsSplit->cmdLists);
+    const auto hpTaskCountsBeforeExecute = getSplitCsrsTaskCounts(bcsSplit->hpCmdLists);
+
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+
+    expectAllTaskCountsIncreased(regularTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+    EXPECT_EQ(hpTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->hpCmdLists));
+
+    bcsSplit->hpCmdLists.push_back(removedHpCmdList);
+}
+
+HWTEST2_F(HighPriorityBcsSplitTests, givenHighPrioritySplitCsrsCollectionFailedWhenRecordedBcsSplitRegularCmdListExecutedOnHighPriorityQueueAgainThenCollectionIsNotRetried, IsAtLeastXe2HpgCore) {
+    if (!device->getProductHelper().useAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+    ASSERT_TRUE(highPrioritySecondaryEnginesAvailable());
+
+    auto testedBcsSplit = static_cast<BcsSplitTestable *>(bcsSplit);
+    auto regularCmdList = createClosedRecordedBcsSplitCmdList<FamilyType::gfxCoreFamily>(device, *bcsSplit);
+    auto highPriorityQueue = createCopyQueueWithPriority(device, queryCopyOrdinal(), ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH);
+
+    const auto owningQueueCountsBeforeExecute = getSplitSecondaryCsrsOwningQueueCounts();
+
+    testedBcsSplit->splitSettings.minRequiredTotalCsrCount = expectedEnginesCount + 1;
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+
+    EXPECT_TRUE(bcsSplit->hpCmdLists.empty());
+    EXPECT_EQ(owningQueueCountsBeforeExecute, getSplitSecondaryCsrsOwningQueueCounts());
+
+    testedBcsSplit->splitSettings.minRequiredTotalCsrCount = expectedEnginesCount;
+    const auto regularTaskCountsBeforeSecondExecute = getSplitCsrsTaskCounts(bcsSplit->cmdLists);
+
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+
+    EXPECT_TRUE(bcsSplit->hpCmdLists.empty());
+    EXPECT_EQ(owningQueueCountsBeforeExecute, getSplitSecondaryCsrsOwningQueueCounts());
+    expectAllTaskCountsIncreased(regularTaskCountsBeforeSecondExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+}
+
+HWTEST2_F(AggregatedBcsSplitTests, givenNoHighPrioritySecondaryEnginesWhenRecordedBcsSplitRegularCmdListExecutedOnHighPriorityQueueThenRegularSplitCmdListsAreUsed, IsAtLeastXe2HpgCore) {
+    if (!device->getProductHelper().useAdditionalBlitProperties()) {
+        GTEST_SKIP();
+    }
+
+    auto regularCmdList = createClosedRecordedBcsSplitCmdList<FamilyType::gfxCoreFamily>(device, *bcsSplit);
+    const auto regularTaskCountsBeforeExecute = getSplitCsrsTaskCounts(bcsSplit->cmdLists);
+
+    auto highPriorityQueue = createCopyQueueWithPriority(device, queryCopyOrdinal(), ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH);
+    executeOnQueue(highPriorityQueue.get(), regularCmdList.get());
+
+    EXPECT_TRUE(bcsSplit->hpCmdLists.empty());
+    expectAllTaskCountsIncreased(regularTaskCountsBeforeExecute, getSplitCsrsTaskCounts(bcsSplit->cmdLists));
+}
+
 struct MultiRootAggregatedBcsSplitTests : public AggregatedBcsSplitTests {
     void SetUp() override {
         expectedNumRootDevices = 2;
@@ -1953,7 +2552,7 @@ HWTEST2_F(MultiRootAggregatedBcsSplitTests, givenRemoteAllocWhenCopyRequestedThe
     auto ptr = allocHostMem();
     auto remoteAlloc = allocDeviceMem(device1);
     auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
-    *cmdListHw->inOrderExecInfo->getBaseHostAddress() = 0;
+    *cmdListHw->inOrderExecInfo->getBaseHostAddress(0) = 0;
 
     cmdListHw->appendMemoryCopy(remoteAlloc, ptr, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(cmdListHw->inOrderExecInfo->getCounterValue(), bcsSplit->events.getEventResources().packages[0]->marker->getInOrderExecBaseSignalValue());
@@ -1961,7 +2560,7 @@ HWTEST2_F(MultiRootAggregatedBcsSplitTests, givenRemoteAllocWhenCopyRequestedThe
     cmdListHw->appendMemoryCopy(ptr, remoteAlloc, copySize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(cmdListHw->inOrderExecInfo->getCounterValue(), bcsSplit->events.getEventResources().packages[1]->marker->getInOrderExecBaseSignalValue());
 
-    *cmdListHw->inOrderExecInfo->getBaseHostAddress() = 2;
+    *cmdListHw->inOrderExecInfo->getBaseHostAddress(0) = 2;
 
     context->freeMem(ptr);
     context->freeMem(remoteAlloc);
@@ -2053,7 +2652,7 @@ HWTEST2_F(MultiTileAggregatedBcsSplitTests, givenMuliTileBcsSplitWhenOffloadEnab
 HWTEST2_F(MultiTileAggregatedBcsSplitTests, givenIncorrectNumberOfTilesWhenCreatingBcsSplitThenDontCreate, IsAtLeastXeHpcCore) {
     debugManager.flags.SplitBcsRequiredTileCount.set(expectedTileCount + 1);
     cmdList.reset();
-    bcsSplit->releaseResources();
+    bcsSplit->releaseResources(false);
     EXPECT_EQ(0u, bcsSplit->cmdLists.size());
 
     cmdList = createCmdList(true);
@@ -2210,13 +2809,6 @@ struct BcsSplitHpFallbackTests : public ::testing::Test {
         }
     };
 
-    struct BcsSplitTestable : public BcsSplit {
-        using BcsSplit::BcsSplit;
-        using BcsSplit::clientCount;
-        using BcsSplit::setupQueues;
-        using BcsSplit::splitSettings;
-    };
-
     void SetUp() override {
         debugManager.flags.SplitBcsAggregatedEventsMode.set(1);
         debugManager.flags.SplitBcsCopy.set(1);
@@ -2279,16 +2871,13 @@ HWTEST2_F(BcsSplitHpFallbackTests, givenRegularEnginesEqualToRequiredCountWhenCr
 
     auto bcsSplit = setupSplitSettings();
 
-    ASSERT_TRUE(bcsSplit->setupQueues());
-    EXPECT_EQ(4u, bcsSplit->cmdLists.size());
+    BcsSplitParams::CsrContainer csrs;
+    ASSERT_TRUE(bcsSplit->collectRegularCsrs(csrs));
+    EXPECT_EQ(4u, csrs.size());
 
-    for (auto cmd : bcsSplit->cmdLists) {
-        auto csr = static_cast<L0::CommandList *>(cmd)->getCsr(false);
+    for (auto csr : csrs) {
         EXPECT_TRUE(csr->getOsContext().isRegular());
     }
-
-    bcsSplit->clientCount = 1u;
-    bcsSplit->releaseResources();
 }
 
 HWTEST2_F(BcsSplitHpFallbackTests, givenRegularEnginesLessThanRequiredCountWhenCreatingBcsSplitThenHpEnginesAreUsed, IsAtLeastXeHpcCore) {
@@ -2296,20 +2885,17 @@ HWTEST2_F(BcsSplitHpFallbackTests, givenRegularEnginesLessThanRequiredCountWhenC
 
     auto bcsSplit = setupSplitSettings();
 
-    ASSERT_TRUE(bcsSplit->setupQueues());
-    EXPECT_EQ(4u, bcsSplit->cmdLists.size());
+    BcsSplitParams::CsrContainer csrs;
+    ASSERT_TRUE(bcsSplit->collectRegularCsrs(csrs));
+    EXPECT_EQ(4u, csrs.size());
 
     bool hasHpEngine = false;
-    for (auto cmd : bcsSplit->cmdLists) {
-        auto csr = static_cast<L0::CommandList *>(cmd)->getCsr(false);
+    for (auto csr : csrs) {
         if (csr->getOsContext().isHighPriority()) {
             hasHpEngine = true;
         }
     }
     EXPECT_TRUE(hasHpEngine);
-
-    bcsSplit->clientCount = 1u;
-    bcsSplit->releaseResources();
 }
 
 HWTEST2_F(BcsSplitHpFallbackTests, givenInsufficientTotalEnginesWhenCreatingBcsSplitThenSetupFails, IsAtLeastXeHpcCore) {
@@ -2319,10 +2905,8 @@ HWTEST2_F(BcsSplitHpFallbackTests, givenInsufficientTotalEnginesWhenCreatingBcsS
 
     auto bcsSplit = setupSplitSettings();
 
-    EXPECT_FALSE(bcsSplit->setupQueues());
-
-    bcsSplit->clientCount = 1u;
-    bcsSplit->releaseResources();
+    BcsSplitParams::CsrContainer csrs;
+    EXPECT_FALSE(bcsSplit->collectRegularCsrs(csrs));
 }
 
 } // namespace ult

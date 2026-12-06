@@ -13,7 +13,11 @@ set(CLOC_SEGFAULT_TEST_SOURCES
     ${NEO_SHARED_DIRECTORY}/os_interface/os_library.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/signal_utils.h
     ${NEO_SHARED_TEST_DIRECTORY}/common/libult/signal_utils_common.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/ult_output_guard.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/debug_helpers.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture.cpp
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture.h
+    ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/stream_capture_os.h
     ${NEO_SOURCE_DIR}/opencl/test/unit_test/offline_compiler/ocloc_tests_configuration.cpp
 )
 
@@ -23,6 +27,8 @@ if(WIN32)
        ${NEO_SHARED_DIRECTORY}/os_interface/windows/os_library_win.cpp
        ${NEO_SHARED_DIRECTORY}/os_interface/windows/os_library_win.h
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/signal_utils.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/stream_capture_windows.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/ult_output_guard_windows.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/windows/sys_calls.cpp
        ${OCLOC_DIRECTORY}/source/utilities/windows/safety_guard_windows.h
        ${OCLOC_DIRECTORY}/source/utilities/windows/seh_exception.cpp
@@ -35,6 +41,8 @@ else()
        ${NEO_SHARED_DIRECTORY}/os_interface/linux/os_library_linux.h
        ${NEO_SHARED_DIRECTORY}/os_interface/linux/sys_calls_linux.cpp
        ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/signal_utils.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/stream_capture_linux.cpp
+       ${NEO_SHARED_TEST_DIRECTORY}/common/os_interface/linux/ult_output_guard_linux.cpp
        ${OCLOC_DIRECTORY}/source/linux/os_library_ocloc_helper.cpp
   )
 endif()
@@ -56,8 +64,10 @@ set(CLOC_SEGFAULT_TEST_INCLUDES
     ${NEO_SOURCE_DIR}
 )
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR(WIN32 AND NOT MSVC AND ${CMAKE_BUILD_TYPE} STREQUAL "Release"))
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_compile_definitions(ocloc_segfault_test PRIVATE SKIP_SEGFAULT_TEST=1)
+elseif(WIN32 AND NOT MSVC)
+  target_compile_definitions(ocloc_segfault_test PRIVATE $<$<CONFIG:Release>:SKIP_SEGFAULT_TEST=1>)
 endif()
 
 get_property(CLOC_FOLDER TARGET ocloc PROPERTY FOLDER)

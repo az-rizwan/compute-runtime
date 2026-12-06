@@ -26,6 +26,7 @@
 #include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/os_interface/os_inc_base.h"
 #include "shared/source/program/kernel_info.h"
+#include "shared/source/program/program_initialization.h"
 #include "shared/source/utilities/isa_pool_allocator.h"
 #include "shared/test/common/compiler_interface/linker_mock.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
@@ -33,6 +34,7 @@
 #include "shared/test/common/helpers/instruction_cache_flush_test_engines.h"
 #include "shared/test/common/helpers/mock_file_io.h"
 #include "shared/test/common/helpers/stream_capture.h"
+#include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_aub_manager.h"
@@ -420,7 +422,7 @@ HWTEST2_PRODUCT_F(ModuleTest, givenNonPatchedTokenThenSurfaceBaseAddressIsCorrec
     auto surfaceStateAddress = reinterpret_cast<RENDER_SURFACE_STATE *>(const_cast<unsigned char *>(surfaceStateAddressRaw));
     EXPECT_EQ(devicePtr, reinterpret_cast<void *>(surfaceStateAddress->getSurfaceBaseAddress()));
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, surfaceStateAddress->getCoherencyType());
+        EXPECT_EQ(UnitTestHelper<FamilyType>::getCoherencyTypeSupported(false), static_cast<uint32_t>(surfaceStateAddress->getCoherencyType()));
     }
 
     Kernel::fromHandle(kernelHandle)->destroy();
@@ -1801,7 +1803,7 @@ TEST_F(ModulePropertyTest, givenCallToGetPropertiesWithoutUnresolvedSymbolsThenF
     EXPECT_EQ(expectedFlags, moduleProperties.flags);
 }
 
-TEST_F(ModulePropertyTest, givenModuleIgcaTargetPropertiesInExtensionChainWhenGettingPropertiesThenUnsupportedFeatureIsReturned) {
+TEST_F(ModulePropertyTest, givenIgcaTargetPropertiesDisabledAndModuleIgcaTargetPropertiesInExtensionChainWhenGettingPropertiesThenUnsupportedFeatureIsReturned) {
     ze_module_igca_target_ext_properties_t igcaTargetProperties = {};
     igcaTargetProperties.stype = ZE_STRUCTURE_TYPE_MODULE_IGCA_TARGET_EXT_PROPERTIES;
     igcaTargetProperties.pNext = nullptr;
@@ -3115,7 +3117,7 @@ HWTEST_F(MultiDeviceModuleSetArgBufferTest,
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
         res = context->mapVirtualMem(ptr, size, phPhysicalMemory, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
-        void *offsetAddress = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(ptr) + size);
+        void *offsetAddress = ptrOffset(ptr, size);
         res = context->mapVirtualMem(offsetAddress, size, phPhysicalMemory2, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
@@ -3202,7 +3204,7 @@ HWTEST_F(MultiDeviceModuleSetArgBufferTest,
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
         res = context->mapVirtualMem(ptr, size, phPhysicalMemory, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
-        void *offsetAddress = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(ptr) + size);
+        void *offsetAddress = ptrOffset(ptr, size);
         res = context->mapVirtualMem(offsetAddress, size, phPhysicalMemory2, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
@@ -3343,10 +3345,10 @@ HWTEST_F(MultiDeviceModuleSetArgBufferTest,
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
         res = context->mapVirtualMem(ptr, size, phPhysicalMemory, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
-        void *offsetAddress = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(ptr) + size);
+        void *offsetAddress = ptrOffset(ptr, size);
         res = context->mapVirtualMem(offsetAddress, size, phPhysicalMemory2, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
-        void *offsetAddress2 = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(ptr) + (size * 2));
+        void *offsetAddress2 = ptrOffset(ptr, size * 2);
         res = context->mapVirtualMem(offsetAddress2, size, phPhysicalMemory3, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
         EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
@@ -3465,10 +3467,10 @@ struct MockModuleTU : public L0::ModuleTranslationUnit {
         return buildFromIntermediate(IGC::CodeType::spirV, input, inputSize, buildOptions, internalBuildOptions, pConstants);
     }
 
-    ze_result_t createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions, const ze_module_constants_t *pConstants) override {
+    ze_result_t createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions) override {
         debugManager.flags.FailBuildProgramWithStatefulAccess.set(0);
         wasCreateFromNativeBinaryCalled = true;
-        return L0::ModuleTranslationUnit::createFromNativeBinary(input, inputSize, internalBuildOptions, pConstants);
+        return L0::ModuleTranslationUnit::createFromNativeBinary(input, inputSize, internalBuildOptions);
     }
 
     ze_result_t processUnpackedBinary() override {
@@ -4190,7 +4192,7 @@ HWTEST_F(ModuleTranslationUnitTest, WhenCreatingFromNativeBinaryThenSetsUpRequir
     emptyProgram.elfHeader->machine = copyHwInfo.platform.eProductFamily;
     L0::ModuleTranslationUnit moduleTuValid(this->device);
     ze_result_t result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-    result = moduleTuValid.createFromNativeBinary(reinterpret_cast<const char *>(emptyProgram.storage.data()), emptyProgram.storage.size(), "", nullptr);
+    result = moduleTuValid.createFromNativeBinary(reinterpret_cast<const char *>(emptyProgram.storage.data()), emptyProgram.storage.size(), "");
     const char *pStr = nullptr;
     std::string emptyString = "";
     zeDriverGetLastErrorDescription(this->device->getDriverHandle(), &pStr);
@@ -4200,7 +4202,7 @@ HWTEST_F(ModuleTranslationUnitTest, WhenCreatingFromNativeBinaryThenSetsUpRequir
     emptyProgram.elfHeader->machine = copyHwInfo.platform.eProductFamily;
     ++emptyProgram.elfHeader->machine;
     L0::ModuleTranslationUnit moduleTuInvalid(this->device);
-    result = moduleTuInvalid.createFromNativeBinary(reinterpret_cast<const char *>(emptyProgram.storage.data()), emptyProgram.storage.size(), "", nullptr);
+    result = moduleTuInvalid.createFromNativeBinary(reinterpret_cast<const char *>(emptyProgram.storage.data()), emptyProgram.storage.size(), "");
     zeDriverGetLastErrorDescription(this->device->getDriverHandle(), &pStr);
     EXPECT_NE(0, strcmp(pStr, emptyString.c_str()));
     EXPECT_EQ(ZE_RESULT_ERROR_MODULE_BUILD_FAILURE, result);
@@ -4238,7 +4240,7 @@ HWTEST_F(ModuleTranslationUnitTest, WhenCreatingFromNativeBinaryThenSetsUpPacked
     moduleTuValid.setDummyKernelInfo();
 
     ze_result_t result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-    result = moduleTuValid.createFromNativeBinary(reinterpret_cast<const char *>(arData.data()), arData.size(), "", nullptr);
+    result = moduleTuValid.createFromNativeBinary(reinterpret_cast<const char *>(arData.data()), arData.size(), "");
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
     EXPECT_EQ(moduleTuValid.processUnpackedBinaryCalled, 1u);
     EXPECT_NE(moduleTuValid.packedDeviceBinarySize, arData.size());
@@ -4254,7 +4256,7 @@ HWTEST_F(ModuleTranslationUnitTest, WhenCreatingFromZebinThenDontAppendAllowZebi
     zebin.elfHeader->machine = copyHwInfo.platform.eProductFamily;
     L0::ModuleTranslationUnit moduleTu(this->device);
     ze_result_t result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-    result = moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "", nullptr);
+    result = moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "");
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
 
     auto expectedOptions = "";
@@ -4279,163 +4281,13 @@ HWTEST_F(ModuleTranslationUnitTest, GivenZebinWithSpecConstantsWhenCreatingFromN
 
     L0::ModuleTranslationUnit moduleTu(this->device);
     ze_result_t result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-    result = moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "", nullptr);
+    result = moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "");
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
 
     ASSERT_EQ(3u, moduleTu.specConstantsValues.size());
     EXPECT_EQ(100u, moduleTu.specConstantsValues[1u]);
     EXPECT_EQ(200u, moduleTu.specConstantsValues[2u]);
     EXPECT_EQ(300u, moduleTu.specConstantsValues[3u]);
-}
-
-struct NativeBinarySpecConstantsTest : public ModuleTranslationUnitTest {
-    void SetUp() override {
-        ModuleTranslationUnitTest::SetUp();
-
-        auto copyHwInfo = device->getNEODevice()->getHardwareInfo();
-        device->getCompilerProductHelper().adjustHwInfoForIgc(copyHwInfo);
-        zebin.elfHeader->machine = copyHwInfo.platform.eProductFamily;
-        zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_MISC, NEO::Zebin::Elf::SectionNames::specConstantsIds,
-                            ArrayRef<const uint8_t>::fromAny(recordedSpecConstantsIds, std::size(recordedSpecConstantsIds)));
-        zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_MISC, NEO::Zebin::Elf::SectionNames::specConstantsValues,
-                            ArrayRef<const uint8_t>::fromAny(recordedSpecConstantsValues, std::size(recordedSpecConstantsValues)));
-
-        mockCompiler = new MockCompilerInterfaceWithSpecConstants<uint32_t, uint64_t>(numModuleSpecConstants);
-        auto &rootDeviceEnvironment = this->neoDevice->executionEnvironment->rootDeviceEnvironments[this->neoDevice->getRootDeviceIndex()];
-        rootDeviceEnvironment->compilerInterface.reset(mockCompiler);
-
-        requestedSpecConstants.numConstants = 1;
-        requestedSpecConstants.pConstantIds = &requestedSpecConstantId;
-        requestedSpecConstants.pConstantValues = requestedSpecConstantValues;
-    }
-
-    ArrayRef<const uint8_t> getSpirv() const {
-        return ArrayRef<const uint8_t>::fromAny(spirv.data(), spirv.size());
-    }
-
-    ze_result_t createFromZebin(MockModuleTranslationUnit &moduleTu) {
-        return moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "", &requestedSpecConstants);
-    }
-
-    static constexpr uint32_t numModuleSpecConstants = 2u;
-    const uint32_t recordedSpecConstantsIds[2] = {0u, 2u};
-    const uint64_t recordedSpecConstantsValues[2] = {10u, 20u};
-    const std::string spirv{"\x07\x23\x02\x03SPIR-V module with specialization constants"};
-    ZebinTestData::ValidEmptyProgram<> zebin;
-    MockCompilerInterfaceWithSpecConstants<uint32_t, uint64_t> *mockCompiler = nullptr;
-    uint32_t requestedSpecConstantId = 2u;
-    uint64_t requestedSpecConstantValue = 20u;
-    const void *requestedSpecConstantValues[1] = {&requestedSpecConstantValue};
-    ze_module_constants_t requestedSpecConstants = {};
-};
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeBinaryWithSpirvWhenCreatingWithSpecConstantsEqualToRecordedOnesThenNativeBinaryIsReused) {
-    zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_SPIRV, NEO::Zebin::Elf::SectionNames::spv, getSpirv());
-
-    MockModuleTranslationUnit moduleTu(this->device);
-    moduleTu.processUnpackedBinaryCallBase = false;
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, createFromZebin(moduleTu));
-    EXPECT_EQ(1u, mockCompiler->getSpecConstantsInfoCalled);
-    EXPECT_EQ(IGC::CodeType::invalid, moduleTu.passedSrcType);
-    EXPECT_EQ(1u, moduleTu.processUnpackedBinaryCalled);
-    EXPECT_EQ((NEO::specConstValuesMap{{0u, 10u}, {2u, 20u}}), moduleTu.specConstantsValues);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeModuleWithSpirvWhenInitializingWithDifferentSpecConstantsThenModuleIsRebuiltFromSpirvWithMergedSpecConstants) {
-    zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_SPIRV, NEO::Zebin::Elf::SectionNames::spv, getSpirv());
-    requestedSpecConstantValue = 30u;
-
-    ze_module_desc_t moduleDesc = {ZE_STRUCTURE_TYPE_MODULE_DESC};
-    moduleDesc.format = ZE_MODULE_FORMAT_NATIVE;
-    moduleDesc.pInputModule = zebin.storage.data();
-    moduleDesc.inputSize = zebin.storage.size();
-    moduleDesc.pConstants = &requestedSpecConstants;
-
-    Module module(device, nullptr, ModuleType::user);
-    auto moduleTu = new MockModuleTranslationUnit(device);
-    moduleTu->processUnpackedBinaryCallBase = false;
-    module.translationUnit.reset(moduleTu);
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, module.initialize(&moduleDesc, neoDevice));
-    EXPECT_EQ(IGC::CodeType::spirV, moduleTu->passedSrcType);
-    EXPECT_EQ(ModuleTranslationUnit::CompilationMode::build, moduleTu->passedCompilationMode);
-    EXPECT_EQ((NEO::specConstValuesMap{{0u, 10u}, {2u, 30u}}), moduleTu->specConstantsValues);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenFatArchiveWithGenericIrWhenCreatingFromNativeBinaryWithDifferentSpecConstantsThenModuleIsRebuiltFromGenericIr) {
-    requestedSpecConstantValue = 30u;
-
-    MockElfEncoder<> genericIrEncoder;
-    genericIrEncoder.getElfFileHeader().type = NEO::Elf::ET_OPENCL_OBJECTS;
-    genericIrEncoder.appendSection(NEO::Elf::SHT_OPENCL_SPIRV, NEO::Elf::SectionNamesOpenCl::spirvObject, getSpirv());
-    const auto genericIr = genericIrEncoder.encode();
-
-    NEO::Ar::ArEncoder arEncoder{true};
-    const std::string productAbbreviation = NEO::hardwarePrefix[device->getHwInfo().platform.eProductFamily];
-    ASSERT_TRUE(arEncoder.appendFileEntry("64." + productAbbreviation, zebin.storage));
-    ASSERT_TRUE(arEncoder.appendFileEntry("generic_ir", genericIr));
-    const auto arData = arEncoder.encode();
-
-    MockModuleTranslationUnit moduleTu(this->device);
-    moduleTu.processUnpackedBinaryCallBase = false;
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, moduleTu.createFromNativeBinary(reinterpret_cast<const char *>(arData.data()), arData.size(), "", &requestedSpecConstants));
-    EXPECT_EQ(IGC::CodeType::spirV, moduleTu.passedSrcType);
-    EXPECT_EQ((NEO::specConstValuesMap{{0u, 10u}, {2u, 30u}}), moduleTu.specConstantsValues);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeBinaryWithoutIntermediateRepresentationWhenCreatingWithSpecConstantsThenInvalidArgumentIsReturned) {
-    MockModuleTranslationUnit moduleTu(this->device);
-
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, createFromZebin(moduleTu));
-    EXPECT_EQ(0u, mockCompiler->getSpecConstantsInfoCalled);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeBinaryWithPisaWhenCreatingWithDifferentSpecConstantsThenModuleIsRebuiltFromPisaWithMergedSpecConstants) {
-    const std::string pisa{"pisa module"};
-    zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_PISA, NEO::Zebin::Elf::SectionNames::pisa, ArrayRef<const uint8_t>::fromAny(pisa.data(), pisa.size()));
-    requestedSpecConstantValue = 30u;
-
-    MockModuleTranslationUnit moduleTu(this->device);
-    moduleTu.processUnpackedBinaryCallBase = false;
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, createFromZebin(moduleTu));
-    EXPECT_EQ(NEO::pisaCodeType, mockCompiler->receivedSpecConstantsCodeType);
-    EXPECT_EQ(NEO::pisaCodeType, moduleTu.passedSrcType);
-    EXPECT_EQ((NEO::specConstValuesMap{{0u, 10u}, {2u, 30u}}), moduleTu.specConstantsValues);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeBinaryWithoutIntermediateRepresentationWhenCreatingWithEmptySpecConstantsThenNativeBinaryIsUsed) {
-    requestedSpecConstants.numConstants = 0;
-
-    MockModuleTranslationUnit moduleTu(this->device);
-    moduleTu.processUnpackedBinaryCallBase = false;
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, createFromZebin(moduleTu));
-    EXPECT_EQ(1u, moduleTu.processUnpackedBinaryCalled);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNativeBinaryWithSpirvWhenCreatingWithUnknownSpecConstantIdThenModuleBuildFailureIsReturned) {
-    zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_SPIRV, NEO::Zebin::Elf::SectionNames::spv, getSpirv());
-    requestedSpecConstantId = 7u;
-
-    MockModuleTranslationUnit moduleTu(this->device);
-
-    EXPECT_EQ(ZE_RESULT_ERROR_MODULE_BUILD_FAILURE, createFromZebin(moduleTu));
-    EXPECT_EQ(IGC::CodeType::invalid, moduleTu.passedSrcType);
-}
-
-HWTEST_F(NativeBinarySpecConstantsTest, GivenNoCompilerWhenCreatingFromNativeBinaryWithSpirvAndSpecConstantsThenDependencyUnavailableIsReturned) {
-    zebin.appendSection(NEO::Zebin::Elf::SHT_ZEBIN_SPIRV, NEO::Zebin::Elf::SectionNames::spv, getSpirv());
-    auto &rootDeviceEnvironment = this->neoDevice->executionEnvironment->rootDeviceEnvironments[this->neoDevice->getRootDeviceIndex()];
-    rootDeviceEnvironment->compilerInterface.reset(nullptr);
-    VariableBackup<const char *> frontEndDllNameBackup(&Os::frontEndDllName, "_invalidFCL");
-    auto igcNameGuard = NEO::pushIgcDllName("_invalidIGC");
-
-    MockModuleTranslationUnit moduleTu(this->device);
-
-    EXPECT_EQ(ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE, createFromZebin(moduleTu));
 }
 
 HWTEST_F(ModuleTranslationUnitTest, GivenOneApiPvcSendWarWaEnvFalseAndFileWithIntermediateCodeWhenCreatingModuleFromNativeBinaryThenModuleIsRecompiledWithInternalOption) {
@@ -4537,7 +4389,7 @@ kernels:
     MockModule mockModule{this->device, nullptr, ModuleType::user};
     auto maxWorkGroupSize = static_cast<uint32_t>(this->neoDevice->deviceInfo.maxWorkGroupSize);
     auto mockTU = mockModule.translationUnit.get();
-    auto result = mockTU->createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "", nullptr);
+    auto result = mockTU->createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "");
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
 
     auto &defaultKernelDescriptor = mockTU->programInfo.kernelInfos[0]->kernelDescriptor;
@@ -4546,12 +4398,12 @@ kernels:
     EXPECT_EQ(mockModule.getMaxGroupSize(reducedKernelDescriptor), (maxWorkGroupSize >> 1));
 
     uint32_t groupSize[3] = {8, 4, (maxWorkGroupSize >> 5)}; // default max WGS
-    Mock<KernelImp> defaultKernel;
+    Mock<KernelImp> defaultKernel(device->getNEODevice()->getGmmHelper());
     defaultKernel.module = &mockModule;
     defaultKernel.descriptor.kernelAttributes = defaultKernelDescriptor.kernelAttributes;
     EXPECT_EQ(ZE_RESULT_SUCCESS, defaultKernel.setGroupSize(groupSize[0], groupSize[1], groupSize[2]));
 
-    Mock<KernelImp> reducedKernel;
+    Mock<KernelImp> reducedKernel(device->getNEODevice()->getGmmHelper());
     reducedKernel.module = &mockModule;
     reducedKernel.descriptor.kernelAttributes = reducedKernelDescriptor.kernelAttributes;
     EXPECT_EQ(ZE_RESULT_ERROR_INVALID_GROUP_SIZE_DIMENSION, reducedKernel.setGroupSize(groupSize[0], groupSize[1], groupSize[2]));
@@ -4584,7 +4436,7 @@ kernels:
     MockModule mockModule{this->device, nullptr, ModuleType::user};
     auto maxWorkGroupSize = static_cast<uint32_t>(this->neoDevice->deviceInfo.maxWorkGroupSize);
     auto mockTU = mockModule.translationUnit.get();
-    auto result = mockTU->createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "", nullptr);
+    auto result = mockTU->createFromNativeBinary(reinterpret_cast<const char *>(zebin.storage.data()), zebin.storage.size(), "");
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
 
     auto &defaultKernelDescriptor = mockTU->programInfo.kernelInfos[0]->kernelDescriptor;
@@ -4593,7 +4445,7 @@ kernels:
     EXPECT_EQ(mockModule.getMaxGroupSize(reducedKernelDescriptor), (maxWorkGroupSize >> 1));
 
     uint32_t groupSize[3] = {0u, 0u, 0u};
-    Mock<KernelImp> defaultKernel;
+    Mock<KernelImp> defaultKernel(device->getNEODevice()->getGmmHelper());
     defaultKernel.module = &mockModule;
     defaultKernel.descriptor.kernelAttributes = defaultKernelDescriptor.kernelAttributes;
     EXPECT_EQ(ZE_RESULT_SUCCESS, defaultKernel.suggestGroupSize(4096u, 4096u, 4096u, &groupSize[0], &groupSize[1], &groupSize[2]));
@@ -4606,7 +4458,7 @@ kernels:
     EXPECT_LE(groupSize[0] * groupSize[1] * groupSize[2], maxWorkGroupSize);
 
     groupSize[0] = groupSize[1] = groupSize[2] = 0u;
-    Mock<KernelImp> reducedKernel;
+    Mock<KernelImp> reducedKernel(device->getNEODevice()->getGmmHelper());
     reducedKernel.module = &mockModule;
     reducedKernel.descriptor.kernelAttributes = reducedKernelDescriptor.kernelAttributes;
     EXPECT_EQ(ZE_RESULT_SUCCESS, reducedKernel.suggestGroupSize(maxWorkGroupSize, 1u, 1u, &groupSize[0], &groupSize[1], &groupSize[2]));
@@ -4887,6 +4739,59 @@ kernels:
 
     EXPECT_EQ(2u, usmConstantSurfaceAllocPool->freeSVMAllocCalled);
     EXPECT_EQ(2u, usmGlobalSurfaceAllocPool->freeSVMAllocCalled);
+}
+
+TEST_F(ModuleTranslationUnitTest, GivenUsmPoolsAnd2MBLocalMemAlignmentEnabledAndGlobalBuffersUsedByGpuWhenModuleTranslationUnitIsDestroyedThenTheirPoolChunksAreNotReusedUntilGpuWorkCompletes) {
+    auto usmConstantSurfaceAllocPool = new MockUsmMemAllocPool;
+    auto usmGlobalSurfaceAllocPool = new MockUsmMemAllocPool;
+
+    neoDevice->resetUsmConstantSurfaceAllocPool(usmConstantSurfaceAllocPool);
+    neoDevice->resetUsmGlobalSurfaceAllocPool(usmGlobalSurfaceAllocPool);
+
+    auto mockProductHelper = new MockProductHelper;
+    neoDevice->getRootDeviceEnvironmentRef().productHelper.reset(mockProductHelper);
+    mockProductHelper->is2MBLocalMemAlignmentEnabledResult = true;
+
+    auto svmAllocsManager = device->getDriverHandle()->getSvmAllocsManager();
+    std::vector<unsigned char> initData(1024, 0x5B);
+    ::WhiteBox<NEO::LinkerInput> linkerInput;
+    linkerInput.traits.exportsGlobalConstants = true;
+    linkerInput.traits.exportsGlobalVariables = true;
+
+    auto moduleTu = std::make_unique<L0::ModuleTranslationUnit>(this->device);
+    moduleTu->globalConstBuffer.reset(allocateGlobalsSurface(svmAllocsManager, *neoDevice, initData.size(), 0u, true, &linkerInput, initData.data()));
+    moduleTu->globalVarBuffer.reset(allocateGlobalsSurface(svmAllocsManager, *neoDevice, initData.size(), 0u, false, &linkerInput, initData.data()));
+    ASSERT_NE(nullptr, moduleTu->globalConstBuffer);
+    ASSERT_NE(nullptr, moduleTu->globalVarBuffer);
+    const auto releasedConstAddress = moduleTu->globalConstBuffer->getGpuAddress();
+    const auto releasedVarAddress = moduleTu->globalVarBuffer->getGpuAddress();
+    EXPECT_TRUE(usmConstantSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(releasedConstAddress)));
+    EXPECT_TRUE(usmGlobalSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(releasedVarAddress)));
+
+    auto csr = neoDevice->getDefaultEngine().commandStreamReceiver;
+    const auto notReadyTaskCount = *csr->getTagAddress() + 1;
+    moduleTu->globalConstBuffer->getGraphicsAllocation()->updateTaskCount(notReadyTaskCount, csr->getOsContext().getContextId());
+    moduleTu->globalVarBuffer->getGraphicsAllocation()->updateTaskCount(notReadyTaskCount, csr->getOsContext().getContextId());
+
+    moduleTu.reset();
+
+    std::unique_ptr<SharedPoolAllocation> newConstBuffer(allocateGlobalsSurface(svmAllocsManager, *neoDevice, initData.size(), 0u, true, &linkerInput, initData.data()));
+    std::unique_ptr<SharedPoolAllocation> newVarBuffer(allocateGlobalsSurface(svmAllocsManager, *neoDevice, initData.size(), 0u, false, &linkerInput, initData.data()));
+    ASSERT_NE(nullptr, newConstBuffer);
+    ASSERT_NE(nullptr, newVarBuffer);
+    EXPECT_TRUE(usmConstantSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(newConstBuffer->getGpuAddress())));
+    EXPECT_TRUE(usmGlobalSurfaceAllocPool->isInPoolRange(reinterpret_cast<void *>(newVarBuffer->getGpuAddress())));
+    EXPECT_NE(releasedConstAddress, newConstBuffer->getGpuAddress());
+    EXPECT_NE(releasedVarAddress, newVarBuffer->getGpuAddress());
+
+    EXPECT_EQ(1u, usmConstantSurfaceAllocPool->deferredFreeChunks.size());
+    EXPECT_EQ(1u, usmGlobalSurfaceAllocPool->deferredFreeChunks.size());
+
+    *csr->getTagAddress() = notReadyTaskCount;
+    usmConstantSurfaceAllocPool->reclaimDeferredFreeChunks();
+    usmGlobalSurfaceAllocPool->reclaimDeferredFreeChunks();
+    EXPECT_TRUE(usmConstantSurfaceAllocPool->deferredFreeChunks.empty());
+    EXPECT_TRUE(usmGlobalSurfaceAllocPool->deferredFreeChunks.empty());
 }
 
 HWTEST_F(ModuleTranslationUnitTest, WithNoCompilerWhenCallingBuildFromSpirvThenFailureReturned) {
@@ -5194,7 +5099,9 @@ HWTEST2_F(ModuleTranslationUnitTest, givenDefaultL1CachePolicyWhenGetInternalOpt
     result = moduleTu.buildFromSpirV("", 0U, nullptr, "", nullptr);
     EXPECT_EQ(result, ZE_RESULT_SUCCESS);
     EXPECT_EQ(moduleTu.processUnpackedBinaryCalled, 1u);
-    EXPECT_NE(pMockCompilerInterface->inputInternalOptions.find("-cl-store-cache-default=30 -cl-load-cache-default=25"), std::string::npos);
+    auto cachingPolicyOptions = this->neoDevice->getCompilerProductHelper().getCachingPolicyOptions(false);
+    ASSERT_NE(nullptr, cachingPolicyOptions);
+    EXPECT_NE(pMockCompilerInterface->inputInternalOptions.find(cachingPolicyOptions), std::string::npos);
 }
 
 HWTEST_F(ModuleTranslationUnitTest, givenForceToStatelessRequiredWhenBuildingModuleThen4GbBuffersAreRequired) {
@@ -5273,7 +5180,7 @@ HWTEST_F(PrintfModuleTest, GivenModuleWithPrintfWhenKernelIsCreatedThenPrintfAll
     ze_result_t result = ZE_RESULT_SUCCESS;
     auto module = std::unique_ptr<L0::Module>(Module::create(device, &moduleDesc, nullptr, ModuleType::user, &result));
 
-    auto kernel = std::make_unique<Mock<KernelImp>>();
+    auto kernel = std::make_unique<Mock<KernelImp>>(device->getNEODevice()->getGmmHelper());
     ASSERT_NE(nullptr, kernel);
 
     kernel->setModule(module.get());
@@ -6056,7 +5963,7 @@ TEST_F(ModuleInitializeTest, whenModuleInitializeIsCalledThenCorrectResultIsRetu
     class MyMockModuleTU : public MockModuleTU {
       public:
         using MockModuleTU::MockModuleTU;
-        ze_result_t createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions, const ze_module_constants_t *pConstants) override {
+        ze_result_t createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions) override {
             programInfo.kernelInfos[0]->heapInfo.pKernelHeap = &mockKernelHeap;
             programInfo.kernelInfos[0]->heapInfo.kernelHeapSize = 4;
             return ZE_RESULT_SUCCESS;

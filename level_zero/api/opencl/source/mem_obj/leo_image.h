@@ -7,13 +7,19 @@
 
 #pragma once
 #include "level_zero/api/opencl/source/mem_obj/leo_mem_obj.h"
-#include "level_zero/core/source/image/image_imp.h"
 
 #include <array>
 #include <map>
 #include <vector>
 
+namespace L0 {
+struct Device;
+struct ImageImp;
+} // namespace L0
+
 namespace NEO {
+struct ImageInfo;
+
 namespace LEO {
 
 class ClDevice;
@@ -44,24 +50,20 @@ class Image : public MemObj {
                         size_t paramValueSize,
                         void *paramValue,
                         size_t *paramValueSizeRet);
+    cl_image_desc getClImageDesc() const;
 
     size_t calculateTotalSizeForImage(const std::array<size_t, 3> &sizes) const;
     size_t calculateHostPtrSizeForImage(const std::array<size_t, 3> &sizes, const MipLevelHostLayout &layout) const;
     size_t calculateHostPtrOffsetForImage(const std::array<size_t, 3> &origin, const MipLevelHostLayout &layout) const;
     MipLevelHostLayout getMipLevelHostLayout(uint32_t mipLevel) const;
-    size_t getHostRowPitch() const;
-    size_t getHostSlicePitch() const;
 
     void getOsSpecificImageInfo(const cl_mem_info &paramName, size_t *srcParamSize, void **srcParam);
 
-    cl_mem_object_type getClObjectType() final;
+    cl_mem_object_type getClObjectType() const final;
     size_t getApiSize() const final;
     size_t getHostptrSize() const;
     bool isCompressionEnabled() final;
     GraphicsAllocation *getGraphicsAllocation(uint32_t rootDeviceIndex) final;
-    void resetGraphicsAllocation(GraphicsAllocation *newGraphicsAllocation) final {};
-    void removeGraphicsAllocation(uint32_t rootDeviceIndex) final {};
-    void checkUsageAndReleaseOldAllocation(uint32_t rootDeviceIndex) final {};
 
     ze_image_handle_t getL0Handle() const { return this->imageHandle; }
     ze_image_handle_t getL0Handle(uint32_t rootDeviceIndex) const {
@@ -70,16 +72,24 @@ class Image : public MemObj {
     }
     void addPerDeviceHandle(uint32_t rootDeviceIndex, ze_image_handle_t handle) { this->perDeviceImageHandles[rootDeviceIndex] = handle; }
     std::vector<ze_image_handle_t> getL0Handles() const;
-    L0::ImageImp *getL0Object() const { return static_cast<L0::ImageImp *>(L0::Image::fromHandle(this->imageHandle)); }
-    L0::ImageImp *getL0Object(uint32_t rootDeviceIndex) const { return static_cast<L0::ImageImp *>(L0::Image::fromHandle(this->getL0Handle(rootDeviceIndex))); }
+    L0::ImageImp *getL0Object() const;
+    L0::ImageImp *getL0Object(uint32_t rootDeviceIndex) const;
     cl_image_format getOriginalFormat() const { return this->originalFormat; }
 
     bool isMultiDevice() const { return !this->perDeviceImageHandles.empty(); }
     void setOwnerRootDeviceIndex(uint32_t rootDeviceIndex) { this->currentOwnerRootDeviceIndex = rootDeviceIndex; }
     void migrateTo(ze_command_list_handle_t cmdList, uint32_t targetRootDeviceIndex, bool outOfOrder,
-                   uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
+                   uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents) {
+        if (this->perDeviceImageHandles.empty() || this->associatedMemObject != nullptr) {
+            return;
+        }
+        this->migrateMultiDeviceImageTo(cmdList, targetRootDeviceIndex, outOfOrder, numWaitEvents, phWaitEvents);
+    }
     ze_result_t appendFill(ze_command_list_handle_t cmdList, ClDevice *device, const void *fillColor, const size_t *origin, const size_t *region,
                            ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
+    static ze_result_t appendFillWithBuiltin(ze_command_list_handle_t cmdList, L0::Device *l0Device, ze_image_handle_t l0Image, const cl_image_format &originalFormat,
+                                             const void *fillColor, const ze_image_region_t &fillRegion, uint32_t mipLevel,
+                                             ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
 
     size_t getHostPtrRowPitch() const { return hostPtrRowPitch; }
     size_t getHostPtrSlicePitch() const { return hostPtrSlicePitch; }
@@ -87,8 +97,11 @@ class Image : public MemObj {
     void setHostPtrSlicePitch(size_t pitch) { hostPtrSlicePitch = pitch; }
 
   protected:
-    std::array<size_t, 3> getMipLevelHostSizes(uint32_t mipLevel) const;
-    size_t calculateHostPtrOffsetInMipLevel(const std::array<size_t, 3> &origin, const MipLevelHostLayout &layout) const;
+    const ImageInfo &getImgInfo() const;
+    size_t getHostRowPitch(const ImageInfo &imgInfo) const;
+    size_t getHostSlicePitch(const ImageInfo &imgInfo) const;
+    void migrateMultiDeviceImageTo(ze_command_list_handle_t cmdList, uint32_t targetRootDeviceIndex, bool outOfOrder,
+                                   uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
 
     cl_uint mediaPlane = 0;
     ze_image_handle_t imageHandle = nullptr;

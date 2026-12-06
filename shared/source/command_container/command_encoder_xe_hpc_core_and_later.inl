@@ -36,11 +36,6 @@ void EncodeBatchBufferStartOrEnd<Family>::appendBatchBufferStart(MI_BATCH_BUFFER
 }
 
 template <typename Family>
-inline void EncodeAtomic<Family>::setMiAtomicAddress(MI_ATOMIC &atomic, uint64_t writeAddress) {
-    atomic.setMemoryAddress(writeAddress);
-}
-
-template <typename Family>
 template <typename InterfaceDescriptorType>
 void EncodeDispatchKernel<Family>::programBarrierEnable(InterfaceDescriptorType &interfaceDescriptor,
                                                         const KernelDescriptor &kernelDescriptor) {
@@ -73,7 +68,7 @@ void EncodeMemoryPrefetch<Family>::programMemoryPrefetch(LinearStream &commandSt
     auto gmmHelper = rootDeviceEnvironment.getGmmHelper();
 
     auto usage = CacheSettingsHelper::getGmmUsageType(graphicsAllocation.getAllocationType(), false, productHelper, hwInfo);
-    uint32_t mocs = gmmHelper->getMOCS(usage);
+    uint32_t mocs = gmmHelper->getMOCS(*graphicsAllocation.getDefaultGmm(), usage);
 
     uint64_t gpuVa = gmmHelper->decanonize(graphicsAllocation.getGpuAddress()) + offset;
 

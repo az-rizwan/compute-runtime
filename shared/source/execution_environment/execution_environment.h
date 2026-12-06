@@ -7,23 +7,25 @@
 
 #pragma once
 #include "shared/source/debugger/debugger.h"
-#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/helpers/device_hierarchy_mode.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 #include "shared/source/utilities/reference_tracked_object.h"
 
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace NEO {
+class CommandStreamReceiver;
 class DirectSubmissionController;
 class UnifiedMemoryReuseCleaner;
 class UsmReusePerfLogger;
 class GfxCoreHelper;
 class MemoryManager;
+struct DeviceGroupSortKey;
 struct HardwareInfo;
 struct OsEnvironment;
 struct RootDeviceEnvironment;
@@ -69,11 +71,14 @@ class ExecutionEnvironment : public ReferenceTrackedObject<ExecutionEnvironment>
     bool isDevicePermissionError() const { return devicePermissionError; }
     void addLeoPlatformKey(const HardwareInfo &hwInfo);
     const std::vector<DeviceGroupSortKey> &getLeoPlatformKeys() const { return leoPlatformKeys; }
-    bool isLeoRootDeviceDetected() const { return !leoPlatformKeys.empty(); }
-    bool isResourceDecompressionEnabled() const { return resourceDecompressionEnabled; };
+    bool isResourceDecompressionEnabled() const { return resourceDecompressionEnabled.value_or(false); };
+    bool isResourceDecompressionSupportQueried() const { return resourceDecompressionEnabled.has_value(); }
     void setResourceDecompressionEnabled(bool value) { resourceDecompressionEnabled = value; };
+    bool areRootDevicesHiddenByAffinityMask() const { return rootDevicesHiddenByAffinityMask; }
 
     DirectSubmissionController *initializeDirectSubmissionController();
+    void registerDirectSubmission(CommandStreamReceiver &csr);
+    void unregisterDirectSubmission(CommandStreamReceiver &csr);
     void initializeUnifiedMemoryReuseCleaner(bool isAnyDirectSubmissionLightEnabled);
     UsmReusePerfLogger &getUsmReusePerfLogger() const;
 
@@ -109,7 +114,8 @@ class ExecutionEnvironment : public ReferenceTrackedObject<ExecutionEnvironment>
     void restoreCcsMode();
     bool metricsEnabled = false;
     bool devicePermissionError = false;
-    bool resourceDecompressionEnabled = false;
+    std::optional<bool> resourceDecompressionEnabled;
+    bool rootDevicesHiddenByAffinityMask = false;
 
     DeviceHierarchyMode deviceHierarchyMode = DeviceHierarchyMode::composite;
     DebuggingMode debuggingEnabledMode = DebuggingMode::disabled;

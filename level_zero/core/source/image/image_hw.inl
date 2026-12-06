@@ -5,15 +5,19 @@
  *
  */
 
+#include "shared/source/command_container/command_encoder.h"
 #include "shared/source/command_container/encode_surface_state.h"
 #include "shared/source/device/device.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/basic_math.h"
 #include "shared/source/helpers/bindless_heaps_helper.h"
 #include "shared/source/helpers/compiler_product_helper.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/image_helper.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/source/image/image_surface_state.h"
 #include "shared/source/memory_manager/allocation_properties.h"
@@ -28,6 +32,7 @@
 #include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
 #include "level_zero/core/source/helpers/properties_parser.h"
+#include "level_zero/core/source/image/image_allocation_cache.h"
 #include "level_zero/core/source/image/image_format_desc_helper.h"
 #include "level_zero/core/source/image/image_formats.h"
 #include "level_zero/core/source/image/image_hw.h"
@@ -62,6 +67,10 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
     }
 
     const bool isMediaFormatLayout = isMediaFormat(desc->format.layout);
+
+    if (desc->type == ZE_IMAGE_TYPE_BUFFER && hasIgnoredFormatType(desc->format.layout)) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_IMAGE_FORMAT;
+    }
 
     const bool hasFixedChannelSelect = isMediaFormatLayout || isPackedYuvFormat(desc->format.layout);
 
@@ -103,8 +112,26 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
     UNRECOVERABLE_IF(device == nullptr);
     this->device = device;
 
-    if (imgInfo.surfaceFormat->gmmSurfaceFormat == GMM_FORMAT_INVALID) {
+    if (imgInfo.surfaceFormat->gmmSurfaceFormat == NEO::GmmFormat::invalid) {
         return ZE_RESULT_ERROR_UNSUPPORTED_IMAGE_FORMAT;
+    }
+
+    if (desc->type == ZE_IMAGE_TYPE_BUFFER) {
+        const auto elementSize = this->imgInfo.surfaceFormat->imageElementSizeInBytes;
+        if (desc->width == 0 || desc->width % elementSize != 0 || desc->miplevels > 1) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+        if (desc->width / elementSize > Image::maxBufferImageTexelCount) {
+            return ZE_RESULT_ERROR_UNSUPPORTED_SIZE;
+        }
+        this->imgInfo.imgDesc.imageWidth = desc->width / elementSize;
+        this->imgInfo.imgDesc.imageHeight = 1;
+        this->imgInfo.imgDesc.imageDepth = 1;
+        this->imgInfo.imgDesc.imageArraySize = 0;
+        this->imageFormatDesc.width = this->imgInfo.imgDesc.imageWidth;
+        this->imageFormatDesc.height = 1;
+        this->imageFormatDesc.depth = 1;
+        this->imageFormatDesc.arraylevels = 0;
     }
 
     typename RENDER_SURFACE_STATE::SURFACE_TYPE surfaceType;
@@ -139,7 +166,7 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         this->imageFromBuffer = true;
-    } else if (desc->type == ZE_IMAGE_TYPE_BUFFER) {
+    } else if (desc->type == ZE_IMAGE_TYPE_BUFFER && !(lookupTable.isSharedHandle && lookupTable.glTextureExt.present)) {
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
 
@@ -303,7 +330,7 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
     auto gmm = this->allocation->getDefaultGmm();
     auto gmmHelper = static_cast<const NEO::RootDeviceEnvironment &>(rootDeviceEnvironment).getGmmHelper();
 
-    if (!this->imageFromBuffer && gmm != nullptr) {
+    if (!this->imageFromBuffer) {
         NEO::ImagePlane yuvPlaneType = NEO::ImagePlane::noPlane;
         if (isImageView() && isTwoPlaneYuv420Format(sourceImageFormatDesc->format.layout)) {
             yuvPlaneType = NEO::ImagePlane::planeY;
@@ -314,7 +341,9 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
         const uint32_t gmmArrayIndex = lookupTable.d3dTextureExt.present
                                            ? lookupTable.d3dTextureExt.arrayIndex
                                            : 0u;
-        gmm->updateImgInfoAndDesc(imgInfo, gmmArrayIndex, yuvPlaneType);
+        if (desc->type != ZE_IMAGE_TYPE_BUFFER) {
+            gmm->updateImgInfoAndDesc(imgInfo, gmmArrayIndex, yuvPlaneType);
+        }
 
         if (yuvPlaneType == NEO::ImagePlane::planeUV) {
             // Callers pass frame dimensions per plane - copy bounds read this descriptor.
@@ -382,10 +411,10 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
     if (usesReducedSurfaceState && (this->getNumSamples() > 1u)) {
         const bool countTooLarge =
             this->getMcsMultisampleCount() > RENDER_SURFACE_STATE::NUMBER_OF_MULTISAMPLES_MULTISAMPLECOUNT_8;
-        const bool resolvedThroughControlSurface =
-            (this->getMcsAllocation() != nullptr) || this->getIsUnifiedMcsSurface();
+        const bool isControlSurfaceLayoutSupported =
+            NEO::ImageHelper::isMultisampleControlSurfaceLayoutSupported(*this->allocation, this->getMcsAllocation(), this->getIsUnifiedMcsSurface(), surfaceOffsets.offset);
 
-        if (countTooLarge || resolvedThroughControlSurface) {
+        if (countTooLarge || !isControlSurfaceLayoutSupported) {
             return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
         }
     }
@@ -410,9 +439,6 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
 
         imgInfoRedescirebed.imgDesc = imgInfo.imgDesc;
         imgInfoRedescirebed.qPitch = imgInfo.qPitch;
-        if (imgInfoRedescirebed.imgDesc.imageType == NEO::ImageType::image1DBuffer) {
-            imgInfoRedescirebed.imgDesc.imageType = NEO::ImageType::image1D;
-        }
     }
 
     const auto &productHelper = rootDeviceEnvironment.getHelper<NEO::ProductHelper>();
@@ -429,7 +455,9 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
     slotContext.isMediaFormatLayout = isMediaFormatLayout;
     slotContext.hasFixedChannelSelect = hasFixedChannelSelect;
     slotContext.redescribedIsNV12 = redescribedIsNV12;
-    slotContext.packedSupported = productHelper.isPackedCopyFormatSupported();
+    const auto imageType = imgInfo.imgDesc.imageType;
+    const bool isPackedViewApplicable = (imageType == NEO::ImageType::image2D) || (imageType == NEO::ImageType::image3D);
+    slotContext.packedSupported = isPackedViewApplicable && productHelper.isPackedCopyFormatSupported();
 
     encodeSurfaceState(slotContext);
 
@@ -462,8 +490,7 @@ ze_result_t ImageCoreFamily<gfxCoreFamily>::initialize(Device *device, const ze_
                 if (bindlessHeapsHelper->getBorderColorStates() == nullptr) {
                     return ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                auto samplerState = reinterpret_cast<typename GfxFamily::SAMPLER_STATE *>(ptrOffset(ssInHeap->ssPtr, samplerStateOffset));
-                samplerState->setIndirectStatePointer(bindlessHeapsHelper->getDefaultBorderColorOffset());
+                NEO::EncodeStates<GfxFamily>::setSamplerStateBorderColorOffset(ptrOffset(ssInHeap->ssPtr, samplerStateOffset), bindlessHeapsHelper->getDefaultBorderColorOffset());
             }
         }
 
@@ -506,7 +533,7 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateReduced(const SurfaceStat
 
     RENDER_SURFACE_STATE compressionSurfaceState = GfxFamily::cmdInitRenderSurfaceState;
     if (numSamplesForSurfaceState <= 1 && this->allocation->isCompressionEnabled()) {
-        NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&compressionSurfaceState, this->allocation, gmmHelper, this->imageFromBuffer, imgInfo.plane);
+        NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&compressionSurfaceState, this->allocation, this->imageFromBuffer, imgInfo.plane);
     }
     const auto compressionFormat = NEO::getSurfaceStateCompressionFormatIfSupported(compressionSurfaceState);
 
@@ -529,9 +556,10 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateReduced(const SurfaceStat
                 ? static_cast<uint32_t>(NUMBER_OF_MULTISAMPLES::NUMBER_OF_MULTISAMPLES_MULTISAMPLECOUNT_1)
                 : static_cast<uint32_t>(this->getMcsMultisampleCount());
 
-        inputs.multisampleControlSurfacePresent =
-            (inputs.numberOfMultisamples > 0u) &&
-            ((this->getMcsAllocation() != nullptr) || this->getIsUnifiedMcsSurface());
+        inputs.multisampleControlSurfaceAddress =
+            (inputs.numberOfMultisamples > 0u)
+                ? NEO::ImageHelper::getMultisampleControlSurfaceAddress(*this->allocation, this->getMcsAllocation(), this->getIsUnifiedMcsSurface())
+                : 0u;
 
         return inputs;
     };
@@ -551,8 +579,7 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateReduced(const SurfaceStat
             inputs.shaderChannelSelectAlpha = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ONE;
         }
 
-        inputs.isDepthStencilResource =
-            (gmm != nullptr) && (this->depthStencilImage || gmm->gmmResourceInfo->isDepthResource());
+        inputs.isDepthStencilResource = this->depthStencilImage || gmm->gmmResourceInfo->isDepthResource();
         return inputs;
     };
 
@@ -561,12 +588,12 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateReduced(const SurfaceStat
 
         const auto redescribedGmmFormat = imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat;
         inputs.shaderChannelSelectRed = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_RED;
-        if (redescribedGmmFormat == GMM_FORMAT_R8_UINT_TYPE ||
-            redescribedGmmFormat == GMM_FORMAT_R16_UINT_TYPE ||
-            redescribedGmmFormat == GMM_FORMAT_R32_UINT_TYPE) {
+        if (redescribedGmmFormat == NEO::GmmFormat::r8Uint ||
+            redescribedGmmFormat == NEO::GmmFormat::r16Uint ||
+            redescribedGmmFormat == NEO::GmmFormat::r32Uint) {
             inputs.shaderChannelSelectGreen = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO;
             inputs.shaderChannelSelectBlue = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO;
-        } else if (redescribedGmmFormat == GMM_FORMAT_R32G32_UINT_TYPE) {
+        } else if (redescribedGmmFormat == NEO::GmmFormat::r32g32Uint) {
             inputs.shaderChannelSelectGreen = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_GREEN;
             inputs.shaderChannelSelectBlue = RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO;
         } else {
@@ -577,7 +604,7 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateReduced(const SurfaceStat
                                               ? RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ONE
                                               : RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ALPHA;
 
-        inputs.isDepthStencilResource = (gmm != nullptr) && gmm->gmmResourceInfo->isDepthResource();
+        inputs.isDepthStencilResource = gmm->gmmResourceInfo->isDepthResource();
         return inputs;
     };
 
@@ -652,7 +679,7 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateFull(const SurfaceStateSl
             NEO::ImageSurfaceStateHelper<GfxFamily>::setUnifiedAuxBaseAddress(surfaceState, mcsGmm);
         } else {
             using SURFACE_FORMAT = typename RENDER_SURFACE_STATE::SURFACE_FORMAT;
-            const bool isDepthResource = this->depthStencilImage || (gmm && gmm->gmmResourceInfo->isDepthResource());
+            const bool isDepthResource = this->depthStencilImage || gmm->gmmResourceInfo->isDepthResource();
             if (isDepthResource && surfaceState->getSurfaceFormat() != SURFACE_FORMAT::SURFACE_FORMAT_R32_FLOAT_X8X24_TYPELESS) {
                 surfaceState->setMultisampledSurfaceStorageFormat(
                     RENDER_SURFACE_STATE::MULTISAMPLED_SURFACE_STORAGE_FORMAT::MULTISAMPLED_SURFACE_STORAGE_FORMAT_DEPTH_STENCIL);
@@ -665,14 +692,14 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateFull(const SurfaceStateSl
 
     auto buildFullImageSurfaceState = [&](RENDER_SURFACE_STATE &dst) {
         uint32_t minArrayElement, renderTargetViewExtent, depth;
-        NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(&dst, imgInfo, gmm, *gmmHelper, cubeFaceIndex,
+        NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(&dst, imgInfo, *gmm, *gmmHelper, cubeFaceIndex,
                                                                       this->allocation->getGpuAddress(), surfaceOffsets,
                                                                       isMediaFormatLayout, minArrayElement, renderTargetViewExtent);
 
         NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceStateDimensions(&dst, imgInfo, cubeFaceIndex, surfaceType, depth);
         dst.setSurfaceMinLOD(0u);
         dst.setMIPCountLOD(0u);
-        NEO::ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(&dst, gmm);
+        NEO::ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(&dst, *gmm);
 
         if (!hasFixedChannelSelect) {
             dst.setShaderChannelSelectRed(
@@ -698,33 +725,30 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateFull(const SurfaceStateSl
 
         if (numSamplesForSurfaceState <= 1 && allocation->isCompressionEnabled()) {
             NEO::EncodeSurfaceState<GfxFamily>::setImageAuxParamsForCCS(&dst, gmm);
-            NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&dst, allocation, gmmHelper, this->imageFromBuffer, imgInfo.plane);
+            NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&dst, allocation, this->imageFromBuffer, imgInfo.plane);
         }
 
-        if (gmm) {
-            const bool isDepthResource = this->depthStencilImage || gmm->gmmResourceInfo->isDepthResource();
-            dst.setDepthStencilResource(isDepthResource);
-        }
+        dst.setDepthStencilResource(this->depthStencilImage || gmm->gmmResourceInfo->isDepthResource());
     };
 
     auto buildFullRedescribedSurfaceState = [&](RENDER_SURFACE_STATE &dst) {
         uint32_t minArrayElement, renderTargetViewExtent, depth;
-        NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(&dst, imgInfoRedescirebed, gmm, *gmmHelper,
+        NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(&dst, imgInfoRedescirebed, *gmm, *gmmHelper,
                                                                       cubeFaceIndex, this->allocation->getGpuAddress(), surfaceOffsets,
                                                                       redescribedIsNV12, minArrayElement, renderTargetViewExtent);
 
         NEO::ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceStateDimensions(&dst, imgInfoRedescirebed, cubeFaceIndex, surfaceType, depth);
         dst.setSurfaceMinLOD(0u);
         dst.setMIPCountLOD(0u);
-        NEO::ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(&dst, gmm);
+        NEO::ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(&dst, *gmm);
 
-        if (imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == GMM_FORMAT_R8_UINT_TYPE ||
-            imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == GMM_FORMAT_R16_UINT_TYPE ||
-            imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == GMM_FORMAT_R32_UINT_TYPE) {
+        if (imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == NEO::GmmFormat::r8Uint ||
+            imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == NEO::GmmFormat::r16Uint ||
+            imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == NEO::GmmFormat::r32Uint) {
             dst.setShaderChannelSelectRed(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_RED);
             dst.setShaderChannelSelectGreen(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO);
             dst.setShaderChannelSelectBlue(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO);
-        } else if (imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == GMM_FORMAT_R32G32_UINT_TYPE) {
+        } else if (imgInfoRedescirebed.surfaceFormat->gmmSurfaceFormat == NEO::GmmFormat::r32g32Uint) {
             dst.setShaderChannelSelectRed(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_RED);
             dst.setShaderChannelSelectGreen(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_GREEN);
             dst.setShaderChannelSelectBlue(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ZERO);
@@ -738,13 +762,10 @@ void ImageCoreFamily<gfxCoreFamily>::encodeSurfaceStateFull(const SurfaceStateSl
 
         if (numSamplesForSurfaceState <= 1 && allocation->isCompressionEnabled()) {
             NEO::EncodeSurfaceState<GfxFamily>::setImageAuxParamsForCCS(&dst, gmm);
-            NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&dst, allocation, gmmHelper, this->imageFromBuffer, imgInfo.plane);
+            NEO::EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(&dst, allocation, this->imageFromBuffer, imgInfo.plane);
         }
 
-        if (gmm) {
-            const bool isDepthResource = gmm->gmmResourceInfo->isDepthResource();
-            dst.setDepthStencilResource(isDepthResource);
-        }
+        dst.setDepthStencilResource(gmm->gmmResourceInfo->isDepthResource());
     };
 
     auto &surfaceState = this->getSurfaceState();
@@ -800,8 +821,7 @@ void ImageCoreFamily<gfxCoreFamily>::copySurfaceStateToSSH(void *surfaceStateHea
         return;
     }
 
-    auto *gmm = (this->allocation != nullptr) ? this->allocation->getDefaultGmm() : nullptr;
-    gfxCoreHelper.applyImageSurfaceStateMipAndMediaBlock(dst, imgInfo, gmm, mipLevel, isMediaBlockArg, rootDeviceEnvironment);
+    gfxCoreHelper.applyImageSurfaceStateMipAndMediaBlock(dst, imgInfo, *this->allocation->getDefaultGmm(), mipLevel, isMediaBlockArg, rootDeviceEnvironment);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>

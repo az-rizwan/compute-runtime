@@ -12,6 +12,7 @@
 #include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_align_malloc_memory_manager.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_builtins.h"
 #include "shared/test/common/mocks/mock_svm_manager.h"
 #include "shared/test/common/test_macros/hw_test.h"
@@ -44,10 +45,6 @@ struct EnqueueSvmMemCopyTest : public ClDeviceFixture,
     void SetUp() override {
         ClDeviceFixture::setUp();
 
-        if (!pDevice->isFullRangeSvm()) {
-            return;
-        }
-
         CommandQueueFixture::setUp(pClDevice, 0);
         srcSvmPtr = context->getSVMAllocsManager()->createSVMAlloc(256, {}, context->getRootDeviceIndices(), context->getDeviceBitfields());
         ASSERT_NE(nullptr, srcSvmPtr);
@@ -68,11 +65,9 @@ struct EnqueueSvmMemCopyTest : public ClDeviceFixture,
     }
 
     void TearDown() override {
-        if (pDevice->isFullRangeSvm()) {
-            context->getSVMAllocsManager()->freeSVMAlloc(srcSvmPtr);
-            context->getSVMAllocsManager()->freeSVMAlloc(dstSvmPtr);
-            CommandQueueFixture::tearDown();
-        }
+        context->getSVMAllocsManager()->freeSVMAlloc(srcSvmPtr);
+        context->getSVMAllocsManager()->freeSVMAlloc(dstSvmPtr);
+        CommandQueueFixture::tearDown();
         ClDeviceFixture::tearDown();
     }
 
@@ -89,10 +84,6 @@ struct EnqueueSvmMemCopyTest : public ClDeviceFixture,
 };
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBufferBuilderThenItConfiguredWithBuiltinOpsAndProducesDispatchInfo) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -158,15 +149,11 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBuffer
 
     auto kernel = di->getKernel();
     EXPECT_EQ("CopyBufferToBufferMiddle", kernel->getKernelInfo().kernelDescriptor.kernelMetadata.kernelName);
-    EXPECT_EQ(kernel->getKernelInfo().getArgDescriptorAt(2).as<ArgDescValue>().elements[0].size, builtInMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t));
-    EXPECT_EQ(kernel->getKernelInfo().getArgDescriptorAt(3).as<ArgDescValue>().elements[0].size, builtInMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t));
+    EXPECT_EQ(builtInMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t), kernel->getKernelArgInfo(2).size);
+    EXPECT_EQ(builtInMode.wideMode ? sizeof(uint64_t) : sizeof(uint32_t), kernel->getKernelArgInfo(3).size);
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBufferBuilderAndSrcHostPtrThenItConfiguredWithBuiltinOpsAndProducesDispatchInfo) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -214,13 +201,11 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBuffer
 
     GraphicsAllocation *srcSvmAlloc = nullptr;
 
-    auto head = ultCsr.getTemporaryAllocations().peekHead();
-    while (head) {
-        if (ptrOffset(srcHostPtr, hostPtrOffset) == head->getUnderlyingBuffer()) {
-            srcSvmAlloc = head;
-            break;
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(ultCsr.getTemporaryAllocations());
+    for (size_t index = 0; index < temporaryAllocations.peekSize() && srcSvmAlloc == nullptr; index++) {
+        if (ptrOffset(srcHostPtr, hostPtrOffset) == temporaryAllocations.peekAt(index)->getUnderlyingBuffer()) {
+            srcSvmAlloc = temporaryAllocations.peekAt(index);
         }
-        head = head->next;
     }
     EXPECT_NE(nullptr, srcSvmAlloc);
 
@@ -243,10 +228,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBuffer
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBufferBuilderAndDstHostPtrThenItConfiguredWithBuiltinOpsAndProducesDispatchInfo) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -294,13 +275,11 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBuffer
 
     GraphicsAllocation *dstSvmAlloc = nullptr;
 
-    auto head = ultCsr.getTemporaryAllocations().peekHead();
-    while (head) {
-        if (ptrOffset(dstHostPtr, hostPtrOffset) == head->getUnderlyingBuffer()) {
-            dstSvmAlloc = head;
-            break;
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(ultCsr.getTemporaryAllocations());
+    for (size_t index = 0; index < temporaryAllocations.peekSize() && dstSvmAlloc == nullptr; index++) {
+        if (ptrOffset(dstHostPtr, hostPtrOffset) == temporaryAllocations.peekAt(index)->getUnderlyingBuffer()) {
+            dstSvmAlloc = temporaryAllocations.peekAt(index);
         }
-        head = head->next;
     }
     EXPECT_NE(nullptr, dstSvmAlloc);
 
@@ -323,10 +302,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSVMMemcpyWhenUsingCopyBufferToBuffer
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenCommandQueueWhenEnqueueSVMMemcpyIsCalledThenSetAllocDumpable) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore dbgRestore;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
     debugManager.flags.AUBDumpAllocsOnEnqueueSVMMemcpyOnly.set(true);
@@ -354,10 +329,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenCommandQueueWhenEnqueueSVMMemcpyIsCalledThe
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenCommandQueueWhenEnqueueSVMMemcpyIsCalledThenItCallsNotifyFunction) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -386,10 +357,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenCommandQueueWhenEnqueueSVMMemcpyIsCalledThe
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenCsrSelectionArgsCalledWithRootDeviceIndexGreaterThanNumAllocationsThenNoSourceResourceSet) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -417,10 +384,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenCsrSelectionArgsCalledWithRootDeviceIndexGr
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenConstHostMemoryAsSourceWhenEnqueueSVMMemcpyThenCpuCopyIsAllowed) {
-    if (!pDevice->isFullRangeSvm()) {
-        GTEST_SKIP();
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -450,7 +413,7 @@ struct EnqueueSvmMemCopyHw : public ::testing::Test {
     void SetUp() override {
 
         device = std::make_unique<MockClDevice>(MockClDeviceFactory::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
-        if (is32bit || !device->isFullRangeSvm()) {
+        if (is32bit) {
             GTEST_SKIP();
         }
 
@@ -461,7 +424,7 @@ struct EnqueueSvmMemCopyHw : public ::testing::Test {
     }
 
     void TearDown() override {
-        if (is32bit || !device->isFullRangeSvm()) {
+        if (is32bit) {
             return;
         }
         context->getSVMAllocsManager()->freeSVMAlloc(srcSvmPtr);
@@ -521,10 +484,6 @@ HWTEST2_F(EnqueueSvmMemCopyHwTest, givenEnqueueSVMMemCopyWhenUsingCopyBufferToBu
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSvmMemcpyWhenSvmZeroCopyThenBuiltinKernelUsesSystemMemory) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 
@@ -596,10 +555,6 @@ HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSvmMemcpyWhenSvmZeroCopyThenBuiltinK
 }
 
 HWTEST_F(EnqueueSvmMemCopyTest, givenEnqueueSvmMemcpyWhenSvmGpuThenBuiltinKernelNotUsesSystemMemory) {
-    if (!pDevice->isFullRangeSvm()) {
-        return;
-    }
-
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableSharedSystemUsmSupport.set(0);
 

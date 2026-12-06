@@ -5,6 +5,9 @@
  *
  */
 
+#include "shared/test/common/helpers/default_hw_info.h"
+#include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/sysman/source/shared/linux/product_helper/sysman_product_helper.h"
@@ -71,6 +74,11 @@ static int mockOpenSuccess(const char *pathname, int flags) {
 inline static int mockStatSuccess(const std::string &filePath, struct stat *statbuf) noexcept {
     statbuf->st_mode = S_IWUSR | S_IRUSR | S_IFREG;
     return 0;
+}
+
+static void copyFromMockContainer(void *buf, size_t count, off_t offset, off_t containerOffset, uint64_t containerValue) {
+    const auto containerBytes = reinterpret_cast<const uint8_t *>(&containerValue);
+    memcpy(buf, containerBytes + (offset - containerOffset), count);
 }
 
 HWTEST2_F(SysmanDevicePowerFixtureXe, GivenVariousPowerLimitFileExistanceStatesWhenIsPowerModuleSupportedIsCalledForRootDeviceHandleThenCorrectSupportStatusIsReturnedForCardDomain, IsBMG) {
@@ -415,75 +423,79 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidPowerHandlesWhenGettingPower
     }
 }
 
+constexpr uint32_t punitMockRawEnergyCounter = 0xabcd;
+constexpr uint32_t punitMockXtalFrequency = 0xef;
+constexpr uint64_t punitMockXtalCount = 0x1234abcdef; // Value beyond 32 bits to cover the 64 bit XTAL_COUNT read
+// punitMockRawEnergyCounter in U18.14: 43981 / 2^14 J = 2.68438720703125 J, truncated to microjoules
+constexpr uint64_t punitMockEnergyCounterInMicroJoules = 2684387u;
+// punitMockXtalCount = 78193085935 ticks, punitMockXtalFrequency & 0x3 = 3 selects 25 MHz, truncated to microseconds
+constexpr uint64_t punitMockTimestampInMicroSeconds = 3127723437u;
+constexpr uint64_t punitMockRawMemoryEnergyCounter = 0x12345678abcdef01; // Non-zero upper and lower 32 bits for memory domain
+// Sum of the U18.14 halves: 0xabcdef01 = 175927.73443603516 J and 0x12345678 = 18641.35107421875 J, truncated to microjoules
+constexpr uint64_t punitMockMemoryEnergyCounterInMicroJoules = 194569085510u;
+
+static ssize_t mockPreadPunitEnergyCounters(int fd, void *buf, size_t count, off_t offset) {
+    uint64_t telemOffset = 0;
+    std::string_view validOobmsmGuid = "";
+    std::string_view validPunitGuid = "";
+
+    if (defaultHwInfo->platform.eProductFamily == IGFX_BMG) {
+        validOobmsmGuid = "0x5e2f8211";
+        validPunitGuid = "0x1e2f8200";
+    } else if (defaultHwInfo->platform.eProductFamily == IGFX_CRI) {
+        validOobmsmGuid = "0x5e2fa230";
+        validPunitGuid = "0x1e2fa030";
+    }
+
+    if (fd == 4) {
+        memcpy(buf, &telemOffset, count);
+    } else if (fd == 5) {
+        memcpy(buf, validOobmsmGuid.data(), count);
+    } else if (fd == 6) {
+        memcpy(buf, validPunitGuid.data(), count);
+    } else if (fd == 7) {
+        switch (offset) {
+        case 136:
+        case 140:
+            memcpy(buf, &punitMockRawEnergyCounter, count);
+            break;
+        default:
+            break;
+        }
+    } else if (fd == 8) {
+        switch (offset) {
+        case 4:
+            memcpy(buf, &punitMockXtalFrequency, count);
+            break;
+        case 512:
+        case 1024:
+            memcpy(buf, &punitMockXtalCount, count);
+            break;
+        case 44:
+        case 48:
+        case 52:
+        case 1628:
+        case 1640:
+            memcpy(buf, &punitMockRawEnergyCounter, count);
+            break;
+        case 200: // CRI: 64 bit VRAM energy accumulator container, read as lower and upper 32 bits
+        case 204:
+            copyFromMockContainer(buf, count, offset, 200, punitMockRawMemoryEnergyCounter);
+            break;
+        default:
+            break;
+        }
+    }
+    return count;
+}
+
 HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidPowerHandlesWhenGettingPowerEnergyCounterThenAllValidValuesAreReturnedFromPunitPath, IsBmgOrCri) {
 
     VariableBackup<decltype(NEO::SysCalls::sysCallsReadlink)> mockReadLink(&NEO::SysCalls::sysCallsReadlink, &mockReadLinkSuccess);
     VariableBackup<decltype(NEO::SysCalls::sysCallsStat)> mockStat(&NEO::SysCalls::sysCallsStat, &mockStatSuccess);
     VariableBackup<decltype(NEO::SysCalls::sysCallsOpen)> mockOpen(&NEO::SysCalls::sysCallsOpen, &mockOpenSuccess);
     VariableBackup<bool> allowFakeDevicePathBackup(&NEO::SysCalls::allowFakeDevicePath, true);
-    VariableBackup<decltype(NEO::SysCalls::sysCallsPread)> mockPread(&NEO::SysCalls::sysCallsPread, [](int fd, void *buf, size_t count, off_t offset) -> ssize_t {
-        uint64_t telemOffset = 0;
-        std::string_view validOobmsmGuid = "";
-        std::string_view validPunitGuid = "";
-        constexpr uint32_t mockEnergyCounter = 0xabcd;
-        constexpr uint64_t mockMemoryEnergyCounter = 0x12345678abcdef01; // Non-zero upper and lower 32 bits for memory domain
-        constexpr uint32_t mockXtalFrequency = 0xef;
-        constexpr uint64_t mockTimestamp = 0x1234abcdef; // Value beyond 32 bits to cover the 64 bit XTAL_COUNT read
-
-        if (defaultHwInfo->platform.eProductFamily == IGFX_BMG) {
-            validOobmsmGuid = "0x5e2f8211";
-            validPunitGuid = "0x1e2f8200";
-        } else if (defaultHwInfo->platform.eProductFamily == IGFX_CRI) {
-            validOobmsmGuid = "0x5e2fa230";
-            validPunitGuid = "0x1e2fa030";
-        }
-
-        if (fd == 4) {
-            memcpy(buf, &telemOffset, count);
-        } else if (fd == 5) {
-            memcpy(buf, validOobmsmGuid.data(), count);
-        } else if (fd == 6) {
-            memcpy(buf, validPunitGuid.data(), count);
-        } else if (fd == 7) {
-            switch (offset) {
-            case 136:
-            case 140:
-                memcpy(buf, &mockEnergyCounter, count);
-                break;
-            default:
-                break;
-            }
-        } else if (fd == 8) {
-            switch (offset) {
-            case 4:
-                memcpy(buf, &mockXtalFrequency, count);
-                break;
-            case 512:
-            case 1024:
-                memcpy(buf, &mockTimestamp, count);
-                break;
-            case 44:
-            case 48:
-            case 52:
-            case 1628:
-            case 1640:
-                memcpy(buf, &mockEnergyCounter, count);
-                break;
-            case 200: // CRI: 64 bit VRAM energy accumulator container
-                memcpy(buf, &mockMemoryEnergyCounter, count);
-                break;
-            default:
-                break;
-            }
-        }
-        return count;
-    });
-
-    constexpr uint32_t mockEnergyCounter = 0xabcd;
-    constexpr uint64_t mockMemoryEnergyCounter = 0x12345678abcdef01; // Non-zero upper and lower 32 bits for memory domain
-    constexpr uint32_t mockXtalFrequency = 0xef;
-    constexpr uint64_t mockTimestamp = 0x1234abcdef; // Value beyond 32 bits to cover the 64 bit XTAL_COUNT read
-    constexpr double indexToXtalClockFrequencyMap[4] = {24, 19.2, 38.4, 25};
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPread)> mockPread(&NEO::SysCalls::sysCallsPread, &mockPreadPunitEnergyCounters);
 
     pFsAccess->isTelemetryDataFilePresent = true;
     auto handles = getPowerHandles();
@@ -508,23 +520,118 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidPowerHandlesWhenGettingPower
             continue;
         }
 
-        uint64_t expectedEnergyCounter = 0;
-
-        if ((defaultHwInfo->platform.eProductFamily == IGFX_CRI) && (extProperties.domain == ZES_POWER_DOMAIN_MEMORY)) {
-            // VCCDDRQ_ENERGY_ACCUMULATOR: bits [0:31] and VCCDDRQX_ENERGY_ACCUMULATOR: bits [32:63]
-            const double finalValue = convertU18p14(static_cast<uint32_t>(mockMemoryEnergyCounter & 0xFFFFFFFF)) +
-                                      convertU18p14(static_cast<uint32_t>(mockMemoryEnergyCounter >> 32));
-            expectedEnergyCounter = static_cast<uint64_t>((finalValue * convertJouleToMicroJoule));
-        } else {
-            const double finalValue = convertU18p14(mockEnergyCounter);
-            expectedEnergyCounter = static_cast<uint64_t>((finalValue * convertJouleToMicroJoule));
-        }
-
+        const bool isCriMemoryDomain = (defaultHwInfo->platform.eProductFamily == IGFX_CRI) && (extProperties.domain == ZES_POWER_DOMAIN_MEMORY);
+        const uint64_t expectedEnergyCounter = isCriMemoryDomain ? punitMockMemoryEnergyCounterInMicroJoules : punitMockEnergyCounterInMicroJoules;
         EXPECT_EQ(expectedEnergyCounter, energyCounter.energy);
+        EXPECT_EQ(punitMockTimestampInMicroSeconds, energyCounter.timestamp);
+    }
+}
 
-        const double timestamp = mockTimestamp / indexToXtalClockFrequencyMap[mockXtalFrequency & 0x3];
-        const uint64_t expectedTimestamp = static_cast<uint64_t>(timestamp);
-        EXPECT_EQ(expectedTimestamp, energyCounter.timestamp);
+// PUNIT rev 1 reports XTAL_COUNT_DIV1000: punitMockXtalCount * 1000 ticks, & 0x3 = 3 selects 25 MHz, truncated to microseconds
+constexpr uint64_t punitRev1MockTimestampInMicroSeconds = 3127723437400u;
+
+static ssize_t mockPreadPunitRev1EnergyCounters(int fd, void *buf, size_t count, off_t offset) {
+    constexpr uint64_t telemOffset = 0;
+    constexpr std::string_view validOobmsmGuid = "0x5e2fa230";
+    constexpr std::string_view validPunitRev1Guid = "0x1e2fa031";
+
+    if (fd == 4) {
+        memcpy(buf, &telemOffset, count);
+    } else if (fd == 5) {
+        memcpy(buf, validOobmsmGuid.data(), count);
+    } else if (fd == 6) {
+        memcpy(buf, validPunitRev1Guid.data(), count);
+    } else if (fd == 8) {
+        switch (offset) {
+        case 4:
+            memcpy(buf, &punitMockXtalFrequency, count);
+            break;
+        case 848:
+            memcpy(buf, &punitMockXtalCount, count);
+            break;
+        case 44:
+        case 48:
+        case 52:
+            memcpy(buf, &punitMockRawEnergyCounter, count);
+            break;
+        default:
+            break;
+        }
+    }
+    return count;
+}
+
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenPunitRev1WhenGettingPowerEnergyCounterThenTimestampIsCalculatedFromXtalCountDiv1000, IsCRI) {
+    VariableBackup<decltype(NEO::SysCalls::sysCallsReadlink)> mockReadLink(&NEO::SysCalls::sysCallsReadlink, &mockReadLinkSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsStat)> mockStat(&NEO::SysCalls::sysCallsStat, &mockStatSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsOpen)> mockOpen(&NEO::SysCalls::sysCallsOpen, &mockOpenSuccess);
+    VariableBackup<bool> allowFakeDevicePathBackup(&NEO::SysCalls::allowFakeDevicePath, true);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPread)> mockPread(&NEO::SysCalls::sysCallsPread, &mockPreadPunitRev1EnergyCounters);
+
+    auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(defaultHwInfo->platform.eProductFamily);
+    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE}) {
+        zes_power_energy_counter_t energyCounter = {};
+        EXPECT_EQ(ZE_RESULT_SUCCESS, pSysmanProductHelper->getPowerEnergyCounter(&energyCounter, pLinuxSysmanImp, powerDomain, 0u));
+        EXPECT_EQ(punitMockEnergyCounterInMicroJoules, energyCounter.energy);
+        EXPECT_EQ(punitRev1MockTimestampInMicroSeconds, energyCounter.timestamp);
+    }
+}
+
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenTelemetryAvailableWhenCreatingPowerHandleForCardAndPackageDomainsThenPmtBasedPowerIsSupportedOnlyIfHwmonEnergyCounterIsNotReadable, IsBmgOrCri) {
+    VariableBackup<decltype(NEO::SysCalls::sysCallsReadlink)> mockReadLink(&NEO::SysCalls::sysCallsReadlink, &mockReadLinkSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsStat)> mockStat(&NEO::SysCalls::sysCallsStat, &mockStatSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsOpen)> mockOpen(&NEO::SysCalls::sysCallsOpen, &mockOpenSuccess);
+    VariableBackup<bool> allowFakeDevicePathBackup(&NEO::SysCalls::allowFakeDevicePath, true);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPread)> mockPread(&NEO::SysCalls::sysCallsPread, &mockPreadPunitEnergyCounters);
+    pFsAccess->isTelemetryDataFilePresent = true;
+
+    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE}) {
+        pFsAccess->energyCounterReadResult = ZE_RESULT_SUCCESS;
+        auto pPowerImpWithReadableHwmon = std::make_unique<XePublicLinuxPowerImp>(pOsSysman, false, 0, powerDomain);
+        EXPECT_FALSE(pPowerImpWithReadableHwmon->isPmtBasedPowerSupported);
+
+        pFsAccess->energyCounterReadResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
+        auto pPowerImpWithUnreadableHwmon = std::make_unique<XePublicLinuxPowerImp>(pOsSysman, false, 0, powerDomain);
+        EXPECT_TRUE(pPowerImpWithUnreadableHwmon->isPmtBasedPowerSupported);
+    }
+}
+
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenHwmonEnergyCounterNotReadableDuringInitWhenGettingPowerEnergyCounterForCardAndPackageDomainsThenValuesAreReadFromPmt, IsBmgOrCri) {
+    VariableBackup<decltype(NEO::SysCalls::sysCallsReadlink)> mockReadLink(&NEO::SysCalls::sysCallsReadlink, &mockReadLinkSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsStat)> mockStat(&NEO::SysCalls::sysCallsStat, &mockStatSuccess);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsOpen)> mockOpen(&NEO::SysCalls::sysCallsOpen, &mockOpenSuccess);
+    VariableBackup<bool> allowFakeDevicePathBackup(&NEO::SysCalls::allowFakeDevicePath, true);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsPread)> mockPread(&NEO::SysCalls::sysCallsPread, &mockPreadPunitEnergyCounters);
+
+    pFsAccess->isTelemetryDataFilePresent = true;
+    pFsAccess->energyCounterReadResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
+
+    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE}) {
+        auto pLinuxPowerImp = std::make_unique<XePublicLinuxPowerImp>(pOsSysman, false, 0, powerDomain);
+        zes_power_energy_counter_t energyCounter = {};
+        EXPECT_EQ(ZE_RESULT_SUCCESS, pLinuxPowerImp->getEnergyCounter(&energyCounter));
+        EXPECT_EQ(punitMockEnergyCounterInMicroJoules, energyCounter.energy);
+        EXPECT_EQ(punitMockTimestampInMicroSeconds, energyCounter.timestamp);
+    }
+}
+
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenHwmonEnergyCounterReadableDuringInitAndReadFailsLaterWhenGettingPowerEnergyCounterForCardAndPackageDomainsThenErrorIsReturnedWithoutSwitchingToPmt, IsBmgOrCri) {
+    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE}) {
+        pFsAccess->energyCounterReadResult = ZE_RESULT_SUCCESS;
+        auto pLinuxPowerImp = std::make_unique<XePublicLinuxPowerImp>(pOsSysman, false, 0, powerDomain);
+        pFsAccess->energyCounterReadResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
+        zes_power_energy_counter_t energyCounter = {};
+        EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, pLinuxPowerImp->getEnergyCounter(&energyCounter));
+    }
+}
+
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenHwmonEnergyCounterReadFailsAndPmtBasedPowerNotSupportedWhenGettingPowerEnergyCounterForCardAndPackageDomainsThenErrorIsReturned, IsBmgOrCri) {
+    pFsAccess->energyCounterReadResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
+
+    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE}) {
+        auto pLinuxPowerImp = std::make_unique<XePublicLinuxPowerImp>(pOsSysman, false, 0, powerDomain);
+        zes_power_energy_counter_t energyCounter = {};
+        EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, pLinuxPowerImp->getEnergyCounter(&energyCounter));
     }
 }
 
@@ -533,7 +640,6 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidPowerHandlesWithPmtBasedPowe
     for (const auto &powerDomain : powerDomains) {
         zes_power_energy_counter_t energyCounter = {};
         std::unique_ptr<XePublicLinuxPowerImp> pLinuxPowerImp(new XePublicLinuxPowerImp(pOsSysman, false, 0, powerDomain));
-        pLinuxPowerImp->isPmtBasedPowerSupported = false;
         const uint64_t timeStampInitial = SysmanDevice::getSysmanTimestamp();
         EXPECT_EQ(ZE_RESULT_SUCCESS, pLinuxPowerImp->getEnergyCounter(&energyCounter));
         EXPECT_EQ(energyCounter.energy, xeMockEnergyCounter);
@@ -1276,19 +1382,14 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysfsReadFailsWithVariousErrorCod
     }
 }
 
-HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidProductHelperHandleWhenCheckingIfPmtBasedPowerIsSupportedThenTrueIsReturnedOnlyForGpuAndMemoryDomains, IsBmgOrCri) {
+HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidProductHelperHandleWhenCheckingIfPmtBasedPowerIsSupportedThenTrueIsReturned, IsBmgOrCri) {
     auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(defaultHwInfo->platform.eProductFamily);
-    EXPECT_TRUE(pSysmanProductHelper->isPmtBasedPowerSupported(ZES_POWER_DOMAIN_GPU));
-    EXPECT_TRUE(pSysmanProductHelper->isPmtBasedPowerSupported(ZES_POWER_DOMAIN_MEMORY));
-    EXPECT_FALSE(pSysmanProductHelper->isPmtBasedPowerSupported(ZES_POWER_DOMAIN_CARD));
-    EXPECT_FALSE(pSysmanProductHelper->isPmtBasedPowerSupported(ZES_POWER_DOMAIN_PACKAGE));
+    EXPECT_TRUE(pSysmanProductHelper->isPmtBasedPowerSupported());
 }
 
 HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidProductHelperHandleWhenCheckingIfPmtBasedPowerIsSupportedThenFalseIsReturned, IsNotDg2BmgOrCri) {
     auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(defaultHwInfo->platform.eProductFamily);
-    for (auto powerDomain : {ZES_POWER_DOMAIN_CARD, ZES_POWER_DOMAIN_PACKAGE, ZES_POWER_DOMAIN_GPU, ZES_POWER_DOMAIN_MEMORY}) {
-        EXPECT_FALSE(pSysmanProductHelper->isPmtBasedPowerSupported(powerDomain));
-    }
+    EXPECT_FALSE(pSysmanProductHelper->isPmtBasedPowerSupported());
 }
 
 HWTEST2_F(SysmanXeProductHelperPowerTest, GivenValidPowerHandleWhenCallingGetPowerUsageThenUnsupportedFeatureIsReturned, IsNotBmgOrCri) {
@@ -1381,14 +1482,18 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
             memcpy(buf, validPunitGuid.data(), count);
         } else if (fd == 8) {
             if (offset == instantPowerContainerOffset && readFailCount == 1) {
-                // readFailCount == 1: fail the instantaneous power read.
+                // readFailCount == 1: fail the instantaneous power read of the lower 32 bits.
                 errno = ENOENT;
                 ret = -1;
-            } else if (offset == accumPsysEnergyOffset && readFailCount >= 2) {
-                // readFailCount == 2: fail the 1st energy read; == 3: fail the 2nd energy read.
+            } else if (offset == (instantPowerContainerOffset + sizeof(uint32_t)) && readFailCount == 2) {
+                // readFailCount == 2: fail the instantaneous power read of the upper 32 bits.
+                errno = ENOENT;
+                ret = -1;
+            } else if (offset == accumPsysEnergyOffset && readFailCount >= 3) {
+                // readFailCount == 3: fail the 1st energy read; == 4: fail the 2nd energy read.
                 // The energy counter is read twice, before and after the sampling interval, so the
                 // target index selects which of the two reads fails.
-                if (energyCounterReadCount == (readFailCount - 2)) {
+                if (energyCounterReadCount == (readFailCount - 3)) {
                     errno = ENOENT;
                     ret = -1;
                 }
@@ -1401,7 +1506,7 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
     auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(defaultHwInfo->platform.eProductFamily);
     uint32_t instantPower = 0u;
     uint32_t averagePower = 0u;
-    for (readFailCount = 1; readFailCount <= 3; readFailCount++) {
+    for (readFailCount = 1; readFailCount <= 4; readFailCount++) {
         energyCounterReadCount = 0; // Reset energy read counter before each getPowerUsage call
         auto result = pSysmanProductHelper->getPowerUsage(pLinuxSysmanImp, ZES_POWER_DOMAIN_CARD, &instantPower, &averagePower);
         EXPECT_NE(ZE_RESULT_SUCCESS, result);
@@ -1430,12 +1535,11 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
         } else if (fd == 6) {
             memcpy(buf, validPunitGuid.data(), count);
         } else if (fd == 8) {
-            if (offset == instantPowerContainerOffset) {
-                memcpy(buf, &instantPowerContainerValue, count);
-            } else if (offset == vramEnergyAccumContainerOffset) {
-                // readFailCount == 1: fail the 1st energy read; == 2: fail the 2nd energy read.
-                // The VRAM energy container is read twice, before and after the sampling interval, so
-                // the target index selects which of the two reads fails.
+            if (offset == instantPowerContainerOffset || offset == (instantPowerContainerOffset + sizeof(uint32_t))) {
+                copyFromMockContainer(buf, count, offset, instantPowerContainerOffset, instantPowerContainerValue);
+            } else if (offset == vramEnergyAccumContainerOffset || offset == (vramEnergyAccumContainerOffset + sizeof(uint32_t))) {
+                // The lower and upper 32 bits of the VRAM energy container are read before and after the
+                // sampling interval, so readFailCount selects which of the four reads fails.
                 if (energyCounterReadCount == (readFailCount - 1)) {
                     errno = ENOENT;
                     ret = -1;
@@ -1449,7 +1553,7 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
     auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(defaultHwInfo->platform.eProductFamily);
     uint32_t instantPower = 0u;
     uint32_t averagePower = 0u;
-    for (readFailCount = 1; readFailCount <= 2; readFailCount++) {
+    for (readFailCount = 1; readFailCount <= 4; readFailCount++) {
         energyCounterReadCount = 0; // Reset energy read counter before each getPowerUsage call
         auto result = pSysmanProductHelper->getPowerUsage(pLinuxSysmanImp, ZES_POWER_DOMAIN_MEMORY, &instantPower, &averagePower);
         EXPECT_EQ(ZE_RESULT_ERROR_NOT_AVAILABLE, result);
@@ -1491,16 +1595,20 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
         } else if (fd == 6) {
             memcpy(buf, validPunitGuid.data(), count);
         } else if (fd == 8) {
-            if (offset == instantPowerContainerOffset) {
-                memcpy(buf, &instantPowerContainerValue, count);
-            } else if (offset == criVramEnergyAccumContainerOffset) {
-                // VRAM energy container reads: first read returns e1, second returns e2
-                if (energyReadCount % 2 == 0) {
-                    memcpy(buf, &mockVramEnergyContainerE1, count);
-                } else {
-                    memcpy(buf, &mockVramEnergyContainerE2, count);
+            if (offset == instantPowerContainerOffset || offset == (instantPowerContainerOffset + sizeof(uint32_t))) {
+                // 64 bit container must be read as two 32 bit values, 64 bit PMT reads are not reliable
+                EXPECT_EQ(sizeof(uint32_t), count);
+                copyFromMockContainer(buf, count, offset, instantPowerContainerOffset, instantPowerContainerValue);
+            } else if (offset == criVramEnergyAccumContainerOffset || offset == (criVramEnergyAccumContainerOffset + sizeof(uint32_t))) {
+                // 64 bit container must be read as two 32 bit values, 64 bit PMT reads are not reliable
+                EXPECT_EQ(sizeof(uint32_t), count);
+                // VRAM energy container reads: first sample returns e1, second returns e2. The lower 32 bits are
+                // read first, so the sample index is advanced on the lower read and reused for the upper read.
+                if (offset == criVramEnergyAccumContainerOffset) {
+                    energyReadCount++;
                 }
-                energyReadCount++;
+                const uint64_t vramEnergyContainer = ((energyReadCount - 1) % 2 == 0) ? mockVramEnergyContainerE1 : mockVramEnergyContainerE2;
+                copyFromMockContainer(buf, count, offset, criVramEnergyAccumContainerOffset, vramEnergyContainer);
             } else if (offset == accumPackageEnergyOffset || offset == accumPsysEnergyOffset || offset == bmgVccgtEnergyOffset || offset == bmgVccddrEnergyOffset) {
                 // Energy counter reads: first read returns e1, second returns e2
                 if (energyReadCount % 2 == 0) {
@@ -1597,8 +1705,8 @@ HWTEST2_F(SysmanXeProductHelperPowerTest, GivenSysmanProductHelperInstanceWhenCa
         } else if (fd == 6) {
             memcpy(buf, validPunitGuid.data(), count);
         } else if (fd == 8) {
-            if (offset == instantPowerContainerOffset) {
-                memcpy(buf, &instantPowerContainerValue, count);
+            if (offset == instantPowerContainerOffset || offset == (instantPowerContainerOffset + sizeof(uint32_t))) {
+                copyFromMockContainer(buf, count, offset, instantPowerContainerOffset, instantPowerContainerValue);
                 instantPowerContainerReadCount++;
             } else if (offset == accumPsysEnergyOffset) {
                 // Energy counter reads: first read returns e1, second returns e2

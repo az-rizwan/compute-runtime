@@ -168,6 +168,7 @@ class CommandStreamReceiverHw : public CommandStreamReceiver {
     uint32_t getDirectSubmissionRelaxedOrderingQueueDepth() const override;
 
     void stopDirectSubmission(bool blocking, bool needsLock) override;
+    bool isDirectSubmissionRingRunning() const override;
     void resetDirectSubmission() override;
 
     QueueThrottle getLastDirectSubmissionThrottle() override;
@@ -349,7 +350,6 @@ class CommandStreamReceiverHw : public CommandStreamReceiver {
                                                            Device &device);
 
     inline void handleImmediateFlushAllocationsResidency(Device &device,
-                                                         LinearStream &immediateCommandStream,
                                                          ImmediateFlushData &flushData,
                                                          LinearStream &csrStream);
 

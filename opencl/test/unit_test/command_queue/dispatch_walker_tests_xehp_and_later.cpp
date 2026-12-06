@@ -40,6 +40,7 @@
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_timestamp_container.h"
+#include "shared/test/common/test_macros/hw_test.h"
 
 #include "opencl/source/cl_device/cl_device.h"
 #include "opencl/source/command_queue/gpgpu_walker.h"
@@ -321,50 +322,6 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, XeHPAndLaterDispatchWalkerBasicTest, givenWorkDimTw
     EXPECT_EQ(0u, computeWalker->getEmitInlineParameter());
 }
 
-HWTEST2_F(XeHPAndLaterDispatchWalkerBasicTest, givenNonEmittedDimensionLargerThanOneWhenEnqueuingKernelThenWalkerFollowsHwLocalIdsGenerationDecisionWithFullLocalMaximums, IsAtLeastXe3pCore) {
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-    debugManager.flags.EnableHwGenerationLocalIds.set(1);
-
-    auto &kd = kernel->kernelInfo.kernelDescriptor;
-    kd.kernelAttributes.simdSize = 32;
-    kd.kernelAttributes.flags.requiresWorkgroupWalkOrder = true;
-
-    struct {
-        size_t lws[3];
-        std::array<uint8_t, 3> localIds;
-        uint32_t walkOrder;
-    } testCases[] = {
-        {{16, 7, 1}, {1, 0, 0}, 1u},
-        {{32, 1, 4}, {1, 0, 0}, 0u},
-        {{8, 8, 4}, {1, 1, 0}, 0u},
-        {{8, 6, 1}, {1, 1, 0}, 1u},
-    };
-
-    auto cmdQ = std::make_unique<MockCommandQueueHw<FamilyType>>(context.get(), device.get(), nullptr);
-
-    for (auto &testCase : testCases) {
-        kernel->kernelInfo.setLocalIds(testCase.localIds);
-        auto &dimensionOrder = HwWalkOrderHelper::compatibleDimensionOrders[testCase.walkOrder];
-        std::copy(dimensionOrder.begin(), dimensionOrder.end(), kd.kernelAttributes.workgroupWalkOrder);
-
-        auto streamOffset = cmdQ->getCS(0).getUsed();
-        cmdQ->enqueueKernel(kernel->mockKernel, 3, nullptr, testCase.lws, testCase.lws, 0, nullptr, nullptr);
-
-        HardwareParse hwParser;
-        hwParser.parseCommands<FamilyType>(cmdQ->getCS(0), streamOffset);
-        hwParser.findHardwareCommands<FamilyType>();
-        ASSERT_NE(hwParser.itorWalker, hwParser.cmdList.end());
-
-        auto walker = genCmdCast<WalkerType *>(*hwParser.itorWalker);
-        EXPECT_EQ(1u, walker->getGenerateLocalId());
-        EXPECT_EQ(testCase.walkOrder, walker->getWalkOrder());
-        EXPECT_EQ((1u << kd.kernelAttributes.numLocalIdChannels) - 1u, walker->getEmitLocalId());
-        EXPECT_EQ(testCase.lws[0] - 1, walker->getLocalXMaximum());
-        EXPECT_EQ(testCase.lws[1] - 1, walker->getLocalYMaximum());
-        EXPECT_EQ(testCase.lws[2] - 1, walker->getLocalZMaximum());
-    }
-}
-
 template <typename FamilyType>
 void verifyImplicitArgsLocalIdsWithTwoLocalIdChannelsAndNonEmittedZ(XeHPAndLaterDispatchWalkerBasicFixture &fixture, bool expectedHwGeneration, const std::array<uint8_t, 3> &expectedDimensionOrder) {
     using WalkerType = typename FamilyType::DefaultWalkerType;
@@ -409,10 +366,6 @@ HWTEST2_F(XeHPAndLaterDispatchWalkerBasicTest, givenKernelWithImplicitArgsAndTwo
                                                           kernelAttributes.workgroupDimensionsOrder[1],
                                                           kernelAttributes.workgroupDimensionsOrder[2]};
     verifyImplicitArgsLocalIdsWithTwoLocalIdChannelsAndNonEmittedZ<FamilyType>(*this, false, kernelDimensionsOrder);
-}
-
-HWTEST2_F(XeHPAndLaterDispatchWalkerBasicTest, givenKernelWithImplicitArgsAndTwoLocalIdChannelsAndNonEmittedZLargerThanOneWhenEnqueuingKernelThenLocalIdsInImplicitArgsAreGeneratedInHwWalkOrder, IsXe3pCore) {
-    verifyImplicitArgsLocalIdsWithTwoLocalIdChannelsAndNonEmittedZ<FamilyType>(*this, true, HwWalkOrderHelper::compatibleDimensionOrders[1]);
 }
 
 HWCMDTEST_F(IGFX_XE_HP_CORE, XeHPAndLaterDispatchWalkerBasicTest, givenWorkDimThreeWhenAskHwForLocalIdsThenExpectGenerationFieldsSet) {

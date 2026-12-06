@@ -11,7 +11,7 @@
 #include "shared/source/os_interface/os_context.h"
 #include "shared/source/os_interface/os_interface.h"
 #include "shared/test/common/helpers/default_hw_info.h"
-#include "shared/test/common/mocks/linux/mock_drm_allocation.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/linux/mock_ioctl_helper_with_capture.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
@@ -39,7 +39,7 @@ TEST(DrmMemoryOperationsHandlerBindMtTest, givenCompressedAllocationWhenThreadsD
     MockBufferObject bo(0u, drm);
     bo.setSize(MemoryConstants::pageSize);
     DrmAllocation allocation(0u, 1u, AllocationType::buffer, &bo, nullptr, 0x10000, MemoryConstants::pageSize, MemoryPool::localMemory);
-    allocation.setGmm(new MockGmm(device->getGmmHelper()), 0u);
+    allocation.setGmm(std::make_unique<MockGmm>(device->getGmmHelper()), 0u);
     allocation.getDefaultGmm()->setCompressionEnabled(true);
 
     auto bindsPerDecompression = static_cast<uint32_t>(device->getAllEngines()[0].osContext->getDeviceBitfield().count());
@@ -67,7 +67,4 @@ TEST(DrmMemoryOperationsHandlerBindMtTest, givenCompressedAllocationWhenThreadsD
     EXPECT_EQ(numThreads, succeeded.load());
     EXPECT_EQ(vmBindCalledBefore + bindsPerDecompression, drm->getMockIoctlHelper()->vmBindCalled);
     EXPECT_FALSE(allocation.isCompressionEnabled());
-
-    delete allocation.getDefaultGmm();
-    allocation.setGmm(nullptr, 0u);
 }

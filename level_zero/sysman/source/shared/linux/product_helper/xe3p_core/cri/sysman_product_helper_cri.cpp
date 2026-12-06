@@ -43,9 +43,18 @@ constexpr static uint32_t maxGpuBoardTemperatureSensorCount = 2;
 constexpr static uint32_t temperatureNotAvailable = 0xFFFFFFFF;
 const std::string throttleReasonPath = "freq0/throttle/";
 
+static const std::set<zes_ras_error_category_exp_t> rasNetlinkSupportedErrorCategories = {
+    ZES_RAS_ERROR_CATEGORY_EXP_COMPUTE_ERRORS,
+    ZES_RAS_ERROR_CATEGORY_EXP_FABRIC_ERRORS,
+    ZES_RAS_ERROR_CATEGORY_EXP_MEMORY_ERRORS,
+    ZES_RAS_ERROR_CATEGORY_EXP_PCIE_ERRORS,
+    ZES_RAS_ERROR_CATEGORY_EXP_SOC_INTERNAL_ERRORS};
+
 constexpr static std::string_view standbyPowerControlDefault("auto");
 constexpr static std::string_view standbyPowerControlNever("on");
 static const std::string standbyPowerControlFile("device/power/control");
+
+static const std::string rasCperOnQueryFile("device/cper_on_query");
 
 // XTAL clock frequency is denoted as an integer between [0-3] with a predefined value for each number.
 // This vector defines the predefined value for each integer represented by the index of the vector.
@@ -69,6 +78,24 @@ static std::map<std::string, std::map<std::string, uint64_t>> guidToKeyOffsetMap
       {"VCCDDRQX_VID", 60},
       {"VCCDDRQ_VID", 60},
       {"XTAL_COUNT", 512},
+      {"XTAL_CLK_FREQUENCY", 4}}},
+    {"0x1e2fa031", // CRI PUNIT rev 1
+     {{"ACCUM_PACKAGE_ENERGY", 48},
+      {"ACCUM_PSYS_ENERGY", 52},
+      {"AMB_TEMPERATURE", 176},
+      {"COMPOSITE_TEMPERATURE", 272},
+      {"INSTANTANEOUS_POWER_CONTAINER", 128},
+      {"VCCGT_ENERGY_ACCUMULATOR", 44},
+      {"VR_TEMPERATURE_0", 224},
+      {"VR_TEMPERATURE_1", 228},
+      {"VR_TEMPERATURE_2", 232},
+      {"VR_TEMPERATURE_3", 236},
+      {"VRAM_BANDWIDTH", 56},
+      {"VRAM_ENERGY_ACCUM_CONTAINER", 200},
+      {"VRAM_FREQUENCY", 56},
+      {"VCCDDRQX_VID", 60},
+      {"VCCDDRQ_VID", 60},
+      {"XTAL_COUNT_DIV1000", 848},
       {"XTAL_CLK_FREQUENCY", 4}}},
     {"0x5e2fa230", // CRI OOBMSM Rev 0
      {{"SOC_TOPDIE_TEMPERATURE", 128},
@@ -180,9 +207,8 @@ const std::map<std::string, std::map<std::string, uint64_t>> *SysmanProductHelpe
 }
 
 template <>
-bool SysmanProductHelperHw<gfxProduct>::isPmtBasedPowerSupported(zes_power_domain_t powerDomain) {
-    // Card and Package energy counters are read from hwmon
-    return (powerDomain == ZES_POWER_DOMAIN_GPU) || (powerDomain == ZES_POWER_DOMAIN_MEMORY);
+bool SysmanProductHelperHw<gfxProduct>::isPmtBasedPowerSupported() {
+    return true;
 }
 
 static ze_result_t buildKeyOffsetMapFromTelemNodes(const std::string &rootPath,
@@ -412,14 +438,20 @@ static ze_result_t readEnergyCounters(const std::map<std::string, uint64_t> &key
     const std::string &key = powerDomainToKeyMapIter->second;
     if (powerDomain == ZES_POWER_DOMAIN_MEMORY) {
         // bits [0:31] - VCCDDRQ_ENERGY_ACCUMULATOR, bits [32:63] - VCCDDRQX_ENERGY_ACCUMULATOR
-        uint64_t vramEnergyContainer = 0;
-        ze_result_t result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, vramEnergyContainer);
+        uint32_t vramEnergyLower = 0;
+        ze_result_t result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, vramEnergyLower);
         if (result != ZE_RESULT_SUCCESS) {
             PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Energy counter from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
             return result;
         }
-        energyCounters.push_back(static_cast<uint32_t>(vramEnergyContainer & 0xFFFFFFFF));
-        energyCounters.push_back(static_cast<uint32_t>(vramEnergyContainer >> 32));
+        uint32_t vramEnergyUpper = 0;
+        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, sizeof(uint32_t), vramEnergyUpper);
+        if (result != ZE_RESULT_SUCCESS) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Energy counter from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+            return result;
+        }
+        energyCounters.push_back(vramEnergyLower);
+        energyCounters.push_back(vramEnergyUpper);
     } else {
         uint32_t energyCounter = 0;
         ze_result_t result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, energyCounter);
@@ -459,24 +491,28 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getPowerEnergyCounter(zes_power_e
     pEnergy->energy = static_cast<uint64_t>(energyInJoules * microFactor);
 
     // Timestamp calculation
-    uint64_t timestampValue = 0;
-    std::string key = "XTAL_COUNT";
-    result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, timestampValue);
-    if (result != ZE_RESULT_SUCCESS) {
-        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Xtal clock from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
-        return result;
-    }
-
     uint32_t frequency = 0;
-    key = "XTAL_CLK_FREQUENCY";
+    std::string key = "XTAL_CLK_FREQUENCY";
     result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, frequency);
     if (result != ZE_RESULT_SUCCESS) {
         PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Xtal clock frequency from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
         return result;
     }
 
+    bool isXtalCountDiv1000 = keyOffsetMap.contains("XTAL_COUNT_DIV1000");
+    uint64_t timestampValue = 0;
+    key = isXtalCountDiv1000 ? "XTAL_COUNT_DIV1000" : "XTAL_COUNT";
+
+    result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, timestampValue);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Xtal clock from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+        return result;
+    }
+
+    double xtalCount = isXtalCountDiv1000 ? static_cast<double>(timestampValue) * 1000 : static_cast<double>(timestampValue);
+
     // 0x3 masks the 2-bit XTAL_CLK_FREQUENCY field (register bits [1:0]).
-    double timestamp = timestampValue / indexToXtalClockFrequencyMap[frequency & 0x3];
+    double timestamp = xtalCount / indexToXtalClockFrequencyMap[frequency & 0x3];
     pEnergy->timestamp = static_cast<uint64_t>(timestamp);
 
     return ZE_RESULT_SUCCESS;
@@ -531,13 +567,20 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getPowerUsage(LinuxSysmanImp *pLi
 
     // Power Values read from PMT are in U13.3 format (13 integer bits + 3 fractional bits = 16 bits) and in Watts
     if (pInstantPower != nullptr) {
-        uint64_t instantaneousPowerValue = 0;
         std::string key = "INSTANTANEOUS_POWER_CONTAINER"; // 64-bit container with Instantaneous power values at different bit offsets
-        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, instantaneousPowerValue);
+        uint32_t instantaneousPowerLower = 0;
+        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, instantaneousPowerLower);
         if (result != ZE_RESULT_SUCCESS) {
             PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Instantaneous Power from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
             return result;
         }
+        uint32_t instantaneousPowerUpper = 0;
+        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, sizeof(uint32_t), instantaneousPowerUpper);
+        if (result != ZE_RESULT_SUCCESS) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Instantaneous Power from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+            return result;
+        }
+        const uint64_t instantaneousPowerValue = (static_cast<uint64_t>(instantaneousPowerUpper) << 32) | instantaneousPowerLower;
 
         if (powerDomain == ZES_POWER_DOMAIN_CARD) {
             // bits [32:47] - INSTANTANEOUS_PSYSGPU_POWER
@@ -567,6 +610,34 @@ RasInterfaceType SysmanProductHelperHw<gfxProduct>::getGtRasUtilInterface() {
 template <>
 RasInterfaceType SysmanProductHelperHw<gfxProduct>::getHbmRasUtilInterface() {
     return RasInterfaceType::netlink;
+}
+
+template <>
+ze_result_t SysmanProductHelperHw<gfxProduct>::getRasCperOnQuery(SysFsAccessInterface *pSysFsAccess, ze_bool_t *pEnabled) {
+    uint32_t cperOnQuery = 0;
+    ze_result_t result = pSysFsAccess->read(rasCperOnQueryFile, cperOnQuery);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read %s and returning error:0x%x \n", NEO_FUNCTION_NAME, rasCperOnQueryFile.c_str(), result);
+        return result;
+    }
+
+    *pEnabled = (cperOnQuery != 0);
+    return ZE_RESULT_SUCCESS;
+}
+
+template <>
+ze_result_t SysmanProductHelperHw<gfxProduct>::setRasCperOnQuery(SysFsAccessInterface *pSysFsAccess, ze_bool_t enable) {
+    const uint64_t cperOnQuery = enable ? 1u : 0u;
+    ze_result_t result = pSysFsAccess->write(rasCperOnQueryFile, cperOnQuery);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to write %s and returning error:0x%x \n", NEO_FUNCTION_NAME, rasCperOnQueryFile.c_str(), result);
+    }
+    return result;
+}
+
+template <>
+const std::set<zes_ras_error_category_exp_t> &SysmanProductHelperHw<gfxProduct>::getRasNetlinkSupportedErrorCategories() {
+    return rasNetlinkSupportedErrorCategories;
 }
 
 template <>
@@ -626,7 +697,9 @@ static ze_result_t getPciStatsValues(zes_pci_stats_t *pStats, std::map<std::stri
     pStats->rxCounter = rxCounter;
     pStats->txCounter = txCounter;
     pStats->packetCounter = rxPacketCounter + txPacketCounter;
-    pStats->timestamp = timeStamp * milliSecsToMicroSecs;
+    // on CRI LPDDR_TELEM_CAPTURE_TIMESTAMP ticks at ~10 kHz, i.e. one tick is 100 us.
+    constexpr uint64_t lpddrTelemCaptureTimestampTickToMicroSecs = 100;
+    pStats->timestamp = timeStamp * lpddrTelemCaptureTimestampTickToMicroSecs;
 
     return ZE_RESULT_SUCCESS;
 }
@@ -1069,6 +1142,24 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getCurrentVoltage(LinuxSysmanImp 
     return result;
 }
 
+static ze_result_t readHwmonTemperatureFromSysfs(LinuxSysmanImp *pLinuxSysmanImp, NodeName temperatureNode, uint32_t subdeviceId, double *pTemperature) {
+    const bool isSubdevice = pLinuxSysmanImp->getSubDeviceCount() > 0;
+    const std::string temperatureFile = pLinuxSysmanImp->getIntelGraphicsHwmonFile(subdeviceId, isSubdevice, temperatureNode);
+    if (temperatureFile.empty()) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+
+    int32_t temperature = 0;
+    const ze_result_t result = pLinuxSysmanImp->getSysmanKmdInterface()->getFsAccess()->read(temperatureFile, temperature);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): FsAccess->read() failed to read %s and returning error:0x%x \n", NEO_FUNCTION_NAME, temperatureFile.c_str(), result);
+        return result;
+    }
+
+    *pTemperature = static_cast<double>(temperature) / milliFactor;
+    return ZE_RESULT_SUCCESS;
+}
+
 static ze_result_t readGpuMaxTemperature(const std::map<std::string, uint64_t> &keyOffsetMap, std::unordered_map<std::string, std::string> &keyTelemInfoMap,
                                          double *pTemperature) {
     uint32_t rawGpuMaxTemperature = 0;
@@ -1092,6 +1183,10 @@ static ze_result_t readGpuMaxTemperature(const std::map<std::string, uint64_t> &
 
 template <>
 ze_result_t SysmanProductHelperHw<gfxProduct>::getGpuMaxTemperature(LinuxSysmanImp *pLinuxSysmanImp, double *pTemperature, uint32_t subdeviceId) {
+    const ze_result_t hwmonResult = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::gpuTemperature, subdeviceId, pTemperature);
+    if (hwmonResult != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        return hwmonResult;
+    }
 
     std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
     std::map<std::string, uint64_t> keyOffsetMap;
@@ -1302,6 +1397,10 @@ static ze_result_t readMemoryMaxTemperature(const std::map<std::string, uint64_t
 
 template <>
 ze_result_t SysmanProductHelperHw<gfxProduct>::getMemoryMaxTemperature(LinuxSysmanImp *pLinuxSysmanImp, double *pTemperature, uint32_t subdeviceId) {
+    const ze_result_t hwmonResult = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::memoryTemperature, subdeviceId, pTemperature);
+    if (hwmonResult != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        return hwmonResult;
+    }
 
     std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
     std::map<std::string, uint64_t> keyOffsetMap;
@@ -1351,6 +1450,148 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getMemoryBandwidth(zes_mem_bandwi
     return ZE_RESULT_SUCCESS;
 }
 
+// The read request counters are 32 bits and the write request counters are 31 bits wide, and both wrap
+// around. The delta of a counter between two samples is right only if it wrapped around at most once.
+constexpr static double memoryBandwidthMaxSampleIntervalSeconds = 2.5;
+constexpr static uint32_t memoryBandwidthWriteCounterMask = 0x7FFFFFFFu;
+constexpr static uint32_t memoryBandwidthSampleMagic = 0x5357424Du;
+constexpr static uint32_t memoryBandwidthSampleLayoutVersion = 1u;
+constexpr static uint32_t memoryBandwidthCountersPerMemoryBridge = 2;
+constexpr static uint32_t memoryBandwidthCountersPerMsu = memoryBridgeCount * memoryBandwidthCountersPerMemoryBridge;
+
+#pragma pack(1)
+struct MemoryBandwidthSample {
+    uint32_t magic;
+    uint32_t layoutVersion;
+    uint64_t sourceId;
+    uint32_t subdeviceId;
+    uint32_t msuBitmask;
+    uint64_t timestampUs;
+    uint32_t counters[maxMemoryMsuCount * memoryBandwidthCountersPerMsu];
+};
+#pragma pack()
+
+static uint64_t getMemoryBandwidthSampleSourceId(LinuxSysmanImp *pLinuxSysmanImp) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pLinuxSysmanImp));
+}
+
+static ze_result_t readMemoryBandwidthSampleCounters(const std::map<std::string, uint64_t> &keyOffsetMap, std::unordered_map<std::string, std::string> &keyTelemInfoMap,
+                                                     uint32_t msuBitmask, uint32_t *pCounters) {
+    uint64_t telemOffset = 0;
+    uint32_t counterIndex = 0;
+    for (uint32_t msu = 0; msu < maxMemoryMsuCount; msu++) {
+        if (!(msuBitmask & (1u << msu))) {
+            continue;
+        }
+        for (uint32_t mb = 0; mb < memoryBridgeCount; mb++) {
+            const std::string keyPrefix = "MEMSS" + std::to_string(msu) + "_PERF_CTR_MB" + std::to_string(mb);
+            for (const auto &key : {keyPrefix + "_CFI_NUM_READ_REQ", keyPrefix + "_CFI_NUM_WRITE_REQ"}) {
+                uint64_t counterValue = 0;
+                ze_result_t result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, telemOffset, counterValue);
+                if (result != ZE_RESULT_SUCCESS) {
+                    PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read value for key: %s, returning error:0x%x \n", NEO_FUNCTION_NAME, key.c_str(), result);
+                    return result;
+                }
+                pCounters[counterIndex++] = static_cast<uint32_t>(counterValue); // only the lower 32 bits of the counter are valid
+            }
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+template <>
+ze_result_t SysmanProductHelperHw<gfxProduct>::getMemoryBandwidthSampleProperties(zes_intel_mem_bandwidth_sample_properties_exp_t *pProperties) {
+    pProperties->sampleSize = sizeof(MemoryBandwidthSample);
+    pProperties->maxSampleInterval = memoryBandwidthMaxSampleIntervalSeconds;
+    return ZE_RESULT_SUCCESS;
+}
+
+template <>
+ze_result_t SysmanProductHelperHw<gfxProduct>::getMemoryBandwidthSample(LinuxSysmanImp *pLinuxSysmanImp, uint32_t subdeviceId, size_t sampleSize, void *pSample) {
+    if (sampleSize < sizeof(MemoryBandwidthSample)) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Sample size %zu is smaller than %zu, returning error:0x%x \n", NEO_FUNCTION_NAME, sampleSize, sizeof(MemoryBandwidthSample), ZE_RESULT_ERROR_INVALID_SIZE);
+        return ZE_RESULT_ERROR_INVALID_SIZE;
+    }
+
+    std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
+    std::map<std::string, uint64_t> keyOffsetMap;
+    std::unordered_map<std::string, std::string> keyTelemInfoMap;
+    ze_result_t result = PlatformMonitoringTech::buildKeyOffsetMapFromTelemNodes(guidToKeyOffsetMap, rootPath, keyOffsetMap, keyTelemInfoMap);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to build key offset map from telemetry nodes, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+        return result;
+    }
+
+    MemoryBandwidthSample sample = {};
+    result = getMsuBitmask(keyOffsetMap, keyTelemInfoMap, sample.msuBitmask);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to get the MSU bitmask, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+        return result;
+    }
+
+    if (ZE_RESULT_SUCCESS != readMemoryBandwidthSampleCounters(keyOffsetMap, keyTelemInfoMap, sample.msuBitmask, sample.counters)) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to get the Read and Write Counter Values, returning error 0x%x>\n", NEO_FUNCTION_NAME, ZE_RESULT_ERROR_NOT_AVAILABLE);
+        return ZE_RESULT_ERROR_NOT_AVAILABLE;
+    }
+    sample.timestampUs = SysmanDevice::getSysmanTimestamp();
+    sample.magic = memoryBandwidthSampleMagic;
+    sample.layoutVersion = memoryBandwidthSampleLayoutVersion;
+    sample.sourceId = getMemoryBandwidthSampleSourceId(pLinuxSysmanImp);
+    sample.subdeviceId = subdeviceId;
+    memcpy(pSample, &sample, sizeof(sample));
+    return ZE_RESULT_SUCCESS;
+}
+
+template <>
+ze_result_t SysmanProductHelperHw<gfxProduct>::calculateMemoryBandwidthFromSamples(LinuxSysmanImp *pLinuxSysmanImp, uint32_t subdeviceId, size_t sampleSize, const void *pSampleStart, const void *pSampleEnd, zes_intel_mem_bandwidth_exp_t *pBandwidth) {
+    if (sampleSize < sizeof(MemoryBandwidthSample)) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Sample size %zu is smaller than %zu, returning error:0x%x \n", NEO_FUNCTION_NAME, sampleSize, sizeof(MemoryBandwidthSample), ZE_RESULT_ERROR_INVALID_SIZE);
+        return ZE_RESULT_ERROR_INVALID_SIZE;
+    }
+
+    MemoryBandwidthSample start = {};
+    MemoryBandwidthSample end = {};
+    memcpy(&start, pSampleStart, sizeof(start));
+    memcpy(&end, pSampleEnd, sizeof(end));
+
+    const int64_t intervalUs = static_cast<int64_t>(end.timestampUs) - static_cast<int64_t>(start.timestampUs);
+    if (intervalUs <= 0) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): The end sample is not after the start sample, returning error:0x%x \n", NEO_FUNCTION_NAME, ZE_RESULT_ERROR_INVALID_ARGUMENT);
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    const double intervalSeconds = static_cast<double>(intervalUs) / microFactor;
+    if (intervalSeconds > memoryBandwidthMaxSampleIntervalSeconds) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Time delta of %f seconds between the samples is more than the maximum of %f seconds, returning error:0x%x \n", NEO_FUNCTION_NAME, intervalSeconds, memoryBandwidthMaxSampleIntervalSeconds, ZE_RESULT_ERROR_INVALID_ARGUMENT);
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+
+    const uint64_t sourceId = getMemoryBandwidthSampleSourceId(pLinuxSysmanImp);
+    for (const auto *pSample : {&start, &end}) {
+        if (pSample->magic != memoryBandwidthSampleMagic || pSample->layoutVersion != memoryBandwidthSampleLayoutVersion ||
+            pSample->sourceId != sourceId || pSample->subdeviceId != subdeviceId) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Sample was not taken from this memory module, returning error:0x%x \n", NEO_FUNCTION_NAME, ZE_RESULT_ERROR_INVALID_ARGUMENT);
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (start.msuBitmask != end.msuBitmask) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): The MSU bitmask of the samples does not match, returning error:0x%x \n", NEO_FUNCTION_NAME, ZE_RESULT_ERROR_INVALID_ARGUMENT);
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+
+    uint64_t readRequests = 0;
+    uint64_t writeRequests = 0;
+    const uint32_t counterCount = static_cast<uint32_t>(std::popcount(start.msuBitmask & msuBitmaskMask)) * memoryBandwidthCountersPerMsu;
+    for (uint32_t i = 0; i < counterCount; i += memoryBandwidthCountersPerMemoryBridge) {
+        readRequests += static_cast<uint32_t>(end.counters[i] - start.counters[i]);
+        writeRequests += static_cast<uint32_t>(end.counters[i + 1] - start.counters[i + 1]) & memoryBandwidthWriteCounterMask;
+    }
+
+    pBandwidth->readBandwidth = static_cast<uint64_t>(static_cast<double>(readRequests * transactionSize) / intervalSeconds);
+    pBandwidth->writeBandwidth = static_cast<uint64_t>(static_cast<double>(writeRequests * transactionSize) / intervalSeconds);
+    pBandwidth->intervalUs = static_cast<uint64_t>(intervalUs);
+    return ZE_RESULT_SUCCESS;
+}
+
 template <>
 ze_result_t SysmanProductHelperHw<gfxProduct>::getGlobalMaxTemperature(LinuxSysmanImp *pLinuxSysmanImp, double *pTemperature, uint32_t subdeviceId) {
     std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
@@ -1365,25 +1606,34 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getGlobalMaxTemperature(LinuxSysm
     }
 
     double gpuMaxTemperature = 0;
-    result = readGpuMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuMaxTemperature);
+    result = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::gpuTemperature, subdeviceId, &gpuMaxTemperature);
+    if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        result = readGpuMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuMaxTemperature);
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
 
     double memoryMaxTemperature = 0;
-    result = readMemoryMaxTemperature(keyOffsetMap, keyTelemInfoMap, &memoryMaxTemperature);
+    result = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::memoryTemperature, subdeviceId, &memoryMaxTemperature);
+    if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        result = readMemoryMaxTemperature(keyOffsetMap, keyTelemInfoMap, &memoryMaxTemperature);
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
 
     double vrMaxTemperature = 0;
-    result = readVoltageRegulatorMaxTemperature(keyOffsetMap, keyTelemInfoMap, &vrMaxTemperature);
-    if (result != ZE_RESULT_SUCCESS) {
-        return result;
-    }
-
     double gpuBoardMaxTemperature = 0;
-    result = readGpuBoardMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuBoardMaxTemperature);
+    result = readVoltageRegulatorMaxTemperature(keyOffsetMap, keyTelemInfoMap, &vrMaxTemperature);
+    if (result == ZE_RESULT_SUCCESS) {
+        result = readGpuBoardMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuBoardMaxTemperature);
+    }
+    if (result == ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "%s(): No permission to read voltage regulator and GPU board temperatures, reporting max of GPU and memory temperatures \n", NEO_FUNCTION_NAME);
+        *pTemperature = std::max(gpuMaxTemperature, memoryMaxTemperature);
+        return ZE_RESULT_SUCCESS;
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
@@ -1630,6 +1880,13 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getSocUid(SysFsAccessInterface *p
 template <>
 bool SysmanProductHelperHw<gfxProduct>::isNetlinkEventSupported() {
     return true;
+}
+
+template <>
+void SysmanProductHelperHw<gfxProduct>::getDeviceSupportedFwTypes(FirmwareUtil *pFwInterface, std::vector<std::string> &fwTypes) {
+    fwTypes.clear();
+    pFwInterface->getDeviceSupportedFwTypes(fwTypes);
+    std::erase(fwTypes, "PSC");
 }
 
 template <>

@@ -5,10 +5,12 @@
  *
  */
 
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
 #include "level_zero/sysman/source/api/info_log/linux/sysman_os_info_log_imp.h"
+#include "level_zero/sysman/source/driver/sysman_driver_handle_imp.h"
 #include "level_zero/sysman/test/unit_tests/sources/events/linux/mock_events.h"
 #include "level_zero/sysman/test/unit_tests/sources/linux/mock_sysman_fixture.h"
 #include "level_zero/sysman/test/unit_tests/sources/shared/linux/kmd_interface/mock_sysman_kmd_interface_xe.h"
@@ -30,12 +32,6 @@ struct EventRegistrationDuringListen {
     static inline zes_event_type_flags_t deviceEvents = 0;
     static inline zes_event_type_flags_t driverEvents = 0;
     static inline uint32_t pollCount = 0;
-
-    static int pipe(int pipeFd[2]) {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 0;
-    }
 
     static int poll(struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) {
         if (pollCount++ > 0) {
@@ -76,6 +72,21 @@ class MockUdevLibRegisteringCperBeforeListenSetup : public EventsUdevLibMock {
 
 class SysmanEventsFixture : public SysmanDeviceFixture {
   protected:
+    static int mockSysCallsPipe(int pipeFd[2]) {
+        pipeFd[0] = mockReadPipeFd;
+        pipeFd[1] = mockWritePipeFd;
+        return 0;
+    }
+
+    static int mockSysCallsPollWithUdevEvent(struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) {
+        for (uint64_t i = 0; i < numberOfFds; i++) {
+            if (pollFd[i].fd == mockUdevFd) {
+                pollFd[i].revents = POLLIN;
+            }
+        }
+        return 1;
+    }
+
     std::unique_ptr<MockEventsFsAccess> pFsAccess;
     MockEventNeoDrm *pDrm = nullptr;
     Drm *pOriginalDrm = nullptr;
@@ -88,6 +99,7 @@ class SysmanEventsFixture : public SysmanDeviceFixture {
     PmuInterface *pOriginalPmuInterface = nullptr;
     PublicLinuxEventsImp *pLinuxEventsImp = nullptr;
     L0::Sysman::SysmanDevice *device = nullptr;
+    PublicLinuxSysmanDriverImp *pPublicLinuxSysmanDriverImp = nullptr;
     std::unique_ptr<EventsUdevLibMock> pUdevLibMock;
     L0::Sysman::UdevLib *pUdevLibOriginal = nullptr;
     std::unique_ptr<SysmanProductHelper> pOriginalProductHelper;
@@ -133,17 +145,17 @@ class SysmanEventsFixture : public SysmanDeviceFixture {
         device = pSysmanDeviceImp;
         getRasHandles(0);
 
-        auto pPublicLinuxSysmanDriverImp = static_cast<PublicLinuxSysmanDriverImp *>(this->driverHandle->pOsSysmanDriver);
+        this->pPublicLinuxSysmanDriverImp = static_cast<PublicLinuxSysmanDriverImp *>(this->driverHandle->pOsSysmanDriver);
         this->pUdevLibMock = std::make_unique<EventsUdevLibMock>();
-        this->pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-        pPublicLinuxSysmanDriverImp->pUdevLib = this->pUdevLibMock.get();
+        this->pUdevLibOriginal = this->pPublicLinuxSysmanDriverImp->pUdevLib;
+        this->pPublicLinuxSysmanDriverImp->pUdevLib = this->pUdevLibMock.get();
     }
 
     void TearDown() override {
         if (this->pOriginalProductHelper != nullptr) {
             this->pLinuxSysmanImp->pSysmanProductHelper = std::move(this->pOriginalProductHelper);
         }
-        static_cast<PublicLinuxSysmanDriverImp *>(this->driverHandle->pOsSysmanDriver)->pUdevLib = this->pUdevLibOriginal;
+        this->pPublicLinuxSysmanDriverImp->pUdevLib = this->pUdevLibOriginal;
         if (nullptr != pEventsImp->pOsEvents) {
             delete pEventsImp->pOsEvents;
         }
@@ -169,31 +181,8 @@ TEST_F(SysmanEventsFixture, GivenInvalidEventTypeFlagsWhenRegisteringEventsThenI
 }
 
 TEST_F(SysmanEventsFixture, GivenValidSysmanHandleWhenEventsAreClearedThenDeviceListenReturnsNoEvents) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     zes_event_type_flags_t events = 0;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), events));
@@ -206,18 +195,10 @@ TEST_F(SysmanEventsFixture, GivenValidSysmanHandleWhenEventsAreClearedThenDevice
     EXPECT_EQ(0u, numDeviceEvents);
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsFailureWhenlisteningForResetRequiredEventThenDeviceListenReturnsNoEvents) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
         for (uint64_t i = 0; i < numberOfFds; i++) {
             if (pollFd[i].fd == mockUdevFd) {
@@ -226,18 +207,6 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsFailureWhenlisteningForRes
         }
         return -1;
     });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[2];
@@ -249,10 +218,6 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsFailureWhenlisteningForRes
     EXPECT_EQ(0u, numDeviceEvents);
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenDeviceHandleWhichCannotBeResolvedToASysmanDeviceWhenListeningForEventsThenInvalidArgumentIsReturned) {
@@ -323,30 +288,10 @@ TEST_F(SysmanEventsFixture, GivenPipeSystemCallReturnsFailureWhenlisteningForRes
         return -1;
     });
 
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -359,23 +304,13 @@ TEST_F(SysmanEventsFixture, GivenPipeSystemCallReturnsFailureWhenlisteningForRes
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnAllFdsWhenlisteningForResetRequiredEventThenDeviceListenReturnsResetRequiredEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
 
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
         for (uint64_t i = 0; i < numberOfFds; i++) {
@@ -384,18 +319,6 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnAllFdsWhenlisteningForRe
         return 1;
     });
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
-
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
     phDevices[0] = device->toHandle();
@@ -407,23 +330,13 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnAllFdsWhenlisteningForRe
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnPipeFdWhenlisteningForResetRequiredEventThenEventListenAPIReturnsOnTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
 
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
         for (uint64_t i = 0; i < numberOfFds; i++) {
@@ -433,18 +346,6 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnPipeFdWhenlisteningForRe
         }
         return 1;
     });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -456,11 +357,6 @@ TEST_F(SysmanEventsFixture, GivenPollSystemCallReturnsOnPipeFdWhenlisteningForRe
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidSysmanHandleWhenDeviceEventListenIsInvokedThenVerifyEventListenReturnsFalse) {
@@ -469,13 +365,8 @@ TEST_F(SysmanEventsFixture, GivenValidSysmanHandleWhenDeviceEventListenIsInvoked
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenListeningForEventsThenEventListenIsNotSuccess) {
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
 
@@ -491,10 +382,6 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenListeningForEventsThenEventL
     EXPECT_FALSE(eventReceived);
     EXPECT_EQ(pollCalledBefore, SysCalls::pollFuncCalled);
     delete[] phDevices;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndNoUdevEventIsRegisteredWhenListeningForSystemEventsThenSuccessIsReturnedOnTimeout) {
@@ -518,7 +405,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndNoUdevEventIsRegisteredWhenLi
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenCallingDriverEventListenExThenDependencyUnavailableErrorIsReturned) {
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -532,7 +419,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenCallingDriverEventListenExTh
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenCallingDriverEventListenThenDependencyUnavailableErrorIsReturned) {
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -543,7 +430,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenCallingDriverEventListenThen
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndNoEventsAreRegisteredWhenCallingDriverEventListenExThenSuccessIsReturnedOnTimeout) {
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
     uint32_t numDeviceEvents = 0;
@@ -556,7 +443,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndNoEventsAreRegisteredWhenCall
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndCperDataAvailableIsRegisteredWhenCallingDriverEventListenExtThenSuccessIsReturnedOnTimeout) {
     VariableBackup<decltype(LinuxInfoLogImp::isCperEventSupported)> cperSupportBackup(&LinuxInfoLogImp::isCperEventSupported, []() { return true; });
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventRegisterExt(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -586,7 +473,7 @@ TEST_F(SysmanEventsFixture, GivenNetlinkEventsAreSupportedButNotAvailableAndOnly
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndOnlyRasEventsAreRegisteredWhenCallingDriverEventListenExThenSuccessIsReturnedOnTimeout) {
     setNetlinkEventSupport(false);
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_RAS_CORRECTABLE_ERRORS | ZES_EVENT_TYPE_FLAG_RAS_UNCORRECTABLE_ERRORS));
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -601,7 +488,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndOnlyRasEventsAreRegisteredWhe
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndCperDataAvailableAndUdevDeviceEventAreRegisteredWhenCallingDriverEventListenExtThenDependencyUnavailableErrorIsReturned) {
     VariableBackup<decltype(LinuxInfoLogImp::isCperEventSupported)> cperSupportBackup(&LinuxInfoLogImp::isCperEventSupported, []() { return true; });
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventRegisterExt(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
 
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -626,7 +513,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndCperDataAvailableAndUdevDevic
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndCperDataAvailableAndRasEventsAreRegisteredWhenCallingDriverEventListenExtThenSuccessIsReturnedOnTimeout) {
     setNetlinkEventSupport(false);
     VariableBackup<decltype(LinuxInfoLogImp::isCperEventSupported)> cperSupportBackup(&LinuxInfoLogImp::isCperEventSupported, []() { return true; });
-    static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver)->pUdevLib = nullptr;
+    pPublicLinuxSysmanDriverImp->pUdevLib = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventRegisterExt(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_RAS_CORRECTABLE_ERRORS | ZES_EVENT_TYPE_FLAG_RAS_UNCORRECTABLE_ERRORS));
 
@@ -706,7 +593,7 @@ TEST_F(SysmanEventsFixture, GivenCperDataAvailableIsNotRegisteredAndCperEventsAr
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenUdevEventIsRegisteredDuringListenThenDependencyUnavailableErrorIsReturnedAndPipeIsClosed) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, EventRegistrationDuringListen::poll);
     setNetlinkEventSupport(false);
     PublicLinuxSysmanDriverImp driverImp{};
@@ -727,7 +614,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundWhenUdevEventIsRegisteredDuringL
 }
 
 TEST_F(SysmanEventsFixture, GivenNetlinkEventsAreSupportedButNotAvailableWhenRasEventIsRegisteredDuringListenThenDependencyUnavailableErrorIsReturnedAndPipeIsClosed) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, EventRegistrationDuringListen::poll);
     setNetlinkEventSupport(true);
     PublicLinuxSysmanDriverImp driverImp{};
@@ -749,7 +636,7 @@ TEST_F(SysmanEventsFixture, GivenNetlinkEventsAreSupportedButNotAvailableWhenRas
 }
 
 TEST_F(SysmanEventsFixture, GivenCperEventsAreNotSupportedWhenCperDataAvailableIsRegisteredDuringListenThenDependencyUnavailableErrorIsReturnedAndPipeIsClosed) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, EventRegistrationDuringListen::poll);
     VariableBackup<decltype(LinuxInfoLogImp::isCperEventSupported)> cperSupportBackup(&LinuxInfoLogImp::isCperEventSupported, []() { return false; });
     PublicLinuxSysmanDriverImp driverImp{};
@@ -773,7 +660,7 @@ TEST_F(SysmanEventsFixture, GivenCperEventsAreNotSupportedWhenCperDataAvailableI
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndUdevEventIsRegisteredAfterRegisteredEventsWereReadWhenListeningForSystemEventsThenDependencyUnavailableErrorIsReturnedWithoutPolling) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     setNetlinkEventSupport(false);
     PublicLinuxSysmanDriverImp driverImp{};
     driverImp.pUdevLib = nullptr;
@@ -793,7 +680,7 @@ TEST_F(SysmanEventsFixture, GivenLibUdevNotFoundAndUdevEventIsRegisteredAfterReg
 }
 
 TEST_F(SysmanEventsFixture, GivenCperEventsAreNotSupportedAndCperDataAvailableIsRegisteredAfterDriverEventsWereReadWhenListeningForSystemEventsThenDependencyUnavailableErrorIsReturnedWithoutPolling) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(LinuxInfoLogImp::isCperEventSupported)> cperSupportBackup(&LinuxInfoLogImp::isCperEventSupported, []() { return false; });
     PublicLinuxSysmanDriverImp driverImp{};
     MockUdevLibRegisteringCperBeforeListenSetup udevLib{};
@@ -817,7 +704,7 @@ TEST_F(SysmanEventsFixture, GivenCperEventsAreNotSupportedAndCperDataAvailableIs
 }
 
 TEST_F(SysmanEventsFixture, GivenLibUdevIsAvailableWhenUdevEventIsRegisteredDuringListenThenListenContinuesUntilTimeoutAndSuccessIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, EventRegistrationDuringListen::pipe);
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, EventRegistrationDuringListen::poll);
     PublicLinuxSysmanDriverImp driverImp{};
     EventsUdevLibMock udevLib{};
@@ -850,30 +737,13 @@ TEST_F(SysmanEventsFixture, GivenLibUdevIsAvailableAndNoEventIsReceivedWhenCalli
 }
 
 TEST_F(SysmanEventsFixture, GivenNoEventsAreRegisteredWhenListeningForEventsThenVerifyListenSystemEventsReturnsFalse) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
     VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
         return -1;
     });
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
-
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), 0));
 
@@ -885,12 +755,6 @@ TEST_F(SysmanEventsFixture, GivenNoEventsAreRegisteredWhenListeningForEventsThen
     EXPECT_EQ(ZE_RESULT_SUCCESS, pLinuxEventsImp->listenSystemEvents(&pEvents, 1u, registeredEvents, phDevices, 1000u, eventReceived));
     EXPECT_FALSE(eventReceived);
     delete[] phDevices;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture, GivenOsSysmanDriverAsNullWhenListeningForEventsThenVerifyEventListenIsNotSuccess) {
@@ -941,36 +805,13 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForCurrentlyUnsup
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleAndListeningForEventsWhenEventGeneratedDevicePathIsNullThenEventListenReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->eventPropertyValueDevPathResult.clear();
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->eventPropertyValueDevPathResult.clear();
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -982,40 +823,12 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleAndListeningForEventsWhenNoEventIsRegisteredThenVerifyNoEventsAreReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     zes_device_handle_t *phDevices = new zes_device_handle_t[2];
     phDevices[0] = device->toHandle();
@@ -1026,39 +839,13 @@ TEST_F(SysmanEventsFixture,
     EXPECT_EQ(0u, numDeviceEvents);
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleAndListeningEventsWhenNullEventTypeIsReceivedThenEventListenAPIReturnsNoEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = nullptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = nullptr;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1070,42 +857,18 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleAndListeningEventsWhenNullEven
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleAndListeningForEventsWhenUdevCallToAllocateDeviceFailsThenEventListenReturnFalse) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = nullptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 10;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->allocateDeviceToReceiveDataResult = nullptr;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 10;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1117,43 +880,14 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForResetRequiredEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1166,44 +900,16 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForResetRequiredE
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenNeedsResetUeventPropertyIsSignalledWhenListeningForResetRequiredEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult = "NEEDS_RESET";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult = "NEEDS_RESET";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1216,40 +922,22 @@ TEST_F(SysmanEventsFixture, GivenNeedsResetUeventPropertyIsSignalledWhenListenin
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanDeviceFixture, GivenValidDeviceHandleWhenEventRegisterIsCalledThenSuccessIsReturned) {
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
+    auto pPublicLinuxSysmanDriverImp = static_cast<PublicLinuxSysmanDriverImp *>(driverHandle->pOsSysmanDriver);
 
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     pLinuxEventsImp->pipeFd[0] = mockReadPipeFd;
     pLinuxEventsImp->pipeFd[1] = mockWritePipeFd;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(pSysmanDeviceImp->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
-
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture, GivenEventsAreRegisteredWhenEventRegisterWithNoEventsIsCalledAgainThenSuccessIsReturned) {
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     pLinuxEventsImp->pipeFd[0] = mockReadPipeFd;
     pLinuxEventsImp->pipeFd[1] = mockWritePipeFd;
@@ -1258,43 +946,14 @@ TEST_F(SysmanEventsFixture, GivenEventsAreRegisteredWhenEventRegisterWithNoEvent
     pLinuxEventsImp->deviceEventsMap = deviceEventsMap;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), 0));
     EXPECT_EQ(0u, pLinuxEventsImp->deviceEventsMap[pLinuxSysmanImp->getSysmanDeviceImp()]);
-
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1307,45 +966,17 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForFabricHealthEv
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenImproperDevPathForUeventWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1357,45 +988,17 @@ TEST_F(SysmanEventsFixture, GivenImproperDevPathForUeventWhenListeningForFabricH
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenInvalidEventTypeWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-    pUdevLibLocal->getEventTypeResult = "Invalid";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
+    pUdevLibMock->getEventTypeResult = "Invalid";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1407,46 +1010,18 @@ TEST_F(SysmanEventsFixture, GivenInvalidEventTypeWhenListeningForFabricHealthEve
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenRealPathSystemCallFailsWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     pSysfsAccess->getRealPathResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1458,46 +1033,18 @@ TEST_F(SysmanEventsFixture, GivenRealPathSystemCallFailsWhenListeningForFabricHe
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenRealPathSystemCallReturnsInvalidDeviceWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     pSysfsAccess->realPath = "Invalid";
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1509,45 +1056,17 @@ TEST_F(SysmanEventsFixture, GivenRealPathSystemCallReturnsInvalidDeviceWhenListe
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenEventPropertyForTypeKeyIsNullPtrWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-    pUdevLibLocal->eventPropertyValueTypeResult = "";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
+    pUdevLibMock->eventPropertyValueTypeResult = "";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1559,45 +1078,17 @@ TEST_F(SysmanEventsFixture, GivenEventPropertyForTypeKeyIsNullPtrWhenListeningFo
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenEventPropertyForTypeKeyInvalidWhenListeningForFabricHealthEventsThenEventListenAPIReturnsAfterTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventGenerationSourceDeviceResult = 20;
-    pUdevLibLocal->eventPropertyValueTypeResult = "Invalid";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventGenerationSourceDeviceResult = 20;
+    pUdevLibMock->eventPropertyValueTypeResult = "Invalid";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_FABRIC_PORT_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1609,21 +1100,11 @@ TEST_F(SysmanEventsFixture, GivenEventPropertyForTypeKeyInvalidWhenListeningForF
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenEventsAreRegisteredWhenEventRegisterIsCalledAgainThenSuccessIsReturned) {
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     pLinuxEventsImp->pipeFd[0] = mockReadPipeFd;
     pLinuxEventsImp->pipeFd[1] = mockWritePipeFd;
@@ -1631,11 +1112,6 @@ TEST_F(SysmanEventsFixture, GivenEventsAreRegisteredWhenEventRegisterIsCalledAga
 
     pLinuxEventsImp->deviceEventsMap = deviceEventsMap;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
-
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture, GivenWriteSystemCallReturnsFailureWhenEventRegisterIsCalledThenSuccessIsReturned) {
@@ -1643,56 +1119,23 @@ TEST_F(SysmanEventsFixture, GivenWriteSystemCallReturnsFailureWhenEventRegisterI
         return -1;
     });
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pLinuxEventsImp = new PublicLinuxEventsUtil(pPublicLinuxSysmanDriverImp);
-    auto pLinuxEventsUtilOld = pPublicLinuxSysmanDriverImp->pLinuxEventsUtil;
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsImp;
+    auto pLinuxEventsImp = std::make_unique<PublicLinuxEventsUtil>(pPublicLinuxSysmanDriverImp);
+    VariableBackup<L0::Sysman::LinuxEventsUtil *> backupLinuxEventsUtil(&pPublicLinuxSysmanDriverImp->pLinuxEventsUtil, pLinuxEventsImp.get());
 
     pLinuxEventsImp->pipeFd[0] = mockReadPipeFd;
     pLinuxEventsImp->pipeFd[1] = mockWritePipeFd;
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
-
-    pPublicLinuxSysmanDriverImp->pLinuxEventsUtil = pLinuxEventsUtilOld;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pLinuxEventsImp;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndIfUeventReceivedWithWrongPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult = "0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult = "0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1704,45 +1147,17 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndIfDrmEventReceivedButChangeEventNotReceivedThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "add"; // In order to receive RESET_REQUIRED event type must be "change"
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "add"; // In order to receive RESET_REQUIRED event type must be "change"
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1754,45 +1169,17 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndIfUeventReceivedWithNullPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult.clear();
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult.clear();
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1804,38 +1191,21 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 HWTEST2_F(SysmanEventsFixture,
           GivenValidDeviceHandleWhenListeningForResetRequiredEventsAfterInFieldRepairAndIfUeventReceivedWithNullPropertyValueThenEventListenAPIReturnsResetEvent, IsPVC) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
     phDevices[0] = device->toHandle();
     uint32_t numDeviceEvents = 0;
-    pMockFwInterface->mockIfrStatus = true;
+    mockFwInterface.mockIfrStatus = true;
     zes_event_type_flags_t *pDeviceEvents = new zes_event_type_flags_t[1];
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListen(driverHandle->toHandle(), 1u, 1u, phDevices, &numDeviceEvents, pDeviceEvents));
     EXPECT_EQ(1u, numDeviceEvents);
@@ -1843,37 +1213,14 @@ HWTEST2_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceDetachEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "remove";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "remove";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -1886,36 +1233,14 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceDetachEv
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterPreviousListenWhenListeningForDeviceDetachEventsThenDetachEventIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> backupOsSysmanDriver(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
-    auto pUdevLibLocal = std::make_unique<EventsUdevLibMock>();
-    int a = 0;
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = &a;
-    pUdevLibLocal->getEventTypeResult = "change";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-    VariableBackup<L0::Sysman::UdevLib *> backupUdevLib(&pPublicLinuxSysmanDriverImp->pUdevLib, pUdevLibLocal.get());
+    pUdevLibMock->getEventTypeResult = "change";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
     zes_device_handle_t hDevice = device->toHandle();
@@ -1925,36 +1250,18 @@ TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterPreviousList
     EXPECT_EQ(0u, numDeviceEvents);
 
     pSysfsAccess->getRealPathResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
-    pUdevLibLocal->getEventTypeResult = "remove";
+    pUdevLibMock->getEventTypeResult = "remove";
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListen(driverHandle->toHandle(), 1u, 1u, &hDevice, &numDeviceEvents, &deviceEvents));
     EXPECT_EQ(1u, numDeviceEvents);
     EXPECT_EQ(ZES_EVENT_TYPE_FLAG_DEVICE_DETACH, deviceEvents);
 }
 
 TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterPreviousListenWhenListeningForDeviceAttachEventsThenAttachEventIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> backupOsSysmanDriver(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
-    auto pUdevLibLocal = std::make_unique<EventsUdevLibMock>();
-    int a = 0;
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = &a;
-    pUdevLibLocal->getEventTypeResult = "change";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-    VariableBackup<L0::Sysman::UdevLib *> backupUdevLib(&pPublicLinuxSysmanDriverImp->pUdevLib, pUdevLibLocal.get());
+    pUdevLibMock->getEventTypeResult = "change";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
     zes_device_handle_t hDevice = device->toHandle();
@@ -1964,36 +1271,18 @@ TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterPreviousList
     EXPECT_EQ(0u, numDeviceEvents);
 
     pSysfsAccess->getRealPathResult = ZE_RESULT_ERROR_NOT_AVAILABLE;
-    pUdevLibLocal->getEventTypeResult = "add";
+    pUdevLibMock->getEventTypeResult = "add";
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListen(driverHandle->toHandle(), 1u, 1u, &hDevice, &numDeviceEvents, &deviceEvents));
     EXPECT_EQ(1u, numDeviceEvents);
     EXPECT_EQ(ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH, deviceEvents);
 }
 
 TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterRegisteringDeviceDetachEventWhenListeningForFirstTimeThenDetachEventIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> backupOsSysmanDriver(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
-    auto pUdevLibLocal = std::make_unique<EventsUdevLibMock>();
-    int a = 0;
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = &a;
-    pUdevLibLocal->getEventTypeResult = "remove";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-    VariableBackup<L0::Sysman::UdevLib *> backupUdevLib(&pPublicLinuxSysmanDriverImp->pUdevLib, pUdevLibLocal.get());
+    pUdevLibMock->getEventTypeResult = "remove";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
 
@@ -2007,29 +1296,11 @@ TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterRegisteringD
 }
 
 TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterRegisteringDeviceAttachEventWhenListeningForFirstTimeThenAttachEventIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> backupOsSysmanDriver(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
-    auto pUdevLibLocal = std::make_unique<EventsUdevLibMock>();
-    int a = 0;
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = &a;
-    pUdevLibLocal->getEventTypeResult = "add";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-    VariableBackup<L0::Sysman::UdevLib *> backupUdevLib(&pPublicLinuxSysmanDriverImp->pUdevLib, pUdevLibLocal.get());
+    pUdevLibMock->getEventTypeResult = "add";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
 
@@ -2043,29 +1314,11 @@ TEST_F(SysmanEventsFixture, GivenDeviceRealPathNoLongerResolvedAfterRegisteringD
 }
 
 TEST_F(SysmanEventsFixture, GivenUnrelatedUeventsKeepArrivingWhenListeningForDeviceDetachEventsThenEventListenAPIReturnsNotBeforeTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> backupOsSysmanDriver(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
-    auto pUdevLibLocal = std::make_unique<EventsUdevLibMock>();
-    int a = 0;
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = &a;
-    pUdevLibLocal->getEventTypeResult = "remove";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0/card0-DP-1";
-    VariableBackup<L0::Sysman::UdevLib *> backupUdevLib(&pPublicLinuxSysmanDriverImp->pUdevLib, pUdevLibLocal.get());
+    pUdevLibMock->getEventTypeResult = "remove";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0/card0-DP-1";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
     zes_device_handle_t hDevice = device->toHandle();
@@ -2082,33 +1335,11 @@ TEST_F(SysmanEventsFixture, GivenUnrelatedUeventsKeepArrivingWhenListeningForDev
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceWhenListeningForDeviceDetachEventsAndDrmEventReceivedButRemoveEventNotReceivedThenEventListenAPIWaitForTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "change"; // ZES_EVENT_TYPE_FLAG_DEVICE_DETACH will be received only if EventType is "remove"
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "change"; // ZES_EVENT_TYPE_FLAG_DEVICE_DETACH will be received only if EventType is "remove"
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2120,40 +1351,14 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "add";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "add";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2166,41 +1371,15 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachEv
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceWhenListeningForDeviceAttachEventsAndDrmEventReceivedButAddEventNotReceivedThenEventListenAPIWaitForTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "change"; // ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH will be received only if EventType is "add"
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "change"; // ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH will be received only if EventType is "add"
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2212,40 +1391,14 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachEventsThenEventListenExAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "add";
-    pUdevLibLocal->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "add";
+    pUdevLibMock->eventPropertyValueDevPathResult = "/devices/pci0000:97/0000:97:02.0/0000:98:00.0/0000:99:01.0/0000:9a:00.0/drm/card0";
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2258,10 +1411,6 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachEv
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenDevPathsOfChildNodesWhenCheckingForDrmCardNodeThenTrueIsReturnedOnlyForPrimaryDrmCardNode) {
@@ -2277,31 +1426,8 @@ TEST_F(SysmanEventsFixture, GivenDevPathsOfChildNodesWhenCheckingForDrmCardNodeT
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachAndDetachEventsAndAddOrRemoveEventIsReceivedForNonDrmCardNodeThenNoEventIsReturned) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_ATTACH | ZES_EVENT_TYPE_FLAG_DEVICE_DETACH));
     zes_device_handle_t phDevices[1] = {device->toHandle()};
@@ -2312,8 +1438,8 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachAn
                                                         pciDevPath + "/xe.nvm.768"};
     for (const auto &eventType : {"add", "remove"}) {
         for (const auto &childNodeDevPath : childNodeDevPaths) {
-            pUdevLibLocal->getEventTypeResult = eventType;
-            pUdevLibLocal->eventPropertyValueDevPathResult = childNodeDevPath;
+            pUdevLibMock->getEventTypeResult = eventType;
+            pUdevLibMock->eventPropertyValueDevPathResult = childNodeDevPath;
             uint32_t numDeviceEvents = 0;
             zes_event_type_flags_t pDeviceEvents[1] = {0};
             EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListen(driverHandle->toHandle(), 1u, 1u, phDevices, &numDeviceEvents, pDeviceEvents));
@@ -2321,39 +1447,11 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForDeviceAttachAn
             EXPECT_EQ(0u, pDeviceEvents[0]);
         }
     }
-
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForMemHealthEventsThenEventListenAPIReturnsAfterReceivingEventWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
-
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2366,40 +1464,14 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForMemHealthEvent
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForMemHealthEventsAndIfUeventReceivedWithWrongPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult = "0"; // getEventPropertyValue must return 1 in order to assure that MEM_HEALTH event is there
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult = "0"; // getEventPropertyValue must return 1 in order to assure that MEM_HEALTH event is there
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2411,40 +1483,14 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForMemHealthEventsAndDrmEventReceivedButChangeEventNotReceivedThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "add"; // In order to receive MEM_HEALTH event type must be "change"
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "add"; // In order to receive MEM_HEALTH event type must be "change"
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2456,40 +1502,14 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForMemHealthEventsAndIfUeventReceivedWithNullPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult.clear(); // getEventPropertyValue must return 1 in order to assure that MEM_HEALTH event is there
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult.clear(); // getEventPropertyValue must return 1 in order to assure that MEM_HEALTH event is there
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_MEM_HEALTH));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -2501,10 +1521,6 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
 }
 
 HWTEST2_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForRasUncorrectableErrorsCrossingTotalThresholdEventAndTotalErrorsCrossesThresholdThenEventListenAPIReturnsAfterReceivingEventWithinTimeout, IsPVC) {
@@ -3072,26 +2088,10 @@ TEST_F(SysmanEventsFixture, GivenWedgedPropertyIsVendorSpecificAndSurvivabilityM
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityModeEventAndSysfsNodeReadsOneAndWedgedPropertyIsVendorSpecificThenEventListenAPIReturnsEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     pFsAccess->mockSurvivabilityModeEnabled = true;
 
@@ -3107,26 +2107,10 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityM
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityModeEventAndSysfsNodeReadsZeroThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     // survivability_mode sysfs node reads 0 - event should be suppressed
     pFsAccess->mockSurvivabilityModeEnabled = false;
@@ -3140,26 +2124,10 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityM
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityModeEventAndSysfsNodeReadFailsThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     // survivability_mode sysfs read fails - event should be suppressed
     pFsAccess->mockSurvivabilityModeReadFail = true;
@@ -3173,27 +2141,11 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityM
 }
 
 TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityModeEventAndSysfsNodeReadsOneButWedgedPropertyIsNotVendorSpecificThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
     // WEDGED property is not "vendor-specific" - event should not fire
-    udevLibLocal.getEventPropertyValueResult = "not-vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "not-vendor-specific";
 
     pFsAccess->mockSurvivabilityModeEnabled = true;
 
@@ -3206,26 +2158,10 @@ TEST_F(SysmanEventsFixture, GivenValidDeviceHandleWhenListeningForSurvivabilityM
 }
 
 TEST_F(SysmanEventsFixture, GivenInvalidDeviceRealPathWhenListeningForSurvivabilityModeEventThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     pFsAccess->mockSurvivabilityModeEnabled = true;
     // Real path has no "/devices" substring - device not added to dev path map
@@ -3263,26 +2199,10 @@ class SysmanEventsXeFixture : public SysmanEventsFixture {
 };
 
 TEST_F(SysmanEventsXeFixture, GivenAlertReasonIsReportedWhenListeningForPowerOffPendingEventThenEventListenAPIReturnsEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     pFsAccess->mockAlertReason = "Thermal Trip";
 
@@ -3296,26 +2216,10 @@ TEST_F(SysmanEventsXeFixture, GivenAlertReasonIsReportedWhenListeningForPowerOff
 }
 
 TEST_F(SysmanEventsXeFixture, GivenAlertReasonNodeReportsNoneWhenListeningForPowerOffPendingEventThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     // Without an alert reason the wedged uevent is a survivability mode entry only.
     pFsAccess->mockAlertReason = "none";
@@ -3329,26 +2233,10 @@ TEST_F(SysmanEventsXeFixture, GivenAlertReasonNodeReportsNoneWhenListeningForPow
 }
 
 TEST_F(SysmanEventsXeFixture, GivenAlertReasonIsReportedButWedgedPropertyIsNotVendorSpecificWhenListeningForPowerOffPendingEventThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "not-vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "not-vendor-specific";
 
     pFsAccess->mockAlertReason = "Thermal Trip";
 
@@ -3361,26 +2249,10 @@ TEST_F(SysmanEventsXeFixture, GivenAlertReasonIsReportedButWedgedPropertyIsNotVe
 }
 
 TEST_F(SysmanEventsXeFixture, GivenAlertReasonNodeNameIsUnavailableWhenListeningForPowerOffPendingEventThenEventListenAPIDoesNotReturnEvent) {
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-    EventsUdevLibMock udevLibLocal = {};
-    VariableBackup<L0::Sysman::UdevLib *> udevBackup(&pPublicLinuxSysmanDriverImp->pUdevLib, &udevLibLocal);
-    udevLibLocal.allocateDeviceToReceiveDataResult = reinterpret_cast<void *>(0x1);
-    udevLibLocal.getEventPropertyValueResult = "vendor-specific";
+    pUdevLibMock->getEventPropertyValueResult = "vendor-specific";
 
     pFsAccess->mockAlertReason = "Thermal Trip";
     pSysmanKmdInterfaceXe->mockNodeFileNameUnavailable = true;
@@ -3394,9 +2266,6 @@ TEST_F(SysmanEventsXeFixture, GivenAlertReasonNodeNameIsUnavailableWhenListening
 }
 
 TEST_F(SysmanEventsFixture, GivenNullDeviceHandleWhenCallingDriverEventListenThenInvalidArgumentIsReturned) {
-    auto pPublicLinuxSysmanDriverImp = std::make_unique<PublicLinuxSysmanDriverImp>();
-    VariableBackup<L0::Sysman::OsSysmanDriver *> driverBackup(&driverHandle->pOsSysmanDriver, pPublicLinuxSysmanDriverImp.get());
-
     std::vector<zes_device_handle_t> phDevices = {nullptr};
     uint32_t numDeviceEvents = 0;
     std::vector<zes_event_type_flags_t> pDeviceEvents(1, 0);
@@ -3406,37 +2275,14 @@ TEST_F(SysmanEventsFixture, GivenNullDeviceHandleWhenCallingDriverEventListenThe
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndWedgedEventReceivedButActionIsNotChangeThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventTypeResult = "add";                 // action must be "change" for wedged event
-    pUdevLibLocal->getEventPropertyValueResult = "cold-reset"; // WEDGED property value
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventTypeResult = "add";                 // action must be "change" for wedged event
+    pUdevLibMock->getEventPropertyValueResult = "cold-reset"; // WEDGED property value
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -3448,45 +2294,17 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndWedgedEventReceivedWithNullPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult.clear(); // WEDGED property returns null
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult.clear(); // WEDGED property returns null
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -3498,45 +2316,17 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndWedgedEventReceivedWithWrongPropertyValueThenEventListenAPIReturnsWithinTimeout) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult = "warm-reset"; // Wrong value, not "cold-reset"
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult = "warm-reset"; // Wrong value, not "cold-reset"
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -3548,45 +2338,17 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 TEST_F(SysmanEventsFixture,
        GivenValidDeviceHandleWhenListeningForResetRequiredEventsAndWedgedEventReceivedWithColdResetValueThenEventListenAPIReturnsWithDeviceResetRequiredEvent) {
-    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface);
-    auto pMockFwInterface = new MockEventsFwInterface;
-    pLinuxSysmanImp->pFwUtilInterface = pMockFwInterface;
+    MockEventsFwInterface mockFwInterface;
+    VariableBackup<FirmwareUtil *> backupFwUtil(&pLinuxSysmanImp->pFwUtilInterface, &mockFwInterface);
 
-    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, [](int pipeFd[2]) -> int {
-        pipeFd[0] = mockReadPipeFd;
-        pipeFd[1] = mockWritePipeFd;
-        return 1;
-    });
-    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
-        for (uint64_t i = 0; i < numberOfFds; i++) {
-            if (pollFd[i].fd == mockUdevFd) {
-                pollFd[i].revents = POLLIN;
-            }
-        }
-        return 1;
-    });
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, mockSysCallsPollWithUdevEvent);
 
-    auto pPublicLinuxSysmanDriverImp = new PublicLinuxSysmanDriverImp();
-    auto pOsSysmanDriverOriginal = driverHandle->pOsSysmanDriver;
-    driverHandle->pOsSysmanDriver = static_cast<L0::Sysman::OsSysmanDriver *>(pPublicLinuxSysmanDriverImp);
-
-    auto pUdevLibLocal = new EventsUdevLibMock();
-    int a = 0;
-    void *ptr = &a; // Initialize a void pointer with dummy data
-    pUdevLibLocal->allocateDeviceToReceiveDataResult = ptr;
-    pUdevLibLocal->getEventPropertyValueResult = "cold-reset"; // WEDGED property value is "cold-reset"
-
-    auto pUdevLibOriginal = pPublicLinuxSysmanDriverImp->pUdevLib;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibLocal;
+    pUdevLibMock->getEventPropertyValueResult = "cold-reset"; // WEDGED property value is "cold-reset"
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesDeviceEventRegister(device->toHandle(), ZES_EVENT_TYPE_FLAG_DEVICE_RESET_REQUIRED));
     zes_device_handle_t *phDevices = new zes_device_handle_t[1];
@@ -3602,11 +2364,6 @@ TEST_F(SysmanEventsFixture,
 
     delete[] phDevices;
     delete[] pDeviceEvents;
-    pPublicLinuxSysmanDriverImp->pUdevLib = pUdevLibOriginal;
-    driverHandle->pOsSysmanDriver = pOsSysmanDriverOriginal;
-    delete pPublicLinuxSysmanDriverImp;
-    delete pUdevLibLocal;
-    delete pMockFwInterface;
 }
 
 } // namespace ult

@@ -40,6 +40,7 @@ struct _ze_physical_mem_handle_t : BaseHandle {};
 static_assert(IsCompliantWithDdiHandlesExt<_ze_physical_mem_handle_t>);
 
 namespace NEO {
+class DeferredDeleter;
 class GraphicsAllocation;
 class UsmMemAllocPool;
 enum class HeapIndex : uint32_t;
@@ -186,6 +187,7 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
 
         return ZE_MEMORY_TYPE_UNKNOWN;
     }
+    static ze_memory_type_t parseUSMType(const NEO::SvmAllocationData &allocData);
 
     MOCKABLE_VIRTUAL ze_result_t destroy();
     MOCKABLE_VIRTUAL ze_result_t getStatus();
@@ -342,7 +344,9 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
         size_t *rowPitch);
 
     MOCKABLE_VIRTUAL bool isShareableMemory(const void *exportDesc, bool exportableMemory, NEO::Device *neoDevice, bool ipcSupportedAllocationByDefault);
+    MOCKABLE_VIRTUAL bool isLockableMemoryRequiredForHostMapping(NEO::Device *neoDevice);
     MOCKABLE_VIRTUAL std::pair<NEO::GraphicsAllocation *, void *> getMemHandlePtr(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset);
+    MOCKABLE_VIRTUAL std::pair<NEO::GraphicsAllocation *, void *> importMemHandle(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData);
     MOCKABLE_VIRTUAL void closeExternalHandle(uint64_t handle);
     MOCKABLE_VIRTUAL void getDataFromIpcHandle(ze_device_handle_t hDevice, const ze_ipc_mem_handle_t &ipcHandle, uint64_t &handle, uint8_t &type, unsigned int &processId, uint64_t &poolOffset, void *&reservedHandleData, bool &compressedMemory, bool &isOpaqueHandle);
     MOCKABLE_VIRTUAL uint8_t isOpaqueHandleSupported(IpcHandleType *handleType);
@@ -379,6 +383,8 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
 
     bool isDeviceDefinedForThisContext(Device *inDevice);
 
+    void registerDeferredDeleterClient();
+
     void initDeviceHandles(uint32_t numDevices, ze_device_handle_t *deviceHandles) {
         this->numDevices = numDevices;
         if (numDevices > 0) {
@@ -414,7 +420,7 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
                                                                              std::optional<uint64_t> cacheID,
                                                                              void *reservedHandleData,
                                                                              NEO::Device *neoDevice);
-    std::pair<NEO::GraphicsAllocation *, void *> importOpaqueFdHandle(NEO::Device *neoDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, uint64_t physicalOffset);
+    std::pair<NEO::GraphicsAllocation *, void *> importOpaqueFdHandle(NEO::Device *neoDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData);
     // Releases per-chunk handles already imported by a range open that fails partway through, before the
     // merged allocation (which would otherwise own them) is created. Each entry is {importHandle, cacheID}.
     // OS-specific: Linux closes the imported fd and drops its import-cache entry; Windows only drops the
@@ -446,7 +452,7 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
     ze_result_t exportIpcHandle(IpcHandleExportData exportData, NEO::SvmAllocationData *allocData, ze_ipc_mem_handle_t &ipcHandle);
     ze_result_t openIpcRangeHandle(ze_device_handle_t hDevice, const ze_ipc_mem_handle_t &ipcHandle, ze_ipc_memory_flags_t flags, void **pptr);
     ze_result_t putIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle);
-    bool releaseIpcRangeTransportForPtr(const void *ptr);
+    bool releaseIpcRangeTransportsInRange(const void *rangeBase, size_t rangeSize);
     bool isIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle) const;
     uint64_t getIpcHandleKey(const ze_ipc_mem_handle_t &ipcHandle) const;
     void closeIpcHandleTracking(uint64_t handle);
@@ -456,10 +462,25 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
     void releaseIpcRangeChunkHandles(const std::vector<uint64_t> &handleKeys);
     void releaseIpcRangeTransport(const void *transportPtr);
 
+    struct IpcRangeChunkCacheKey {
+        NEO::GraphicsAllocation *alloc = nullptr;
+        uint64_t mappedStart = 0;
+        uint64_t physicalOffset = 0;
+        bool isHost = false;
+
+        bool operator==(const IpcRangeChunkCacheKey &) const = default;
+    };
+    bool tryReuseIpcRangeExport(const void *ptr, size_t size, bool fabricAccessible, const std::vector<IpcRangeChunkCacheKey> &chunks, ze_ipc_mem_handle_t *pIpcHandle);
+
     struct IpcRangeTransportEntry {
         const void *baseAddress = nullptr;
+        size_t rangeSize = 0;
+        bool fabricAccessible = false;
         const void *transportPtr = nullptr;
         uint64_t transportHandleKey = 0;
+        ze_ipc_mem_handle_t ipcHandle = {};
+        uint64_t refCount = 1;
+        std::vector<IpcRangeChunkCacheKey> chunkCacheKeys;
         std::vector<uint64_t> handleKeys;
     };
     std::vector<IpcRangeTransportEntry> ipcRangeTransports;
@@ -471,6 +492,7 @@ struct Context : _ze_context_handle_t, NEO::NonCopyableAndNonMovableClass {
     DriverHandle *driverHandle = nullptr;
     uint32_t numDevices = 0;
     ContextExt *contextExt = nullptr;
+    NEO::DeferredDeleter *deferredDeleter = nullptr;
     uint8_t powerHint = 0;
 
   public:

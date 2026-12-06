@@ -64,6 +64,7 @@ MemoryManager::MemoryManager(ExecutionEnvironment &executionEnvironment) : execu
                                                                            multiContextResourceDestructor(std::make_unique<DeferredDeleter>()) {
 
     bool anyLocalMemorySupported = false;
+    bool sharedSystemUsmSupported = false;
     const auto rootEnvCount = executionEnvironment.rootDeviceEnvironments.size();
 
     defaultEngineIndex.resize(rootEnvCount);
@@ -87,7 +88,7 @@ MemoryManager::MemoryManager(ExecutionEnvironment &executionEnvironment) : execu
         gfxPartitions.push_back(std::make_unique<GfxPartition>(reservedCpuAddressRange));
 
         anyLocalMemorySupported |= this->localMemorySupported[rootDeviceIndex];
-
+        sharedSystemUsmSupported |= Device::areSharedSystemAllocationsAllowed(*hwInfo);
         auto globalHeap = ApiSpecificConfig::getGlobalBindlessHeapConfiguration(*hwInfo);
         heapAssigners.push_back(std::make_unique<HeapAssigner>(globalHeap));
         localMemAllocsSize[rootDeviceIndex].store(0u);
@@ -97,7 +98,7 @@ MemoryManager::MemoryManager(ExecutionEnvironment &executionEnvironment) : execu
         initPageFaultManager();
     }
 
-    if (anyLocalMemorySupported) {
+    if (anyLocalMemorySupported || sharedSystemUsmSupported) {
         prefetchManager = PrefetchManager::create();
     }
 
@@ -150,43 +151,31 @@ static bool tryLockCsrsForAllocation(const GraphicsAllocation &allocation,
 void MemoryManager::cleanTemporaryAllocations(const CommandStreamReceiver &csr, TaskCountType waitedTaskCount) {
     auto lock = getHostPtrManager()->obtainOwnership();
 
-    GraphicsAllocation *currentAlloc = temporaryAllocations->detachNodes();
+    temporaryAllocations->freeOrKeepAllocations(
+        [&](GraphicsAllocation &currentAlloc) {
+            const auto waitedOsContextId = csr.getOsContext().getContextId();
+            bool freeAllocation = false;
+            CsrLocks csrLocks;
 
-    IDList<GraphicsAllocation, false, true> allocationsLeft;
-
-    while (currentAlloc != nullptr) {
-        const auto waitedOsContextId = csr.getOsContext().getContextId();
-        auto *nextAlloc = currentAlloc->next;
-        bool freeAllocation = false;
-        CsrLocks csrLocks;
-
-        if (currentAlloc->getHostPtrTaskCountAssignment() == 0 &&
-            (!needsCsrLockBeforeFree(*currentAlloc) ||
-             tryLockCsrsForAllocation(*currentAlloc, getRegisteredEngines(currentAlloc->getRootDeviceIndex()), csrLocks))) {
-            if (currentAlloc->isUsedByOsContext(waitedOsContextId)) {
-                if (currentAlloc->getTaskCount(waitedOsContextId) <= waitedTaskCount) {
-                    if (!currentAlloc->isUsedByManyOsContexts() || !allocInUse(*currentAlloc)) {
-                        freeAllocation = true;
+            if (currentAlloc.getHostPtrTaskCountAssignment() == 0 &&
+                (!needsCsrLockBeforeFree(currentAlloc) ||
+                 tryLockCsrsForAllocation(currentAlloc, getRegisteredEngines(currentAlloc.getRootDeviceIndex()), csrLocks))) {
+                if (currentAlloc.isUsedByOsContext(waitedOsContextId)) {
+                    if (currentAlloc.getTaskCount(waitedOsContextId) <= waitedTaskCount) {
+                        if (!currentAlloc.isUsedByManyOsContexts() || !allocInUse(currentAlloc)) {
+                            freeAllocation = true;
+                        }
                     }
+                } else if (!allocInUse(currentAlloc)) {
+                    freeAllocation = true;
                 }
-            } else if (!allocInUse(*currentAlloc)) {
-                freeAllocation = true;
             }
-        }
 
-        if (freeAllocation) {
-            csrLocks.clear();
+            return freeAllocation;
+        },
+        [&](GraphicsAllocation *currentAlloc) {
             freeGraphicsMemory(currentAlloc);
-        } else {
-            allocationsLeft.pushTailOne(*currentAlloc);
-        }
-
-        currentAlloc = nextAlloc;
-    }
-
-    if (!allocationsLeft.peekIsEmpty()) {
-        temporaryAllocations->splice(*allocationsLeft.detachNodes());
-    }
+        });
 }
 
 std::unique_ptr<GraphicsAllocation> MemoryManager::obtainTemporaryAllocationWithPtr(CommandStreamReceiver *csr, size_t requiredSize, const void *requiredPtr, AllocationType allocationType, bool *nonUsmHostPtrPartialOverlapFound) {
@@ -216,16 +205,6 @@ MemoryManager::~MemoryManager() {
     allRegisteredEngines.clear();
 }
 
-bool MemoryManager::isLimitedGPU(uint32_t rootDeviceIndex) {
-    return peek32bit() && !peekExecutionEnvironment().rootDeviceEnvironments[rootDeviceIndex]->isFullRangeSvm();
-}
-
-bool MemoryManager::isLimitedGPUOnType(uint32_t rootDeviceIndex, AllocationType type) {
-    return isLimitedGPU(rootDeviceIndex) &&
-           (type != AllocationType::mapAllocation) &&
-           (type != AllocationType::image);
-}
-
 void *MemoryManager::alignedMallocWrapper(size_t bytes, size_t alignment) {
     return ::alignedMalloc(bytes, alignment);
 }
@@ -246,6 +225,21 @@ AddressRange MemoryManager::reserveCpuAddressWithZeroBaseRetry(const uint64_t re
     return addressRange;
 }
 
+AddressRange MemoryManager::reserveGpuAddressOnRootDevices(const uint64_t requiredStartAddress, size_t size, const RootDeviceIndicesContainer &rootDeviceIndices, RootDeviceIndicesContainer &reservedOnRootDeviceIndices, HeapIndex heap, size_t alignment) {
+    uint32_t reservedOnRootDeviceIndex = 0;
+    const auto addressRange = this->reserveGpuAddressOnHeap(requiredStartAddress, size, rootDeviceIndices, &reservedOnRootDeviceIndex, heap, alignment);
+    if (addressRange.address != 0) {
+        reservedOnRootDeviceIndices.pushUnique(reservedOnRootDeviceIndex);
+    }
+    return addressRange;
+}
+
+void MemoryManager::freeGpuAddressOnRootDevices(AddressRange addressRange, const RootDeviceIndicesContainer &rootDeviceIndices) {
+    for (const auto rootDeviceIndex : rootDeviceIndices) {
+        this->freeGpuAddress(addressRange, rootDeviceIndex);
+    }
+}
+
 HeapIndex MemoryManager::selectInternalHeap(bool useLocalMemory) {
     return useLocalMemory ? HeapIndex::heapInternalDeviceMemory : HeapIndex::heapInternal;
 }
@@ -253,14 +247,14 @@ HeapIndex MemoryManager::selectExternalHeap(bool useLocalMemory) {
     return useLocalMemory ? HeapIndex::heapExternalDeviceMemory : HeapIndex::heapExternal;
 }
 
-inline MemoryManager::AllocationStatus MemoryManager::registerSysMemAlloc(GraphicsAllocation *allocation) {
+MemoryManager::AllocationStatus MemoryManager::registerSysMemAlloc(GraphicsAllocation *allocation) {
     if (!allocation->isSharedPhysicalMemoryMapping()) {
         this->sysMemAllocsSize += allocation->getUnderlyingBufferSize();
     }
     return AllocationStatus::Success;
 }
 
-inline MemoryManager::AllocationStatus MemoryManager::registerLocalMemAlloc(GraphicsAllocation *allocation, uint32_t rootDeviceIndex) {
+MemoryManager::AllocationStatus MemoryManager::registerLocalMemAlloc(GraphicsAllocation *allocation, uint32_t rootDeviceIndex) {
     this->localMemAllocsSize[rootDeviceIndex] += allocation->getUnderlyingBufferSize();
     return AllocationStatus::Success;
 }
@@ -306,7 +300,7 @@ GraphicsAllocation *MemoryManager::allocateGraphicsMemoryWithHostPtr(const Alloc
         deferredDeleter->drain(true, false);
     }
     GraphicsAllocation *graphicsAllocation = nullptr;
-    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*this, allocationData.size, allocationData.hostPtr, allocationData.rootDeviceIndex);
+    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*this, allocationData.size, allocationData.hostPtr, allocationData.rootDeviceIndex, !allocationData.flags.isUSMHostAllocation);
     if (osStorage.fragmentCount > 0) {
         graphicsAllocation = createGraphicsAllocation(osStorage, allocationData);
         if (graphicsAllocation == nullptr) {
@@ -331,11 +325,12 @@ void MemoryManager::cleanGraphicsMemoryCreatedFromHostPtr(GraphicsAllocation *gr
     if (debugManager.flags.EnableUsmHostPtrFragments.get() == 1) {
         hostPtrManagerLock = hostPtrManager->obtainOwnership();
     }
-    hostPtrManager->releaseHandleStorage(graphicsAllocation->getRootDeviceIndex(), graphicsAllocation->fragmentsStorage);
-    cleanOsHandles(graphicsAllocation->fragmentsStorage, graphicsAllocation->getRootDeviceIndex());
+    hostPtrManager->releaseHandleStorage(graphicsAllocation->getRootDeviceIndex(), *graphicsAllocation->fragmentsStorage);
+    cleanOsHandles(*graphicsAllocation->fragmentsStorage, graphicsAllocation->getRootDeviceIndex());
 }
 
-void *MemoryManager::createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, AllocationProperties &properties, MultiGraphicsAllocation &multiGraphicsAllocation, void *ptr) {
+void *MemoryManager::createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, const AllocationProperties &requestedProperties, MultiGraphicsAllocation &multiGraphicsAllocation, void *ptr) {
+    auto properties = requestedProperties;
     auto releaseAllocations = [&]() {
         for (uint32_t index = 0u; index < multiGraphicsAllocation.getGraphicsAllocations().size(); index++) {
             auto graphicsAllocation = multiGraphicsAllocation.getGraphicsAllocation(index);
@@ -345,17 +340,12 @@ void *MemoryManager::createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceI
     };
 
     properties.flags.forceSystemMemory = true;
+    properties.flags.isUSMHostAllocation = true;
     for (auto &rootDeviceIndex : rootDeviceIndices) {
         if (multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex)) {
             continue;
         }
         properties.rootDeviceIndex = rootDeviceIndex;
-        properties.flags.isUSMHostAllocation = true;
-
-        if (isLimitedRange(properties.rootDeviceIndex)) {
-            properties.flags.isUSMHostAllocation = false;
-            DEBUG_BREAK_IF(rootDeviceIndices.size() > 1);
-        }
 
         if (!ptr) {
             auto graphicsAllocation = allocateGraphicsMemoryWithProperties(properties);
@@ -401,19 +391,17 @@ void MemoryManager::setNewResourceBoundOnRegisteredEngines(uint32_t rootDeviceIn
     }
 }
 
-void MemoryManager::registerPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, GraphicsAllocation &mappedAllocation) {
-    mappedAllocation.setMappedPhysicalAllocation(&physicalAllocation);
+void MemoryManager::registerPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation) {
     std::lock_guard lock{physicalMemoryMappingsMutex};
     physicalAllocation.getPhysicalMappingsInfo().liveMappingsCount++;
     physicalAllocation.getPhysicalMappingsInfo().handlesSharedWithMappings = true;
 }
 
 MemoryManager::PhysicalMappingRelease MemoryManager::parkPhysicalMemoryMapping(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, size_t size) {
-    PhysicalMappingRelease release{};
     auto physicalAllocation = mappedAllocation.getMappedPhysicalAllocation();
     if (physicalAllocation == nullptr) {
         destroyParkedPhysicalMemoryMapping(mappedAllocation);
-        return release;
+        return {};
     }
     std::lock_guard lock{physicalMemoryMappingsMutex};
     auto &physicalMappingsInfo = physicalAllocation->getPhysicalMappingsInfo();
@@ -421,17 +409,36 @@ MemoryManager::PhysicalMappingRelease MemoryManager::parkPhysicalMemoryMapping(G
         this->physicalAllocationsWithParkedMappings.push_back(physicalAllocation);
     }
     physicalMappingsInfo.parkedMappings.push_back({&mappedAllocation, gpuRange, size});
+    return this->dropLivePhysicalMemoryMappingLocked(*physicalAllocation);
+}
+
+void MemoryManager::unregisterPhysicalMemoryMapping(GraphicsAllocation &mappedAllocation) {
+    PhysicalMappingRelease release{};
+    {
+        std::lock_guard lock{physicalMemoryMappingsMutex};
+        release = this->dropLivePhysicalMemoryMappingLocked(*mappedAllocation.getMappedPhysicalAllocation());
+    }
+    if (release.physicalAllocationToRelease) {
+        this->freeGraphicsMemory(release.physicalAllocationToRelease);
+    }
+}
+
+MemoryManager::PhysicalMappingRelease MemoryManager::dropLivePhysicalMemoryMappingLocked(GraphicsAllocation &physicalAllocation) {
+    PhysicalMappingRelease release{};
+    auto &physicalMappingsInfo = physicalAllocation.getPhysicalMappingsInfo();
     // Read before the count drops: deferReleaseOfMappedPhysicalMemory checks for a zero count without
     // the lock, so from then on the physical allocation may be freed concurrently.
     const bool releasePending = physicalMappingsInfo.releasePending;
-    release.isLastMapping = --physicalMappingsInfo.liveMappingsCount == 0u;
-    if (release.isLastMapping && releasePending) {
-        release.physicalAllocationToRelease = physicalAllocation;
+    const bool isLastMapping = --physicalMappingsInfo.liveMappingsCount == 0u;
+    if (isLastMapping && releasePending) {
+        release.physicalAllocationToRelease = &physicalAllocation;
     }
     return release;
 }
 
-GraphicsAllocation *MemoryManager::takeParkedPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, uint64_t gpuRange, size_t size, bool anyPlacement) {
+// Prefers a mapping parked at the same range and size, but takes any other one, so the parked list never grows
+// past the peak number of live mappings. The caller places a mapping taken from another range at gpuRange.
+GraphicsAllocation *MemoryManager::takeParkedPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, uint64_t gpuRange, size_t size) {
     std::lock_guard lock{physicalMemoryMappingsMutex};
     auto physicalMappingsInfo = physicalAllocation.peekPhysicalMappingsInfo();
     if (physicalMappingsInfo == nullptr) {
@@ -441,7 +448,7 @@ GraphicsAllocation *MemoryManager::takeParkedPhysicalMemoryMapping(GraphicsAlloc
     auto parkedMapping = std::find_if(parkedMappings.begin(), parkedMappings.end(), [&](const auto &parked) {
         return parked.gpuRange == gpuRange && parked.size == size;
     });
-    if (parkedMapping == parkedMappings.end() && anyPlacement) {
+    if (parkedMapping == parkedMappings.end()) {
         parkedMapping = parkedMappings.begin();
     }
     if (parkedMapping == parkedMappings.end()) {
@@ -542,7 +549,7 @@ void MemoryManager::freeGraphicsMemory(GraphicsAllocation *gfxAllocation, bool i
     uint32_t rootDevIdx = gfxAllocation->getRootDeviceIndex();
     releaseBindlessSlotAndMemoryOperations(*gfxAllocation);
 
-    const bool hasFragments = gfxAllocation->fragmentsStorage.fragmentCount != 0;
+    const bool hasFragments = gfxAllocation->getFragmentCount() != 0;
     const bool isLocked = gfxAllocation->isLocked();
     DEBUG_BREAK_IF(hasFragments && isLocked);
 
@@ -590,10 +597,6 @@ uint64_t MemoryManager::getInternalHeapBaseAddress(uint32_t rootDeviceIndex, boo
 }
 uint64_t MemoryManager::getExternalHeapBaseAddress(uint32_t rootDeviceIndex, bool useLocalMemory) {
     return getGfxPartition(rootDeviceIndex)->getHeapBase(selectExternalHeap(useLocalMemory));
-}
-
-bool MemoryManager::isLimitedRange(uint32_t rootDeviceIndex) {
-    return getGfxPartition(rootDeviceIndex)->isLimitedRange();
 }
 
 void MemoryManager::initPageFaultManager() {
@@ -867,6 +870,8 @@ bool MemoryManager::getAllocationData(AllocationData &allocationData, const Allo
     allocationData.makeGPUVaDifferentThanCPUPtr = properties.makeGPUVaDifferentThanCPUPtr;
     allocationData.flags.shareable = properties.flags.shareable;
     allocationData.flags.ipcSupportedAllocationByDefault = properties.flags.ipcSupportedAllocationByDefault;
+    allocationData.flags.isImportedHostPtr = properties.flags.isImportedHostPtr;
+    allocationData.flags.readOnly = properties.flags.readOnly;
     allocationData.flags.isHostInaccessibleAllocation = properties.flags.isHostInaccessibleAllocation;
     allocationData.flags.requiresCpuAccess = GraphicsAllocation::isCpuAccessRequired(properties.allocationType);
     allocationData.flags.allocateMemory = properties.flags.allocateMemory;
@@ -1106,18 +1111,11 @@ GraphicsAllocation *MemoryManager::allocateGraphicsMemory(const AllocationData &
     if ((allocationData.flags.shareable && !allocationData.flags.isUSMHostAllocation) || allocationData.flags.isHostInaccessibleAllocation) {
         return allocateMemoryByKMD(allocationData);
     }
-    if (((false == allocationData.flags.isUSMHostAllocation) || (nullptr == allocationData.hostPtr)) &&
-        (useNonSvmHostPtrAlloc(allocationData.type, allocationData.rootDeviceIndex) || isNonSvmBuffer(allocationData.hostPtr, allocationData.type, allocationData.rootDeviceIndex))) {
-        auto allocation = allocateGraphicsMemoryForNonSvmHostPtr(allocationData);
-        if (allocation) {
-            allocation->setFlushL3Required(allocationData.flags.flushL3);
-        }
-        return allocation;
+    if (useNonSvmHostPtrAlloc(allocationData)) {
+        return allocateGraphicsMemoryForNonSvmHostPtr(allocationData);
     }
     bool use32Allocator = heapAssigners[allocationData.rootDeviceIndex]->use32BitHeap(allocationData.type);
-
-    bool isAllocationOnLimitedGPU = isLimitedGPUOnType(allocationData.rootDeviceIndex, allocationData.type);
-    if (use32Allocator || isAllocationOnLimitedGPU) {
+    if (use32Allocator) {
         return allocate32BitGraphicsMemoryImpl(allocationData);
     }
     if (allocationData.flags.isUSMHostAllocation && allocationData.hostPtr) {
@@ -1267,7 +1265,7 @@ void MemoryManager::unlockResource(GraphicsAllocation *graphicsAllocation) {
     graphicsAllocation->unlock();
 }
 
-HeapIndex MemoryManager::selectHeap(const GraphicsAllocation *allocation, bool hasPointer, bool isFullRangeSVM, bool useFrontWindow) {
+HeapIndex MemoryManager::selectHeap(const GraphicsAllocation *allocation, bool hasPointer, bool useFrontWindow) {
     if (allocation) {
         if (heapAssigners[allocation->getRootDeviceIndex()]->useInternal32BitHeap(allocation->getAllocationType())) {
             return useFrontWindow ? HeapAssigner::mapInternalWindowIndex(selectInternalHeap(allocation->isAllocatedInLocalMemoryPool())) : selectInternalHeap(allocation->isAllocatedInLocalMemoryPool());
@@ -1277,16 +1275,12 @@ HeapIndex MemoryManager::selectHeap(const GraphicsAllocation *allocation, bool h
                                   : selectExternalHeap(allocation->isAllocatedInLocalMemoryPool());
         }
     }
-    if (isFullRangeSVM) {
-        if (hasPointer) {
-            return HeapIndex::heapSvm;
-        }
-        if (allocation && allocation->getDefaultGmm()->gmmResourceInfo->is64KBPageSuitable()) {
-            return HeapIndex::heapStandard64KB;
-        }
-        return HeapIndex::heapStandard;
+    if (hasPointer) {
+        return HeapIndex::heapSvm;
     }
-    // Limited range allocation goes to STANDARD heap
+    if (allocation && allocation->getDefaultGmm()->gmmResourceInfo->is64KBPageSuitable()) {
+        return HeapIndex::heapStandard64KB;
+    }
     return HeapIndex::heapStandard;
 }
 
@@ -1339,16 +1333,29 @@ bool MemoryManager::memsetAllocationBanks(GraphicsAllocation *graphicsAllocation
     return true;
 }
 
+namespace {
+template <typename EngineUsingAllocationFunctionT>
+void forEachEngineUsingAllocation(const EngineControlContainer &registeredEngines, const GraphicsAllocation &graphicsAllocation, EngineUsingAllocationFunctionT &&engineUsingAllocationFunction) {
+    if (graphicsAllocation.getNumRegisteredContexts() == 0) {
+        return;
+    }
+
+    for (const auto &engine : registeredEngines) {
+        const auto osContextId = engine.osContext->getContextId();
+        if (graphicsAllocation.isUsedByOsContext(osContextId)) {
+            engineUsingAllocationFunction(engine, graphicsAllocation.getTaskCount(osContextId));
+        }
+    }
+}
+} // namespace
+
 void MemoryManager::waitForEnginesCompletion(GraphicsAllocation &graphicsAllocation) {
-    for (auto &engine : getRegisteredEngines(graphicsAllocation.getRootDeviceIndex())) {
-        auto osContextId = engine.osContext->getContextId();
-        auto allocationTaskCount = graphicsAllocation.getTaskCount(osContextId);
-        if (graphicsAllocation.isUsedByOsContext(osContextId) &&
-            engine.commandStreamReceiver->getTagAllocation() != nullptr &&
+    forEachEngineUsingAllocation(getRegisteredEngines(graphicsAllocation.getRootDeviceIndex()), graphicsAllocation, [](const EngineControl &engine, TaskCountType allocationTaskCount) {
+        if (engine.commandStreamReceiver->getTagAllocation() != nullptr &&
             !TaskCountHelper::isReady(engine.commandStreamReceiver->getTagAddress(), allocationTaskCount, 1u, 0u)) {
             engine.commandStreamReceiver->waitForCompletionWithTimeout(WaitParams{false, false, false, TimeoutControls::maxTimeout}, allocationTaskCount);
         }
-    }
+    });
 }
 
 bool MemoryManager::allocInUse(GraphicsAllocation &graphicsAllocation) {
@@ -1380,12 +1387,9 @@ bool MemoryManager::allocInUse(GraphicsAllocation &graphicsAllocation) {
 }
 
 void MemoryManager::captureEngineCompletionSnapshot(GraphicsAllocation &graphicsAllocation, EngineCompletionSnapshot &snapshot) {
-    for (auto &engine : getRegisteredEngines(graphicsAllocation.getRootDeviceIndex())) {
-        auto osContextId = engine.osContext->getContextId();
-        if (graphicsAllocation.isUsedByOsContext(osContextId)) {
-            snapshot.push_back({engine.commandStreamReceiver, graphicsAllocation.getTaskCount(osContextId)});
-        }
-    }
+    forEachEngineUsingAllocation(getRegisteredEngines(graphicsAllocation.getRootDeviceIndex()), graphicsAllocation, [&snapshot](const EngineControl &engine, TaskCountType allocationTaskCount) {
+        snapshot.push_back({engine.commandStreamReceiver, allocationTaskCount});
+    });
 }
 
 void MemoryManager::cleanTemporaryAllocationListOnAllEngines(bool waitForCompletion) {
@@ -1412,17 +1416,25 @@ bool MemoryManager::isHostPointerTrackingEnabled(uint32_t rootDeviceIndex) {
     return is32bit;
 }
 
-bool MemoryManager::useNonSvmHostPtrAlloc(AllocationType allocationType, uint32_t rootDeviceIndex) {
-    bool isExternalHostPtrAlloc = (allocationType == AllocationType::externalHostPtr);
-    bool isMapAlloc = (allocationType == AllocationType::mapAllocation);
-
-    if (forceNonSvmForExternalHostPtr && isExternalHostPtrAlloc) {
+bool MemoryManager::useNonSvmHostPtrAlloc(const AllocationData &allocationData) {
+    if (allocationData.flags.isUSMHostAllocation && allocationData.hostPtr) {
+        return false;
+    }
+    if (forceNonSvmForExternalHostPtr && allocationData.type == AllocationType::externalHostPtr) {
         return true;
     }
-
-    bool isNonSvmPtrCapable = ((!peekExecutionEnvironment().rootDeviceEnvironments[rootDeviceIndex]->isFullRangeSvm() || !isHostPointerTrackingEnabled(rootDeviceIndex)) & !is32bit);
-
-    return isNonSvmPtrCapable && (isExternalHostPtrAlloc || isMapAlloc);
+    if (isHostPointerTrackingEnabled(allocationData.rootDeviceIndex)) {
+        return false;
+    }
+    switch (allocationData.type) {
+    case AllocationType::externalHostPtr:
+    case AllocationType::mapAllocation:
+        return !is32bit;
+    case AllocationType::bufferHostMemory:
+        return allocationData.hostPtr != nullptr;
+    default:
+        return false;
+    }
 }
 
 bool MemoryManager::isCopyRequired(ImageInfo &imgInfo, const void *hostPtr) {
@@ -1572,13 +1584,21 @@ OsContext *MemoryManager::getDefaultEngineContext(uint32_t rootDeviceIndex, Devi
         }
     }
     if (!defaultContext && peekExecutionEnvironment().rootDeviceEnvironments[rootDeviceIndex]->isExposeSingleDeviceMode()) {
-        for (auto &engine : getRegisteredEngines(rootDeviceIndex)) {
-            auto osContext = engine.osContext;
-            const bool internalContext = osContext->isInternalEngine() || (osContext->isReservedForInternalEngine() && osContext->isInitialized());
-            if (internalContext && osContext->getDeviceBitfield() == subdevicesBitfield) {
-                defaultContext = osContext;
-                break;
+        auto findContext = [&](auto &&predicate) -> OsContext * {
+            for (auto &engine : getRegisteredEngines(rootDeviceIndex)) {
+                if (engine.osContext->getDeviceBitfield() == subdevicesBitfield && predicate(*engine.osContext)) {
+                    return engine.osContext;
+                }
             }
+            return nullptr;
+        };
+        defaultContext = findContext([](const OsContext &osContext) {
+            return osContext.isInternalEngine() || (osContext.isReservedForInternalEngine() && osContext.isInitialized());
+        });
+        if (!defaultContext) {
+            defaultContext = findContext([](const OsContext &osContext) {
+                return osContext.isPartOfContextGroup() && osContext.getIsPrimaryEngine() && osContext.isInitialized();
+            });
         }
     }
     if (!defaultContext) {
@@ -1613,6 +1633,26 @@ bool MemoryTransferHelper::transferMemoryToAllocation(bool useBlitter, const Dev
     }
     return device.getMemoryManager()->copyMemoryToAllocation(dstAllocation, dstOffset, srcMemory, srcSize);
 }
+bool MemoryTransferHelper::transferMemoryFromAllocation(bool useBlitter, const Device &device, GraphicsAllocation *srcAllocation, size_t srcOffset, void *dstMemory, size_t size) {
+    if (useBlitter) {
+        if (BlitHelper::blitMemoryFromAllocation(device, srcAllocation, srcOffset, dstMemory, {size, 1, 1}) == BlitOperationResult::success) {
+            return true;
+        }
+    }
+
+    auto srcMemory = srcAllocation->getUnderlyingBuffer();
+    if (srcMemory == nullptr) {
+        // keep the allocation locked, it may be shared (e.g. an ISA pool) and is unlocked when it is freed
+        srcMemory = device.getMemoryManager()->lockResource(srcAllocation);
+    }
+    if (srcMemory == nullptr) {
+        return false;
+    }
+
+    memcpy_s(dstMemory, size, ptrOffset(srcMemory, srcOffset), size);
+    return true;
+}
+
 bool MemoryTransferHelper::transferMemoryToAllocationBanks(bool useBlitter, const Device &device, GraphicsAllocation *dstAllocation, size_t dstOffset, const void *srcMemory,
                                                            size_t srcSize, DeviceBitfield dstMemoryBanks) {
     auto blitSuccess = false;
@@ -1729,7 +1769,7 @@ void *MemoryManager::importFdHandle(Device *neoDevice,
                                     bool isHostIpcAllocation,
                                     void *basePointer,
                                     GraphicsAllocation **pAlloc,
-                                    SvmAllocationData &mappedPeerAllocData,
+                                    SvmAllocationData &importedAllocData,
                                     bool compressedMemory,
                                     bool uncachedBias,
                                     uint64_t physicalOffset) {
@@ -1752,31 +1792,20 @@ void *MemoryManager::importFdHandle(Device *neoDevice,
         return nullptr;
     }
 
-    SvmAllocationData allocData(neoDevice->getRootDeviceIndex());
-    SvmAllocationData *allocDataTmp = nullptr;
-    if (basePointer) {
-        allocDataTmp = &mappedPeerAllocData;
-        allocDataTmp->mappedAllocData = true;
-    } else {
-        allocDataTmp = &allocData;
-        allocDataTmp->mappedAllocData = false;
-    }
-    allocDataTmp->gpuAllocations.addAllocation(alloc);
-    allocDataTmp->cpuAllocation = nullptr;
-    allocDataTmp->size = alloc->getUnderlyingBufferSize();
-    allocDataTmp->memoryType =
+    importedAllocData.mappedAllocData = (basePointer != nullptr);
+    importedAllocData.gpuAllocations.addAllocation(alloc);
+    importedAllocData.cpuAllocation = nullptr;
+    importedAllocData.size = alloc->getUnderlyingBufferSize();
+    importedAllocData.memoryType =
         isHostIpcAllocation ? InternalMemoryType::hostUnifiedMemory : InternalMemoryType::deviceUnifiedMemory;
-    allocDataTmp->device = neoDevice;
-    allocDataTmp->isImportedAllocation = true;
+    importedAllocData.device = neoDevice;
+    importedAllocData.isImportedAllocation = true;
     alloc->setIsImported();
-    allocDataTmp->setAllocId(++svmAllocsManager->allocationsCounter);
+    importedAllocData.setAllocId(++svmAllocsManager->allocationsCounter);
     if (uncachedBias) {
-        allocDataTmp->allocationFlagsProperty.flags.locallyUncachedResource = 1;
+        importedAllocData.allocationFlagsProperty.flags.locallyUncachedResource = 1;
     }
 
-    if (!basePointer) {
-        svmAllocsManager->insertSVMAlloc(allocData);
-    }
     if (pAlloc) {
         *pAlloc = alloc;
     }
@@ -1789,7 +1818,7 @@ void *MemoryManager::importFdHandles(Device *neoDevice,
                                      const std::vector<osHandle> &handles,
                                      void *basePtr,
                                      GraphicsAllocation **pAlloc,
-                                     SvmAllocationData &mappedPeerAllocData,
+                                     SvmAllocationData &importedAllocData,
                                      bool compressedMemory,
                                      bool uncachedBias,
                                      const std::vector<uint64_t> &physicalOffsets) {
@@ -1811,33 +1840,19 @@ void *MemoryManager::importFdHandles(Device *neoDevice,
         return nullptr;
     }
 
-    SvmAllocationData *allocDataTmp = nullptr;
-    SvmAllocationData allocData(neoDevice->getRootDeviceIndex());
-
-    if (basePtr) {
-        allocDataTmp = &mappedPeerAllocData;
-        allocDataTmp->mappedAllocData = true;
-    } else {
-        allocDataTmp = &allocData;
-        allocDataTmp->mappedAllocData = false;
-    }
-
-    allocDataTmp->gpuAllocations.addAllocation(alloc);
-    allocDataTmp->cpuAllocation = nullptr;
-    allocDataTmp->size = alloc->getUnderlyingBufferSize();
-    allocDataTmp->memoryType = InternalMemoryType::deviceUnifiedMemory;
-    allocDataTmp->device = neoDevice;
-    allocDataTmp->isImportedAllocation = true;
+    importedAllocData.mappedAllocData = (basePtr != nullptr);
+    importedAllocData.gpuAllocations.addAllocation(alloc);
+    importedAllocData.cpuAllocation = nullptr;
+    importedAllocData.size = alloc->getUnderlyingBufferSize();
+    importedAllocData.memoryType = InternalMemoryType::deviceUnifiedMemory;
+    importedAllocData.device = neoDevice;
+    importedAllocData.isImportedAllocation = true;
     alloc->setIsImported();
 
-    allocDataTmp->setAllocId(++svmAllocsManager->allocationsCounter);
+    importedAllocData.setAllocId(++svmAllocsManager->allocationsCounter);
 
     if (uncachedBias) {
-        allocDataTmp->allocationFlagsProperty.flags.locallyUncachedResource = 1;
-    }
-
-    if (!basePtr) {
-        svmAllocsManager->insertSVMAlloc(allocData);
+        importedAllocData.allocationFlagsProperty.flags.locallyUncachedResource = 1;
     }
 
     if (pAlloc) {
@@ -1876,7 +1891,12 @@ GraphicsAllocation *MemoryManager::getOrImportPeerAllocation(Device *device,
         uint32_t numHandles = alloc->getNumHandles();
 
         if (allocData->memoryType == InternalMemoryType::reservedDeviceMemory) {
-            peerMapAddress = nullptr;
+            auto physicalAllocation = alloc->getMappedPhysicalAllocation();
+            bool mapAtSameAddress = allocData->virtualReservationData->isSvmReservation &&
+                                    (physicalAllocation->getUnderlyingBufferSize() == allocData->size);
+            if (!mapAtSameAddress) {
+                peerMapAddress = nullptr;
+            }
         }
 
         uint32_t peerAllocRootDeviceIndex = device->getRootDeviceIndex();
@@ -1973,6 +1993,7 @@ GraphicsAllocation *MemoryManager::getOrImportPeerAllocation(Device *device,
 
         peerAllocDataInternal = &allocDataInternal;
         if (peerMapAddress == nullptr) {
+            svmAllocsManager->insertSVMAlloc(allocDataInternal);
             peerAllocDataInternal = svmAllocsManager->getSVMAlloc(peerPtr);
         }
         storage.allocations.emplace(basePtr, *peerAllocDataInternal);

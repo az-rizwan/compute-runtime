@@ -110,12 +110,12 @@ bool WddmResidencyController::makeResidentResidencyAllocations(ResidencyContaine
     if (result == true) {
         for (uint32_t i = 0; i < residencyCount; i++) {
             WddmAllocation *allocation = static_cast<WddmAllocation *>(backupResidencyContainer[i]);
-            allocation->getResidencyData().resident[osContextId] = true;
+            allocation->getResidencyData().resident = true;
             allocation->getResidencyData().updateCompletionData(currentFence, osContextId);
             DBG_LOG(ResidencyDebugEnable, "Residency:", NEO_FUNCTION_NAME, "allocation, gpu address = ", std::hex, allocation->getGpuAddress(), "fence value to reach for eviction = ", currentFence);
-            for (uint32_t allocationId = 0; allocationId < allocation->fragmentsStorage.fragmentCount; allocationId++) {
-                auto residencyData = allocation->fragmentsStorage.fragmentStorageData[allocationId].residency;
-                residencyData->resident[osContextId] = true;
+            for (uint32_t allocationId = 0; allocationId < allocation->getFragmentCount(); allocationId++) {
+                auto residencyData = allocation->fragmentsStorage->fragmentStorageData[allocationId].residency;
+                residencyData->resident = true;
                 residencyData->updateCompletionData(currentFence, osContextId);
             }
         }
@@ -138,7 +138,6 @@ bool WddmResidencyController::makeResidentResidencyAllocations(ResidencyContaine
  * @return returns total size in bytes of allocations which are not yet resident.
  */
 size_t WddmResidencyController::fillHandlesContainer(ResidencyContainer &allocationsForResidency, bool &requiresBlockingResidencyHandling, OsContextWin &osContext) {
-    auto osContextId = osContext.getContextId();
     size_t totalSize = 0;
     const size_t residencyCount = allocationsForResidency.size();
     handlesForResidency.clear();
@@ -150,20 +149,20 @@ size_t WddmResidencyController::fillHandlesContainer(ResidencyContainer &allocat
         WddmAllocation *allocation = static_cast<WddmAllocation *>(alloc);
         ResidencyData &residencyData = allocation->getResidencyData();
         static constexpr int maxFragments = 3;
-        const auto fragmentCount = allocation->fragmentsStorage.fragmentCount;
+        const auto fragmentCount = allocation->getFragmentCount();
         UNRECOVERABLE_IF(fragmentCount > maxFragments);
 
-        DBG_LOG(ResidencyDebugEnable, "Residency:", NEO_FUNCTION_NAME, "allocation, gpu address = ", std::hex, allocation->getGpuAddress(), residencyData.resident[osContextId] ? "resident" : "not resident");
+        DBG_LOG(ResidencyDebugEnable, "Residency:", NEO_FUNCTION_NAME, "allocation, gpu address = ", std::hex, allocation->getGpuAddress(), residencyData.resident ? "resident" : "not resident");
         bool isAlreadyResident = true;
         if (fragmentCount > 0) {
             for (uint32_t allocationId = 0; allocationId < fragmentCount; allocationId++) {
-                if (!allocation->fragmentsStorage.fragmentStorageData[allocationId].residency->resident[osContextId]) {
-                    handlesForResidency.push_back(static_cast<OsHandleWin *>(allocation->fragmentsStorage.fragmentStorageData[allocationId].osHandleStorage)->handle);
+                if (!allocation->fragmentsStorage->fragmentStorageData[allocationId].residency->resident) {
+                    handlesForResidency.push_back(static_cast<OsHandleWin *>(allocation->fragmentsStorage->fragmentStorageData[allocationId].osHandleStorage)->handle);
                     requiresBlockingResidencyHandling |= (allocation->getAllocationType() != AllocationType::buffer && allocation->getAllocationType() != AllocationType::bufferHostMemory);
                     isAlreadyResident = false;
                 }
             }
-        } else if (!residencyData.resident[osContextId]) {
+        } else if (!residencyData.resident) {
             for (uint32_t gmmId = 0; gmmId < allocation->getNumGmms(); ++gmmId) {
                 handlesForResidency.push_back(allocation->getHandle(gmmId));
                 requiresBlockingResidencyHandling |= (allocation->getAllocationType() != AllocationType::buffer && allocation->getAllocationType() != AllocationType::bufferHostMemory);
@@ -190,19 +189,28 @@ bool WddmResidencyController::isInitialized() const {
     return true;
 }
 
-void WddmResidencyController::removeAllocation(ResidencyContainer &container, GraphicsAllocation *gfxAllocation) {
+void WddmResidencyController::removeAllocation(GraphicsAllocation *gfxAllocation) {
     std::unique_lock<std::mutex> lock1(this->lock, std::defer_lock);
     std::unique_lock<std::mutex> lock2(this->trimCallbackLock, std::defer_lock);
     std::lock(lock1, lock2);
 
-    this->removeAllocationImpl(container, gfxAllocation);
+    this->removeFromEvictionAllocations(gfxAllocation);
 }
 
-void WddmResidencyController::removeAllocationImpl(ResidencyContainer &container, GraphicsAllocation *gfxAllocation) {
-    auto iter = std::find(container.begin(), container.end(), gfxAllocation);
-    if (iter != container.end()) {
-        container.erase(iter);
+void WddmResidencyController::removeFromEvictionAllocations(GraphicsAllocation *gfxAllocation) {
+    auto iter = std::find(this->evictionAllocations.begin(), this->evictionAllocations.end(), gfxAllocation);
+    if (iter != this->evictionAllocations.end()) {
+        this->evictionAllocations.erase(iter);
+        static_cast<WddmAllocation *>(gfxAllocation)->setInEvictionAllocations(false);
     }
+}
+
+void WddmResidencyController::addToEvictionAllocations(WddmAllocation &allocation) {
+    if (allocation.isInEvictionAllocations()) {
+        return;
+    }
+    allocation.setInEvictionAllocations(true);
+    this->evictionAllocations.push_back(&allocation);
 }
 
 } // namespace NEO

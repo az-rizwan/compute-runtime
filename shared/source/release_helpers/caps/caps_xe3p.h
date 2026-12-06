@@ -48,8 +48,8 @@ struct CapsXe3pCore {
     static constexpr bool cacheFlushPriorToImageReadRequired = true;
     static constexpr bool deviceConfigStringTileCountIncluded = true;
     static constexpr bool dotProductAccumulateSystolicSupported = true;
-    static constexpr bool exposingSubdevicesAllowed = true;
     static constexpr bool globalBindlessAllocatorEnabled = true;
+    static constexpr bool leoSupported = true;
     static constexpr bool newCoherencyModelSupported = true;
     static constexpr bool newResidencyModelSupported = true;
     static constexpr bool postImageWriteFlushRequired = true;
@@ -60,7 +60,10 @@ struct CapsXe3pCore {
 struct CapsCri : CapsXe3pCore {
     static constexpr uint32_t numCacheRegions = toUnderlying(CacheRegion::count);
 
+    static constexpr bool bcsSplitAggregatedModeEnabled = true;
+    static constexpr bool bcsVirtualEngineForAllCopyEnginesSupported = true;
     static constexpr bool deviceConfigStringXeCuSegmentIncluded = true;
+    static constexpr bool goSyncWithWalkerPostSyncRequired = true;
     static constexpr bool grfLimitedPreferredSlmSizeEnabled = true;
     static constexpr bool readOnlyAllocationsSupported = true;
 };
@@ -71,7 +74,6 @@ struct CapsNvlP : CapsXe3pCore {
     static constexpr bool ftrXe2Compression = true;
     static constexpr bool preImageReadFlushRequired = true;
     static constexpr bool rayTracingSupported = true;
-    static constexpr bool sharingWith3dOrMediaAllowed = true;
 };
 struct CapsNvlPA0 : CapsNvlP {};
 struct CapsNvlPB0 : CapsNvlP {

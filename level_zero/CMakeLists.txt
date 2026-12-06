@@ -74,10 +74,9 @@ if(BUILD_WITH_L0)
     find_path(LIBTRACEFS_INCLUDE_DIR tracefs/tracefs.h)
     if(LIBTRACEFS_INCLUDE_DIR)
       message(STATUS "libtracefs headers directory: ${LIBTRACEFS_INCLUDE_DIR}")
-      include_directories(SYSTEM ${LIBTRACEFS_INCLUDE_DIR})
       set(LIBTRACEFS_FOUND TRUE)
 
-      set(LIBTRACEFS_MINIMUM_VERSION "1.8.0")
+      set(LIBTRACEFS_MINIMUM_VERSION "1.2.0")
       find_package(PkgConfig)
       if(PkgConfig_FOUND)
         pkg_check_modules(NEO__LIBTRACEFS QUIET libtracefs)
@@ -112,10 +111,6 @@ if(BUILD_WITH_L0)
 
   # Get build type
   string(TOLOWER "${CMAKE_BUILD_TYPE}" BUILD_TYPE)
-
-  if("${BUILD_TYPE}" STREQUAL "debug")
-    add_definitions(-DZE_DEBUG)
-  endif()
 
   include_directories(${COMPUTE_RUNTIME_DIR}/third_party/opencl_headers)
 
@@ -365,10 +360,10 @@ if(BUILD_WITH_L0)
     endif()
   endif()
 
-  if(L0_BLACK_BOX_TEST_USE_DRIVER OR NOT "${CMAKE_BUILD_TYPE}" STREQUAL "Release")
-    set(L0_USE_INTERNAL_EXPORTS TRUE)
+  if(L0_BLACK_BOX_TEST_USE_DRIVER)
+    set(L0_USE_RELEASE_EXPORTS 0)
   else()
-    set(L0_USE_INTERNAL_EXPORTS FALSE)
+    set(L0_USE_RELEASE_EXPORTS $<CONFIG:Release>)
   endif()
 
   if(DONT_CARE_OF_VIRTUALS)
@@ -380,8 +375,8 @@ if(BUILD_WITH_L0)
     endif()
   endif()
 
-  if(WIN32 AND NOT L0_USE_INTERNAL_EXPORTS)
-    target_compile_definitions(${L0_RELEASE_LIB_NAME} PRIVATE ZE_APIEXPORT=)
+  if(WIN32)
+    target_compile_definitions(${L0_RELEASE_LIB_NAME} PRIVATE $<${L0_USE_RELEASE_EXPORTS}:ZE_APIEXPORT=>)
   endif()
 
   append_sources_from_properties(L0_SHARED_LIB_SRCS L0_SRCS_DLL NEO_CORE_SRCS_LINK NEO_SRCS_ENABLE_CORE)
@@ -392,18 +387,17 @@ if(BUILD_WITH_L0)
                         ${NEO_EXTRA_LIBS} ${ASAN_LIBS} ${TSAN_LIBS}
   )
 
+  if(WIN32)
+    set(L0_RELEASE_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/windows/ZeIntelGpu64ReleaseExports.def")
+    set(L0_INTERNAL_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/windows/ZeIntelGpu64InternalExports.def")
+  else()
+    set(L0_RELEASE_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/linux/ze_release.exports")
+    set(L0_INTERNAL_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/linux/ze_internal.exports")
+  endif()
+  set_config_exports(${TARGET_NAME_L0} ${L0_USE_RELEASE_EXPORTS} ${L0_RELEASE_EXPORTS_FILE} ${L0_INTERNAL_EXPORTS_FILE})
+
   if(UNIX)
     target_link_libraries(${TARGET_NAME_L0} PRIVATE ${GMM_LINK_NAME})
-    if(NOT ENABLE_DYNAMIC_MEMORY_TRACKING)
-      if(L0_USE_INTERNAL_EXPORTS)
-        set(L0_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/linux/ze_internal.exports")
-      else()
-        set(L0_EXPORTS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/core/source/dll/linux/ze_release.exports")
-      endif()
-      set_property(TARGET ${TARGET_NAME_L0}
-                   APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--version-script=${L0_EXPORTS_FILE}"
-      )
-    endif()
     set_property(TARGET ${TARGET_NAME_L0} APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-Bsymbolic")
   endif()
 
@@ -487,9 +481,11 @@ if(BUILD_WITH_L0)
   if(NOT NEO_SKIP_L0_BLACK_BOX_TESTS)
     add_subdirectory_unique(core/test/black_box_tests)
     add_subdirectory_unique(tools/test/black_box_tests)
+    add_subdirectory_unique(sysman/test/black_box_tests)
   else()
     hide_subdir(core/test/black_box_tests)
     hide_subdir(tools/test/black_box_tests)
+    hide_subdir(sysman/test/black_box_tests)
   endif()
   add_subdirectories()
 

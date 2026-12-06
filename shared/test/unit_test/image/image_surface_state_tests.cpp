@@ -6,19 +6,32 @@
  */
 
 #include "shared/source/command_container/encode_surface_state.h"
+#include "shared/source/gmm_helper/cache_settings_helper.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/resource_info.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/image/image_surface_state.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/gtest_helpers.h"
+#include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/helpers/stream_capture.h"
+#include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_gmm_client_context.h"
+#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/unit_test/image/image_surface_state_fixture.h"
 
 using namespace NEO;
+
+HWTEST2_F(ImageSurfaceStateTests, givenXOffsetWhenSetXOffsetForUOrUvPlaneThenFieldIsProgrammed, IsAtMostXe3pCore) {
+    auto surfaceState = FamilyType::cmdInitRenderSurfaceState;
+
+    ImageSurfaceStateHelper<FamilyType>::setXOffsetForUOrUvPlane(&surfaceState, 11u);
+
+    EXPECT_EQ(11u, surfaceState.getXOffsetForUOrUvPlane());
+}
 
 HWTEST2_PRODUCT_F(ImageSurfaceStateTests, givenImageInfoWhenSetImageSurfaceStateThenProperFieldsAreSet, MatchAny) {
     auto size = sizeof(typename FamilyType::RENDER_SURFACE_STATE);
@@ -48,7 +61,7 @@ HWTEST2_PRODUCT_F(ImageSurfaceStateTests, givenImageInfoWhenSetImageSurfaceState
     const uint64_t gpuAddress = 0x000001a78a8a8000;
 
     uint32_t minArrayElement, renderTargetViewExtent;
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
 
     using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
     using SURFACE_FORMAT = typename RENDER_SURFACE_STATE::SURFACE_FORMAT;
@@ -61,9 +74,9 @@ HWTEST2_PRODUCT_F(ImageSurfaceStateTests, givenImageInfoWhenSetImageSurfaceState
     EXPECT_EQ(castSurfaceState->getSurfaceHorizontalAlignment(), static_cast<typename RENDER_SURFACE_STATE::SURFACE_HORIZONTAL_ALIGNMENT>(mockGmm->gmmResourceInfo->getHAlignSurfaceState()));
     EXPECT_EQ(castSurfaceState->getSurfaceVerticalAlignment(), static_cast<typename RENDER_SURFACE_STATE::SURFACE_VERTICAL_ALIGNMENT>(mockGmm->gmmResourceInfo->getVAlignSurfaceState()));
     EXPECT_EQ(castSurfaceState->getTileMode(), mockGmm->gmmResourceInfo->getTileModeSurfaceState());
-    EXPECT_EQ(castSurfaceState->getMemoryObjectControlState(), gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_IMAGE));
+    EXPECT_EQ(castSurfaceState->getMemoryObjectControlState(), gmmHelper->getMOCS(*mockGmm, GMM_RESOURCE_USAGE_OCL_IMAGE));
     if constexpr (IsAtMostXeCore::isMatched<productFamily>()) {
-        EXPECT_EQ(castSurfaceState->getCoherencyType(), RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);
+        EXPECT_EQ(static_cast<uint32_t>(castSurfaceState->getCoherencyType()), UnitTestHelper<FamilyType>::getCoherencyTypeSupported(false));
     }
     EXPECT_EQ(castSurfaceState->getMultisampledSurfaceStorageFormat(), RENDER_SURFACE_STATE::MULTISAMPLED_SURFACE_STORAGE_FORMAT::MULTISAMPLED_SURFACE_STORAGE_FORMAT_MSS);
 
@@ -77,21 +90,16 @@ HWTEST2_PRODUCT_F(ImageSurfaceStateTests, givenImageInfoWhenSetImageSurfaceState
 
     EXPECT_EQ(castSurfaceState->getShaderChannelSelectAlpha(), RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ONE);
     EXPECT_EQ(castSurfaceState->getYOffsetForUOrUvPlane(), surfaceOffsets.yOffsetForUVplane);
-    EXPECT_EQ(castSurfaceState->getXOffsetForUOrUvPlane(), surfaceOffsets.xOffset);
 
     EXPECT_EQ(castSurfaceState->getSurfaceFormat(), static_cast<SURFACE_FORMAT>(imageInfo.surfaceFormat->genxSurfaceFormat));
 
     surfaceState = std::make_unique<char[]>(size);
     castSurfaceState = reinterpret_cast<typename FamilyType::RENDER_SURFACE_STATE *>(surfaceState.get());
 
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, nullptr, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, false, minArrayElement, renderTargetViewExtent);
-
-    EXPECT_EQ(castSurfaceState->getSurfaceHorizontalAlignment(), RENDER_SURFACE_STATE::SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_DEFAULT);
-    EXPECT_EQ(castSurfaceState->getSurfaceVerticalAlignment(), RENDER_SURFACE_STATE::SURFACE_VERTICAL_ALIGNMENT_VALIGN_4);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, false, minArrayElement, renderTargetViewExtent);
 
     EXPECT_EQ(castSurfaceState->getShaderChannelSelectAlpha(), RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_ALPHA);
     EXPECT_EQ(castSurfaceState->getYOffsetForUOrUvPlane(), 0u);
-    EXPECT_EQ(castSurfaceState->getXOffsetForUOrUvPlane(), 0u);
 
     EXPECT_EQ(castSurfaceState->getAuxiliarySurfaceMode(), AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE);
     EXPECT_EQ(castSurfaceState->getAuxiliarySurfacePitch(), 1u);
@@ -110,6 +118,25 @@ HWTEST2_PRODUCT_F(ImageSurfaceStateTests, givenImageInfoWhenSetImageSurfaceState
     EXPECT_EQ(castSurfaceState->getDepth(), __GMM_MAX_CUBE_FACE - cubeFaceIndex);
     EXPECT_EQ(castSurfaceState->getSurfacePitch(), static_cast<uint32_t>(imageInfo.imgDesc.imageRowPitch));
     EXPECT_EQ(castSurfaceState->getSurfaceType(), surfaceType);
+}
+
+HWTEST_F(ImageSurfaceStateTests, givenGmmWhenSetImageSurfaceStateThenMocsIsQueriedWithResourceInfoOfGmm) {
+    using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
+
+    RAIIProductHelperFactory<MockProductHelper> productHelper(*pDevice->getExecutionEnvironment()->rootDeviceEnvironments[0]);
+    auto gmmClientContext = static_cast<MockGmmClientContextBase *>(gmmHelper->getClientContext());
+
+    SurfaceFormatInfo surfaceFormatInfo{};
+    imageInfo.surfaceFormat = &surfaceFormatInfo;
+    const SurfaceOffsets surfaceOffsets{};
+    RENDER_SURFACE_STATE surfaceState = FamilyType::cmdInitRenderSurfaceState;
+    uint32_t minArrayElement = 0u;
+    uint32_t renderTargetViewExtent = 0u;
+
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(&surfaceState, imageInfo, *mockGmm, *gmmHelper, gmmNoCubeMap, 0u, surfaceOffsets, false, minArrayElement, renderTargetViewExtent);
+
+    EXPECT_EQ(mockGmm->gmmResourceInfo->peekGmmResourceInfo(), gmmClientContext->passedResourceInfoForGetMemoryObjectQuery.load());
+    EXPECT_EQ(CacheSettingsHelper::getGmmUsageTypeForImage(), gmmClientContext->passedUsageTypeForGetMemoryObjectQuery.load());
 }
 
 HWTEST_F(ImageSurfaceStateTests, givenGmmWhenSetAuxParamsForCCSThenAuxiliarySurfaceModeIsSet) {
@@ -142,7 +169,7 @@ HWTEST_F(ImageSurfaceStateTests, givenImage2DWhen2dImageWAIsEnabledThenArrayFlag
     const uint64_t gpuAddress = 0x000001a78a8a8000;
 
     uint32_t minArrayElement, renderTargetViewExtent;
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
     EXPECT_TRUE(castSurfaceState->getSurfaceArray());
 }
 
@@ -166,7 +193,7 @@ HWTEST_F(ImageSurfaceStateTests, givenImage2DWhen2dImageWAIsDisabledThenArrayFla
     const uint64_t gpuAddress = 0x000001a78a8a8000;
     uint32_t minArrayElement, renderTargetViewExtent;
 
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
     EXPECT_FALSE(castSurfaceState->getSurfaceArray());
 }
 
@@ -190,7 +217,7 @@ HWTEST_F(ImageSurfaceStateTests, givenImage2DArrayOfSize1When2dImageWAIsEnabledT
     const uint64_t gpuAddress = 0x000001a78a8a8000;
     uint32_t minArrayElement, renderTargetViewExtent;
 
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
     EXPECT_TRUE(castSurfaceState->getSurfaceArray());
 }
 
@@ -214,7 +241,7 @@ HWTEST_F(ImageSurfaceStateTests, givenImage2DArrayOfSize1When2dImageWAIsDisabled
     const uint64_t gpuAddress = 0x000001a78a8a8000;
     uint32_t minArrayElement, renderTargetViewExtent;
 
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
 
     if (ImageSurfaceStateHelper<FamilyType>::imageAsArrayWithArraySizeOf1NotPreferred()) {
         EXPECT_FALSE(castSurfaceState->getSurfaceArray());
@@ -243,7 +270,7 @@ HWTEST_F(ImageSurfaceStateTests, givenImage1DWhen2dImageWAIsEnabledThenArrayFlag
     const uint64_t gpuAddress = 0x000001a78a8a8000;
     uint32_t minArrayElement, renderTargetViewExtent;
 
-    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, mockGmm.get(), *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<FamilyType>::setImageSurfaceState(castSurfaceState, imageInfo, *mockGmm, *gmmHelper, cubeFaceIndex, gpuAddress, surfaceOffsets, true, minArrayElement, renderTargetViewExtent);
     EXPECT_FALSE(castSurfaceState->getSurfaceArray());
 }
 
@@ -432,11 +459,11 @@ HWTEST2_F(ImageSurfaceStateTests, givenNotMediaCompressedImageWhenAppendingSurfa
     mockGmm->setCompressionEnabled(true);
 
     MockGraphicsAllocation allocation;
-    allocation.setDefaultGmm(mockGmm.get());
+    allocation.setDefaultGmm(std::move(mockGmm));
 
     auto gmmClientContext = static_cast<MockGmmClientContext *>(pDevice->getGmmHelper()->getClientContext());
 
-    EncodeSurfaceState<FamilyType>::appendImageCompressionParams(&rss, &allocation, pDevice->getGmmHelper(), false, ImagePlane::noPlane);
+    EncodeSurfaceState<FamilyType>::appendImageCompressionParams(&rss, &allocation, false, ImagePlane::noPlane);
 
     EXPECT_EQ(gmmClientContext->compressionFormatToReturn, rss.getCompressionFormat());
 }

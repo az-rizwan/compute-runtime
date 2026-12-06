@@ -22,7 +22,6 @@ set(IGDRCL_SRCS_LIB_ULT
     ${NEO_SOURCE_DIR}/opencl/source/helpers/implicit_scaling_ocl.cpp
     ${NEO_SOURCE_DIR}/opencl/source/memory_manager/compression_selector_ocl.cpp
     ${NEO_SOURCE_DIR}/opencl/source/memory_manager/cpu_page_fault_manager_memory_sync.cpp
-    ${NEO_SOURCE_DIR}/shared/source/helpers/allow_deferred_deleter.cpp
     ${NEO_SOURCE_DIR}/shared/source/compiler_interface/default_cache_config.cpp
     ${NEO_SOURCE_DIR}/opencl/test/unit_test/helpers/cl_execution_environment_helper.cpp
     ${NEO_SOURCE_DIR}/opencl/test/unit_test/helpers/cl_execution_environment_helper.h
@@ -36,7 +35,6 @@ add_library(igdrcl_libult OBJECT EXCLUDE_FROM_ALL
 set(IGDRCL_SRCS_LIB_ULT_ENV
     ${CMAKE_CURRENT_SOURCE_DIR}/command_queue_ult.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/leo_forwarding_ult.cpp
-    ${NEO_SOURCE_DIR}/shared/test/common/helpers/custom_event_listener.h
     ${NEO_SOURCE_DIR}/shared/test/common/common_main.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/mock_sip_listener.cpp
     ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/virtual_file_system_listener.cpp

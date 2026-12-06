@@ -290,6 +290,7 @@ bool verifyExtensionDefinition(std::vector<zes_driver_extension_properties_t> &e
         {ZES_INFO_LOGS_EXT_NAME, ZES_INFO_LOGS_EXT_VERSION_CURRENT},
         {ZES_DEVICE_INDEX_EXT_NAME, ZES_DEVICE_INDEX_EXT_VERSION_CURRENT},
         {ZES_DEVICE_GPU_TOPOLOGY_EXT_NAME, ZES_DEVICE_GPU_TOPOLOGY_EXT_VERSION_CURRENT},
+        {ZES_DEVICE_SOC_UID_EXT_NAME, ZES_DEVICE_SOC_UID_EXT_VERSION_CURRENT},
         {ZES_INTEL_DRIVER_NAME_EXP_PROPERTY_NAME, ZES_INTEL_DRIVER_NAME_EXP_PROPERTIES_VERSION_CURRENT},
         {ZES_INTEL_FREQ_THROTTLE_REASON_EXP_NAME, ZES_INTEL_FREQ_THROTTLE_REASON_EXP_VERSION_CURRENT},
         {ZES_INTEL_MEMORY_PAGE_OFFLINE_EXP_NAME, ZES_INTEL_MEMORY_PAGE_OFFLINE_EXP_VERSION_CURRENT},
@@ -299,12 +300,13 @@ bool verifyExtensionDefinition(std::vector<zes_driver_extension_properties_t> &e
         {ZES_INTEL_PCI_LINK_SPEED_UPDATE_EXP_NAME, ZES_INTEL_PCI_LINK_SPEED_UPDATE_EXP_VERSION_CURRENT},
         {ZES_INTEL_PCI_CONFIG_EXP_STATE_NAME, ZES_INTEL_PCI_CONFIG_EXP_STATE_VERSION_CURRENT},
         {ZES_INTEL_DRIVER_RESCAN_DEVICES_EXP_NAME, ZES_INTEL_DRIVER_RESCAN_DEVICES_EXP_VERSION_CURRENT},
-        {ZES_INTEL_INFO_LOG_SIG_ID_EXP_NAME, ZES_INTEL_INFO_LOG_SIG_ID_EXP_VERSION_CURRENT},
         {ZES_INTEL_DEVICE_STATE_PENDING_ACTION_EXP_NAME, ZES_INTEL_DEVICE_STATE_PENDING_ACTION_EXP_VERSION_CURRENT},
         {ZES_INTEL_DEVICE_POWER_OFF_REASON_EXP_NAME, ZES_INTEL_DEVICE_POWER_OFF_REASON_EXP_VERSION_CURRENT},
-        {ZES_INTEL_DRIVER_API_VERSION_EXP_NAME, ZES_INTEL_DRIVER_API_VERSION_EXP_VERSION_CURRENT},
-        {ZES_INTEL_DEVICE_SOC_UID_EXP_PROPERTY_NAME, ZES_INTEL_DEVICE_SOC_UID_EXP_PROPERTIES_VERSION_CURRENT},
-        {ZES_INTEL_ENGINE_ACTIVITY_COLLECTION_EXP_NAME, ZES_INTEL_ENGINE_ACTIVITY_COLLECTION_EXP_VERSION_CURRENT}};
+        {ZES_INTEL_ENGINE_ACTIVITY_COLLECTION_EXP_NAME, ZES_INTEL_ENGINE_ACTIVITY_COLLECTION_EXP_VERSION_CURRENT},
+        {ZES_INTEL_DEVICE_RAS_CPER_ON_QUERY_EXP_NAME, ZES_INTEL_DEVICE_RAS_CPER_ON_QUERY_EXP_VERSION_CURRENT},
+        {ZES_INTEL_MEMORY_CPU_VISIBLE_EXP_STATE_NAME, ZES_INTEL_MEMORY_CPU_VISIBLE_EXP_STATE_VERSION_CURRENT},
+        {ZES_INTEL_MEMORY_BANDWIDTH_SAMPLE_EXP_NAME, ZES_INTEL_MEMORY_BANDWIDTH_SAMPLE_EXP_VERSION_CURRENT},
+        {ZES_INTEL_TEMP_CRITICAL_EXP_PROPERTIES_NAME, ZES_INTEL_TEMP_CRITICAL_EXP_PROPERTIES_VERSION_CURRENT}};
 
     for (uint32_t i = 0; i < count; i++) {
         if (extensionsReturned[i].name != supportedExtensions[i].first) {
@@ -418,7 +420,16 @@ TEST_F(SysmanDriverHandleTest,
     result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelEngineStopActivityCollectionExp", &funPtr);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
-    result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelDriverGetApiVersionExp", &funPtr);
+    result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelDeviceRasGetCperOnQueryExp", &funPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelDeviceRasSetCperOnQueryExp", &funPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelMemoryBandwidthSampleGetExp", &funPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    result = zesDriverGetExtensionFunctionAddress(driverHandle, "zesIntelMemoryBandwidthSampleCalculateExp", &funPtr);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
     result = zesDriverGetExtensionFunctionAddress(driverHandle, "zexDriverImportUnKnownPointer", &funPtr);
@@ -500,24 +511,24 @@ TEST_F(SysmanDriverHandleTest, GivenNeitherInitFlagSetWhenCallingGetDriverProper
 }
 
 TEST_F(SysmanDriverHandleTest, GivenSysmanOnlyInitWhenCallingGetApiVersionEntrypointThenExpectedVersionIsReturned) {
-    zes_intel_api_version_exp_t version = {};
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelDriverGetApiVersionExp(driverHandle->toHandle(), &version));
-    EXPECT_EQ(ZES_INTEL_API_VERSION_EXP_1_20, version);
+    zes_api_version_t version = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetApiVersion(driverHandle->toHandle(), &version));
+    EXPECT_EQ(ZES_API_VERSION_1_21, version);
 }
 
 TEST_F(SysmanDriverHandleTest, GivenSysmanInitFromCoreWhenCallingGetApiVersionEntrypointThenUnsupportedFeatureIsReturned) {
     VariableBackup<bool> sysmanInitFromCoreBackup(&L0::sysmanInitFromCore, true);
 
-    zes_intel_api_version_exp_t version = {};
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelDriverGetApiVersionExp(driverHandle->toHandle(), &version));
+    zes_api_version_t version = {};
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesDriverGetApiVersion(driverHandle->toHandle(), &version));
 }
 
 TEST_F(SysmanDriverHandleTest, GivenNeitherInitFlagSetWhenCallingGetApiVersionEntrypointThenUninitializedIsReturned) {
     VariableBackup<bool> sysmanInitFromCoreBackup(&L0::sysmanInitFromCore, false);
     VariableBackup<bool> sysmanOnlyInitBackup(&L0::Sysman::sysmanOnlyInit, false);
 
-    zes_intel_api_version_exp_t version = {};
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelDriverGetApiVersionExp(driverHandle->toHandle(), &version));
+    zes_api_version_t version = {};
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesDriverGetApiVersion(driverHandle->toHandle(), &version));
 }
 
 TEST_F(SysmanDriverHandleTest, GivenInitializedDriverHandleWhenCallingGetUuidTimestampThenSameNonZeroTimestampIsReturned) {
@@ -570,7 +581,7 @@ TEST(SysmanDriverDeferredDiscovery, GivenDeferredInitWithoutDevicesWhenDiscovery
     MockSysmanDriver driver;
     ze_result_t result = ZE_RESULT_SUCCESS;
 
-    driver.initialize(&result, ZES_INTEL_INIT_FLAG_EXP_NO_GPUS);
+    driver.initialize(&result, ZES_INIT_FLAG_NO_DEVICES);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_NE(nullptr, L0::Sysman::globalSysmanDriverHandle);
@@ -618,7 +629,7 @@ TEST(SysmanDriverDeferredDiscovery, GivenDeferredInitWithoutDevicesWhenDiscovery
     MockSysmanDriver driver;
     ze_result_t result = ZE_RESULT_SUCCESS;
 
-    driver.initialize(&result, ZES_INTEL_INIT_FLAG_EXP_NO_GPUS);
+    driver.initialize(&result, ZES_INIT_FLAG_NO_DEVICES);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_NE(nullptr, L0::Sysman::globalSysmanDriverHandle);
@@ -696,6 +707,31 @@ TEST(LinuxSysmanDriverImpCleanup, GivenNegativeDescriptorWhenRegisteringACperTra
     driverImp.registerCperTracePipeFd(-1);
     EXPECT_TRUE(driverImp.getCperTracePipeFds().empty());
     EXPECT_EQ(-1, driverImp.getCperTracePipeFd());
+}
+
+TEST(LinuxSysmanDriverImpCleanup, GivenRecordIsRetainedWhenTheTracePipeDescriptorIsUnregisteredThenNothingIsReportedAsRetained) {
+    constexpr int mockRegisteredFd = 7;
+    PublicLinuxSysmanDriverImp driverImp;
+    driverImp.registerCperTracePipeFd(mockRegisteredFd);
+    driverImp.setCperRecordRetained(mockRegisteredFd, true);
+    EXPECT_TRUE(driverImp.hasCperRecordRetained());
+    driverImp.unregisterCperTracePipeFd(mockRegisteredFd);
+    EXPECT_FALSE(driverImp.hasCperRecordRetained());
+}
+
+TEST(LinuxSysmanDriverImpCleanup, GivenTracePipeDescriptorAlreadyMarkedRetainedWhenMarkingItRetainedAgainThenOneClearingCallStillDropsTheRetainedState) {
+    constexpr int mockRegisteredFd = 7;
+    PublicLinuxSysmanDriverImp driverImp;
+    driverImp.registerCperTracePipeFd(mockRegisteredFd);
+
+    driverImp.setCperRecordRetained(mockRegisteredFd, true);
+    driverImp.setCperRecordRetained(mockRegisteredFd, true);
+    ASSERT_TRUE(driverImp.hasCperRecordRetained());
+
+    driverImp.setCperRecordRetained(mockRegisteredFd, false);
+    EXPECT_FALSE(driverImp.hasCperRecordRetained());
+
+    driverImp.unregisterCperTracePipeFd(mockRegisteredFd);
 }
 
 } // namespace ult

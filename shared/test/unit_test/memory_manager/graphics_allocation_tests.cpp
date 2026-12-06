@@ -6,13 +6,86 @@
  */
 
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/mocks/mock_allocation_properties.h"
 #include "shared/test/common/mocks/mock_aub_csr.h"
 #include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
+#include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
+#include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
 using namespace NEO;
+
+TEST(GraphicsAllocationTest, givenGmmOnHandleWhenSettingOwnedGmmOnThatHandleThenReplacedGmmIsFreed) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto allocation = memoryManager.allocateGraphicsMemoryWithProperties(MockAllocationProperties{mockRootDeviceIndex, MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, allocation);
+    constexpr uint32_t handleId = 1u;
+    allocation->resizeGmms(handleId + 1);
+    auto gmmHelper = executionEnvironment.rootDeviceEnvironments[mockRootDeviceIndex]->getGmmHelper();
+    allocation->setGmm(std::make_unique<MockGmm>(gmmHelper), handleId);
+
+    auto newGmm = std::make_unique<MockGmm>(gmmHelper);
+    auto newGmmPtr = newGmm.get();
+    allocation->setGmm(std::move(newGmm), handleId);
+
+    EXPECT_EQ(newGmmPtr, allocation->getGmm(handleId));
+    memoryManager.freeGraphicsMemory(allocation);
+}
+
+class GraphicsAllocationPhysicalMemoryMappingTest : public ::testing::Test {
+  protected:
+    struct DestructionTrackingGmm : public MockGmm {
+        DestructionTrackingGmm(GmmHelper *gmmHelper, bool &destroyed) : MockGmm(gmmHelper), destroyed(destroyed) {}
+        ~DestructionTrackingGmm() override { destroyed = true; }
+        bool &destroyed;
+    };
+
+    MockExecutionEnvironment executionEnvironment{defaultHwInfo.get()};
+    GmmHelper *gmmHelper = executionEnvironment.rootDeviceEnvironments[mockRootDeviceIndex]->getGmmHelper();
+    bool physicalGmmDestroyed = false;
+    MockGraphicsAllocation physicalAllocation;
+};
+
+TEST_F(GraphicsAllocationPhysicalMemoryMappingTest, givenMappingLinkedToPhysicalAllocationWhenGmmIsSetOnPhysicalAllocationThenMappingReturnsThatGmm) {
+    MockGraphicsAllocation mappedAllocation;
+    mappedAllocation.setMappedPhysicalAllocation(&physicalAllocation);
+
+    auto physicalGmm = std::make_unique<MockGmm>(gmmHelper);
+    auto physicalGmmPtr = physicalGmm.get();
+    physicalAllocation.setDefaultGmm(std::move(physicalGmm));
+
+    EXPECT_EQ(physicalGmmPtr, mappedAllocation.getDefaultGmm());
+}
+
+TEST_F(GraphicsAllocationPhysicalMemoryMappingTest, givenMappingLinkedToPhysicalAllocationWhenMappingIsDestroyedThenPhysicalGmmIsNotDestroyed) {
+    physicalAllocation.setDefaultGmm(std::make_unique<DestructionTrackingGmm>(gmmHelper, physicalGmmDestroyed));
+    auto mappedAllocation = std::make_unique<MockGraphicsAllocation>();
+    mappedAllocation->setMappedPhysicalAllocation(&physicalAllocation);
+
+    mappedAllocation.reset();
+
+    EXPECT_FALSE(physicalGmmDestroyed);
+}
+
+TEST_F(GraphicsAllocationPhysicalMemoryMappingTest, givenMappingLinkedToPhysicalAllocationWhenQueryingNumGmmsThenNumGmmsOfPhysicalAllocationIsReturned) {
+    constexpr uint32_t physicalNumGmms = 3u;
+    physicalAllocation.resizeGmms(physicalNumGmms);
+    MockGraphicsAllocation mappedAllocation;
+    mappedAllocation.setMappedPhysicalAllocation(&physicalAllocation);
+
+    EXPECT_EQ(physicalNumGmms, mappedAllocation.getNumGmms());
+}
+
+TEST_F(GraphicsAllocationPhysicalMemoryMappingTest, givenMappingLinkedToPhysicalAllocationWhenSettingGmmsOnMappingThenAbortIsThrown) {
+    MockGraphicsAllocation mappedAllocation;
+    mappedAllocation.setMappedPhysicalAllocation(&physicalAllocation);
+
+    EXPECT_THROW(mappedAllocation.setGmm(std::make_unique<MockGmm>(gmmHelper), 0u), std::exception);
+    EXPECT_THROW(mappedAllocation.resizeGmms(2u), std::exception);
+}
 
 TEST(GraphicsAllocationTest, givenGraphicsAllocationWhenIsCreatedThenAllInspectionIdsAreSetToZero) {
     MockGraphicsAllocation graphicsAllocation(0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0u, 0u, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount);
@@ -508,30 +581,6 @@ HWTEST_F(GraphicsAllocationTests, givenGraphicsAllocationAllocTaskCountLowerThan
     EXPECT_EQ(graphicsAllocation.getHostPtrTaskCountAssignment(), 0u);
 }
 
-TEST(GraphicsAllocationTest, givenGraphicsAllocationsWithFragmentsWhenCallingForUpateFenceThenAllResidencyDataHasUpdatedValue) {
-    MockGraphicsAllocation graphicsAllocation;
-    graphicsAllocation.fragmentsStorage.fragmentCount = 3;
-
-    auto residencyData1 = std::make_unique<ResidencyData>(3);
-    auto residencyData2 = std::make_unique<ResidencyData>(3);
-    auto residencyData3 = std::make_unique<ResidencyData>(3);
-
-    graphicsAllocation.fragmentsStorage.fragmentStorageData[0].residency = residencyData1.get();
-    graphicsAllocation.fragmentsStorage.fragmentStorageData[1].residency = residencyData2.get();
-    graphicsAllocation.fragmentsStorage.fragmentStorageData[2].residency = residencyData3.get();
-
-    uint64_t newFenceValue = 0x54321;
-    auto contextId = 0u;
-
-    graphicsAllocation.updateCompletionDataForAllocationAndFragments(newFenceValue, contextId);
-
-    EXPECT_EQ(graphicsAllocation.getResidencyData().getFenceValueForContextId(contextId), newFenceValue);
-
-    for (uint32_t allocationId = 0; allocationId < graphicsAllocation.fragmentsStorage.fragmentCount; allocationId++) {
-        auto residencyData = graphicsAllocation.fragmentsStorage.fragmentStorageData[allocationId].residency;
-        EXPECT_EQ(residencyData->getFenceValueForContextId(contextId), newFenceValue);
-    }
-}
 TEST(GraphicsAllocationTest, givenGraphicsAllocationsWhenHasAllocationReadOnlyTypeCalledThenFalseReturned) {
     MockGraphicsAllocation graphicsAllocation;
     graphicsAllocation.hasAllocationReadOnlyTypeCallBase = true;

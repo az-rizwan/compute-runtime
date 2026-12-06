@@ -36,6 +36,7 @@ struct MutableAppendLaunchKernelWithParams {
 struct MutableAppendEvents {
     CommandToPatchInCmdList signalCmd = {PatchSignalEventPostSyncPipeControl{}};
     CommandToPatchContainer *mutableCmdPatchlistContainer = nullptr;
+    CommandList *copyOffloadSubCmdList = nullptr;
 
     bool waitEvents = false;
     bool signalEvent = false;
@@ -48,7 +49,6 @@ struct MutableAppendEvents {
     bool inOrderIncrementEvent = false;
     bool omitWaitEventResidency = false;
     bool apiRequestGraphExternal = false;
-    bool copyOffloadActive = false;
 };
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -150,7 +150,7 @@ struct MutableCommandListCoreFamily : public MutableCommandListImp, public Comma
     MutableComputeWalker *getCommandWalker(CommandBufferOffset offsetToWalkerCommand, uint16_t indirectOffset, uint16_t scratchOffset) override;
     uint32_t getInlineDataSize() const;
 
-    void switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, Event *newEvent, bool apiRequiredExternalGraphEvent) override;
+    void switchCounterBasedEvents(uint64_t inOrderExecBaseSignalValue, uint32_t inOrderAllocationOffset, uint32_t inOrderHostCounterSlot, Event *newEvent, bool apiRequiredExternalGraphEvent) override;
     bool isCbEventBoundToCmdList(Event *event) const override {
         return CommandListCoreFamily<gfxCoreFamily>::isCbEventBoundToCmdList(event);
     }
@@ -191,6 +191,7 @@ struct MutableCommandListCoreFamily : public MutableCommandListImp, public Comma
                                                           const ze_group_count_t &threadGroupDimensions,
                                                           Event *event,
                                                           MutableAppendLaunchKernelWithParams &parentMutableAppendLaunchParams);
+    ze_result_t validateKernelGroupLaunchParams(Kernel *kernel, const ze_group_count_t &threadGroupDimensions);
     void storeWaitEventsVariables(uint32_t numWaitEvents,
                                   ze_event_handle_t *phWaitEvents,
                                   MutableAppendEvents &mutableEventParams);
@@ -209,8 +210,8 @@ struct MutableCommandListCoreFamily : public MutableCommandListImp, public Comma
     void updateKernelMemoryPrefetch(const Kernel &kernel, const NEO::GraphicsAllocation *iohAllocation, const PatchPrefetchKernelMemory &cmdToPatch, uint64_t cmdId) override;
     uint32_t getIohSizeForPrefetch(const Kernel &kernel, uint32_t reserveExtraSpace) const override;
     MutableKernelGroup *getKernelGroupForPrefetch(uint64_t cmdId) const;
-    size_t ensureCmdBufferSpaceForPrefetch() override;
-    void ensureCopyOffloadSubCmdList() override;
+    size_t ensureCmdBufferSpaceForPrefetch(const NEO::GraphicsAllocation &iohAllocation, size_t iohOffset) override;
+    void ensureCopyOffloadSubCmdList(size_t queueIndex) override;
 };
 } // namespace MCL
 } // namespace L0

@@ -11,7 +11,7 @@
 #include "shared/source/helpers/surface_format_info.h"
 
 #include "level_zero/core/source/image/image.h"
-#include "level_zero/core/source/image/image_allocation_cache.h"
+#include "level_zero/core/source/image/image_allocation_cache_types.h"
 
 #include <initializer_list>
 #include <memory>
@@ -37,6 +37,7 @@ struct ImageImp : public Image, NEO::NonCopyableAndNonMovableClass {
     ~ImageImp() override;
 
     NEO::GraphicsAllocation *getAllocation() override { return allocation; }
+    Device *getDevice() const override { return device; }
     NEO::GraphicsAllocation *getImplicitArgsAllocation() override { return implicitArgsAllocation; }
     const NEO::ImageInfo &getImageInfo() override { return imgInfo; }
     ze_image_desc_t getImageDesc() override {

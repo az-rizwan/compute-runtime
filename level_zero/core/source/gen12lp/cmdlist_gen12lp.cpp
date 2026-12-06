@@ -139,7 +139,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
 
     kernel->patchGlobalOffset();
 
-    this->allocateOrReuseKernelPrivateMemoryIfNeeded(kernel, kernelDescriptor.kernelAttributes.perHwThreadPrivateMemorySize);
+    auto result = this->allocateOrReuseKernelPrivateMemoryIfNeeded(kernel, kernelDescriptor.kernelAttributes.perHwThreadPrivateMemorySize);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
 
     if (!launchParams.isIndirect) {
         kernel->setGroupCount(threadGroupDimensions.groupCountX,
@@ -201,7 +204,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
             kernel->getKernelDescriptor().kernelMetadata.kernelName.c_str(), 0u);
     }
 
-    std::list<void *> additionalCommands;
     const auto pauseOnEnqueue = NEO::PauseOnGpuProperties::selectPauseSpace(NEO::debugManager.flags.PauseOnEnqueue.get(), neoDevice->debugExecutionCounter.load(), !this->isImmediateType());
 
     updateStreamProperties(*kernel, launchParams.isCooperative, threadGroupDimensions, launchParams.isIndirect);
@@ -218,7 +220,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
         .cpuPayloadBuffer = nullptr,
         .outImplicitArgsPtr = nullptr,
         .outImplicitArgsGpuVa = 0,
-        .additionalCommands = &additionalCommands,
         .extendedArgs = nullptr,
         .postSyncArgs = {
             .eventPacketSize = 0,
@@ -233,7 +234,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
             .tsNode = nullptr,
             .dcFlushEnable = this->dcFlushSupport,
             .interruptEvent = false,
-            .isCounterBasedEvent = false,
             .isFlushL3ForExternalAllocationRequired = false,
             .isFlushL3ForHostUsmRequired = false,
             .isHostScopeSignalEvent = false,
@@ -305,7 +305,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
     }
 
     if (pauseOnEnqueue.beforeWorkload || pauseOnEnqueue.afterWorkload) [[unlikely]] {
-        programPauseOnEnqueueCommands(additionalCommands, pauseOnEnqueue);
+        programPauseOnEnqueueCommands(dispatchKernelArgs.outPauseBeforeWorkloadPtr, dispatchKernelArgs.outPauseAfterWorkloadPtr);
     }
 
     if (event != nullptr && kernel->getPrintfBufferAllocation() != nullptr) {

@@ -14,7 +14,10 @@
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
 #include "shared/test/common/fixtures/device_fixture.h"
+#include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/helpers/resource_mocs_query_environment.h"
 #include "shared/test/common/mocks/mock_device.h"
+#include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/unit_test/helpers/state_base_address_tests.h"
 
@@ -28,12 +31,11 @@ using XeHPAndLaterHardwareCommandsTest = testing::Test;
 
 HWTEST2_F(XeHPAndLaterHardwareCommandsTest, GivenXeHPAndLaterPlatformWhenSetCoherencyTypeIsCalledThenOnlyEncodingSupportedIsSingleGpuCoherent, IsXeCore) {
     using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
-    using COHERENCY_TYPE = typename RENDER_SURFACE_STATE::COHERENCY_TYPE;
 
     RENDER_SURFACE_STATE surfaceState = FamilyType::cmdInitRenderSurfaceState;
-    for (COHERENCY_TYPE coherencyType : {RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT, RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT}) {
-        EncodeSurfaceState<FamilyType>::setCoherencyType(&surfaceState, coherencyType);
-        EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT, surfaceState.getCoherencyType());
+    for (bool cpuCoherent : {true, false}) {
+        EncodeSurfaceState<FamilyType>::setCoherencyType(&surfaceState, cpuCoherent);
+        EXPECT_EQ(RENDER_SURFACE_STATE::COHERENCY_TYPE_SINGLE_GPU_COHERENT, surfaceState.getCoherencyType());
     }
 }
 
@@ -184,7 +186,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, XeHPAndLaterCommandEncoderTest, givenOffsetAndValue
     itor++;
     ASSERT_NE(commands.end(), itor);
     auto cmdMath = genCmdCast<MI_MATH *>(*itor);
-    EXPECT_EQ(3u, cmdMath->DW0.BitField.DwordLength);
+    EXPECT_EQ(3u, cmdMath->getDwordLength());
 
     // store R15 to address
     itor++;
@@ -196,33 +198,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, XeHPAndLaterCommandEncoderTest, givenOffsetAndValue
     EXPECT_TRUE(cmdMem->getWorkloadPartitionIdOffsetEnable());
 }
 
-struct CompressionParamsSupportedMatcher {
-    template <PRODUCT_FAMILY productFamily>
-    static constexpr bool isMatched() {
-        if constexpr (HwMapper<productFamily>::GfxProduct::supportsCmdSet(IGFX_XE_HP_CORE)) {
-            return TestTraits<NEO::ToGfxCoreFamily<productFamily>::get()>::surfaceStateCompressionParamsSupported;
-        }
-        return false;
-    }
-};
-
 using XeHpAndLaterSbaTest = SbaTest;
-
-HWTEST2_F(XeHpAndLaterSbaTest, givenMemoryCompressionEnabledWhenAppendingSbaThenEnableStatelessCompressionForAllStatelessAccesses, CompressionParamsSupportedMatcher) {
-    for (auto memoryCompressionState : {MemoryCompressionState::notApplicable, MemoryCompressionState::disabled, MemoryCompressionState::enabled}) {
-        auto sbaCmd = FamilyType::cmdInitStateBaseAddress;
-        StateBaseAddressHelperArgs<FamilyType> args = createSbaHelperArgs<FamilyType>(&sbaCmd, pDevice->getRootDeviceEnvironment().getGmmHelper(), &ssh, nullptr, nullptr);
-        args.setGeneralStateBaseAddress = true;
-        args.memoryCompressionState = memoryCompressionState;
-
-        StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
-        if (memoryCompressionState == MemoryCompressionState::enabled) {
-            EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_ENABLED, sbaCmd.getEnableMemoryCompressionForAllStatelessAccesses());
-        } else {
-            EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::ENABLE_MEMORY_COMPRESSION_FOR_ALL_STATELESS_ACCESSES_DISABLED, sbaCmd.getEnableMemoryCompressionForAllStatelessAccesses());
-        }
-    }
-}
 
 HWCMDTEST_F(IGFX_XE_HP_CORE, XeHpAndLaterSbaTest, givenNonZeroInternalHeapBaseAddressWhenSettingIsDisabledThenExpectCommandValueZero) {
     if constexpr (FamilyType::isHeaplessRequired()) {
@@ -353,4 +329,48 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, XeHPAndLaterCommandEncoderTest, givenEncodeDataInMe
         EncodeDataMemory<FamilyType>::programFrontEndState(memoryPtr, dstGpuAddress, rootDeviceEnvironment, 0x0, scratchAddress, maxFrontEndThreads, properties);
         EXPECT_EQ(ptrOffset(baseMemoryPtr, offset), memoryPtr);
     }
+}
+
+HWTEST2_F(XeHPAndLaterHardwareCommandsTest, givenConstantSurfaceAllocationWhenGettingBufferMocsForCachePolicyThenL1EnabledMocsIsReturned, IsAtLeastXeCore) {
+    ResourceMocsQueryEnvironment mocsQueryEnvironment;
+    auto gmmHelper = mocsQueryEnvironment.getGmmHelper();
+    ASSERT_NE(gmmHelper->getL1EnabledMOCS(), gmmHelper->getUncachedMOCS());
+
+    MockGraphicsAllocation allocation;
+    allocation.setAllocationType(AllocationType::constantSurface);
+
+    EncodeSurfaceStateArgs args;
+    args.gmmHelper = gmmHelper;
+    args.allocation = &allocation;
+
+    EXPECT_EQ(gmmHelper->getL1EnabledMOCS(), EncodeSurfaceState<FamilyType>::getBufferMocsForCachePolicy(args, gmmHelper->getUncachedMOCS()));
+}
+
+HWTEST2_F(XeHPAndLaterHardwareCommandsTest, givenL3EnabledMocsWhenGettingBufferMocsForCachePolicyThenL1EnabledMocsIsReturnedUnlessL1CachingIsDisabled, IsAtLeastXeCore) {
+    DebugManagerStateRestore restorer;
+    ResourceMocsQueryEnvironment mocsQueryEnvironment;
+    auto gmmHelper = mocsQueryEnvironment.getGmmHelper();
+    ASSERT_NE(gmmHelper->getL1EnabledMOCS(), gmmHelper->getL3EnabledMOCS());
+
+    EncodeSurfaceStateArgs args;
+    args.gmmHelper = gmmHelper;
+
+    EXPECT_EQ(gmmHelper->getL1EnabledMOCS(), EncodeSurfaceState<FamilyType>::getBufferMocsForCachePolicy(args, gmmHelper->getL3EnabledMOCS()));
+
+    debugManager.flags.ForceL1Caching.set(0);
+    EXPECT_EQ(gmmHelper->getL3EnabledMOCS(), EncodeSurfaceState<FamilyType>::getBufferMocsForCachePolicy(args, gmmHelper->getL3EnabledMOCS()));
+}
+
+HWTEST2_F(XeHPAndLaterHardwareCommandsTest, givenNonL3MocsAndNonConstantSurfaceAllocationWhenGettingBufferMocsForCachePolicyThenMocsIsNotChanged, IsAtLeastXeCore) {
+    ResourceMocsQueryEnvironment mocsQueryEnvironment;
+    auto gmmHelper = mocsQueryEnvironment.getGmmHelper();
+
+    MockGraphicsAllocation allocation;
+    allocation.setAllocationType(AllocationType::buffer);
+
+    EncodeSurfaceStateArgs args;
+    args.gmmHelper = gmmHelper;
+    args.allocation = &allocation;
+
+    EXPECT_EQ(gmmHelper->getUncachedMOCS(), EncodeSurfaceState<FamilyType>::getBufferMocsForCachePolicy(args, gmmHelper->getUncachedMOCS()));
 }

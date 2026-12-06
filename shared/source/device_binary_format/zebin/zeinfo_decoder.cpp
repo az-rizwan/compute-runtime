@@ -14,6 +14,7 @@
 #include "shared/source/device_binary_format/zebin/zeinfo_enum_lookup.h"
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/basic_math.h"
+#include "shared/source/helpers/product_config_helper.h"
 #include "shared/source/kernel/kernel_arg_descriptor.h"
 #include "shared/source/kernel/kernel_descriptor.h"
 #include "shared/source/program/kernel_info.h"
@@ -79,7 +80,7 @@ DecodeError extractZeInfoSections(const Yaml::YamlParser &parser, ZeInfoSections
             outZeInfoSections.requiredLibs.push_back(&globalScopeNd);
         } else if (Tags::l1CachePolicy == key) {
             outZeInfoSections.l1CachePolicy.push_back(&globalScopeNd);
-        } else if (Tags::kernelMiscInfo == key) {
+        } else if ((Tags::kernelMiscInfo == key) || (Tags::igcaTarget == key)) {
             // correct case but nothing to be done
         } else {
             std::ostringstream entryStream;
@@ -355,7 +356,7 @@ DecodeError readKernelMiscArgumentInfos(const NEO::Yaml::YamlParser &parser, con
 }
 
 void populateKernelMiscInfo(KernelDescriptor &dst, KernelMiscArgInfos &kernelMiscArgInfosVec, std::string &outErrReason, std::string &outWarning) {
-    auto populateIfNotEmpty = [](std::string &src, std::string &dst, ConstStringRef context, std::string &warnings) {
+    auto populateIfNotEmpty = [](std::string &&src, std::string &dst, ConstStringRef context, std::string &warnings) {
         if (false == src.empty()) {
             dst = std::move(src);
         } else {
@@ -366,11 +367,11 @@ void populateKernelMiscInfo(KernelDescriptor &dst, KernelMiscArgInfos &kernelMis
     dst.explicitArgsExtendedMetadata.resize(kernelMiscArgInfosVec.size());
     for (auto &srcMetadata : kernelMiscArgInfosVec) {
         ArgTypeMetadataExtended dstMetadata;
-        populateIfNotEmpty(srcMetadata.argName, dstMetadata.argName, Tags::KernelMiscInfo::ArgsInfo::name, outWarning);
-        populateIfNotEmpty(srcMetadata.accessQualifier, dstMetadata.accessQualifier, Tags::KernelMiscInfo::ArgsInfo::accessQualifier, outWarning);
-        populateIfNotEmpty(srcMetadata.addressQualifier, dstMetadata.addressQualifier, Tags::KernelMiscInfo::ArgsInfo::addressQualifier, outWarning);
-        populateIfNotEmpty(srcMetadata.typeName, dstMetadata.type, Tags::KernelMiscInfo::ArgsInfo::typeName, outWarning);
-        populateIfNotEmpty(srcMetadata.typeQualifiers, dstMetadata.typeQualifiers, Tags::KernelMiscInfo::ArgsInfo::typeQualifiers, outWarning);
+        populateIfNotEmpty(std::move(srcMetadata.argName), dstMetadata.argName, Tags::KernelMiscInfo::ArgsInfo::name, outWarning);
+        populateIfNotEmpty(std::move(srcMetadata.accessQualifier), dstMetadata.accessQualifier, Tags::KernelMiscInfo::ArgsInfo::accessQualifier, outWarning);
+        populateIfNotEmpty(std::move(srcMetadata.addressQualifier), dstMetadata.addressQualifier, Tags::KernelMiscInfo::ArgsInfo::addressQualifier, outWarning);
+        populateIfNotEmpty(std::move(srcMetadata.typeName), dstMetadata.type, Tags::KernelMiscInfo::ArgsInfo::typeName, outWarning);
+        populateIfNotEmpty(std::move(srcMetadata.typeQualifiers), dstMetadata.typeQualifiers, Tags::KernelMiscInfo::ArgsInfo::typeQualifiers, outWarning);
 
         ArgTypeTraits dstTypeTraits = {};
         dstTypeTraits.accessQualifier = KernelArgMetadata::parseAccessQualifier(dstMetadata.accessQualifier);
@@ -659,6 +660,8 @@ DecodeError readZeInfoExecutionEnvironment(const Yaml::YamlParser &parser, const
         auto key = parser.readKey(execEnvMetadataNd);
         if (Tags::Kernel::ExecutionEnv::barrierCount == key) {
             validExecEnv &= readZeInfoValueChecked(parser, execEnvMetadataNd, outExecEnv.barrierCount, context, outErrReason);
+        } else if (Tags::Kernel::ExecutionEnv::crossThreadLoadSize == key) {
+            validExecEnv &= readZeInfoValueChecked(parser, execEnvMetadataNd, outExecEnv.crossThreadLoadSize, context, outErrReason);
         } else if (Tags::Kernel::ExecutionEnv::disableMidThreadPreemption == key) {
             validExecEnv &= readZeInfoValueChecked(parser, execEnvMetadataNd, outExecEnv.disableMidThreadPreemption, context, outErrReason);
         } else if (Tags::Kernel::ExecutionEnv::euThreadCount == key) {
@@ -1903,6 +1906,24 @@ Types::L1CachePolicy::L1CachePolicy decodeZeInfoL1CachePolicyValue(ConstStringRe
         }
     }
     return l1CachePolicy;
+}
+
+std::string decodeZeInfoIgcaTargetValue(ConstStringRef zeInfo) {
+    std::string errReason, warning;
+    Yaml::YamlParser yamlParser;
+    if ((false == yamlParser.parse(zeInfo, errReason, warning)) || yamlParser.empty()) {
+        return {};
+    }
+    for (const auto &globalScopeNd : yamlParser.createChildrenRange(*yamlParser.getRoot())) {
+        if (Tags::igcaTarget == yamlParser.readKey(globalScopeNd)) {
+            const auto igcaTarget = yamlParser.readValueNoQuotes(globalScopeNd);
+            if (0u == ProductConfigHelper::parseIgcaTarget(std::string_view(igcaTarget.data(), igcaTarget.size())).target) {
+                return {};
+            }
+            return igcaTarget.str();
+        }
+    }
+    return {};
 }
 
 } // namespace NEO::Zebin::ZeInfo

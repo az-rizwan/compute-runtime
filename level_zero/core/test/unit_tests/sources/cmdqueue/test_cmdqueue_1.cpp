@@ -7,6 +7,7 @@
 
 #include "shared/source/command_stream/scratch_space_controller.h"
 #include "shared/source/helpers/compiler_product_helper.h"
+#include "shared/source/helpers/engine_node_helper.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/state_base_address.h"
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
@@ -87,8 +88,8 @@ TEST_F(CommandQueueCreate, whenSynchronizeByPollingTaskCountThenCallsPrintOutput
                                                           false,
                                                           returnValue));
 
-    std::shared_ptr<Mock<KernelImp>> kernel1{new Mock<KernelImp>{}};
-    std::shared_ptr<Mock<KernelImp>> kernel2{new Mock<KernelImp>{}};
+    auto kernel1 = std::make_shared<Mock<KernelImp>>(device->getNEODevice()->getGmmHelper());
+    auto kernel2 = std::make_shared<Mock<KernelImp>>(device->getNEODevice()->getGmmHelper());
 
     commandQueue->printfKernelContainer.push_back(std::weak_ptr<Kernel>{kernel1});
     commandQueue->printfKernelContainer.push_back(std::weak_ptr<Kernel>{kernel2});
@@ -113,7 +114,7 @@ HWTEST_F(CommandQueueCreate, givenPrintfKernelAndDetectedHangWhenSynchronizingBy
                                                           false,
                                                           returnValue));
 
-    std::shared_ptr<Mock<KernelImp>> kernel{new Mock<KernelImp>{}};
+    auto kernel = std::make_shared<Mock<KernelImp>>(device->getNEODevice()->getGmmHelper());
     TaskCountType currentTaskCount = 33u;
     auto &csr = neoDevice->getUltCommandStreamReceiver<FamilyType>();
     csr.callBaseWaitForCompletionWithTimeout = false;
@@ -145,7 +146,7 @@ HWTEST_F(CommandQueueCreate, givenPrintfKernelAndDetectedHangWhenSynchronizingTh
                                                           false,
                                                           returnValue));
 
-    std::shared_ptr<Mock<KernelImp>> kernel{new Mock<KernelImp>{}};
+    auto kernel = std::make_shared<Mock<KernelImp>>(device->getNEODevice()->getGmmHelper());
     TaskCountType currentTaskCount = 33u;
     auto &csr = neoDevice->getUltCommandStreamReceiver<FamilyType>();
     csr.latestWaitForCompletionWithTimeoutTaskCount = currentTaskCount;
@@ -173,7 +174,7 @@ HWTEST_F(CommandQueueCreate, whenSynchronizedThenPollForAubCompletion) {
                                                           returnValue));
 
     auto &csr = neoDevice->getUltCommandStreamReceiver<FamilyType>();
-    auto numPolls = csr.pollForAubCompletionCalled;
+    auto numPolls = csr.pollForAubCompletionCalled.load();
     EXPECT_EQ(ZE_RESULT_SUCCESS, commandQueue->synchronize(std::numeric_limits<uint64_t>::max()));
     EXPECT_EQ(numPolls + 1, csr.pollForAubCompletionCalled);
 
@@ -346,7 +347,7 @@ HWTEST_F(CommandQueueCreate, given100CmdListsWhenExecutingThenCommandStreamIsNot
     ASSERT_NE(nullptr, commandQueue);
 
     Mock<Module> module(device, nullptr, ModuleType::user);
-    Mock<KernelImp> kernel;
+    Mock<KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = &module;
     kernel.immutableData.device = device;
 
@@ -390,7 +391,7 @@ HWTEST_F(CommandQueueCreate, givenOutOfHostMemoryErrorFromSubmitBatchBufferWhenE
     commandQueue->submitBatchBufferReturnValue = NEO::SubmissionStatus::outOfHostMemory;
 
     Mock<Module> module(device, nullptr, ModuleType::user);
-    Mock<KernelImp> kernel;
+    Mock<KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = &module;
     kernel.immutableData.device = device;
 
@@ -417,7 +418,7 @@ HWTEST_F(CommandQueueCreate, givenGpuHangInReservingLinearStreamWhenExecutingCom
     commandQueue->reserveLinearStreamSizeReturnValue = NEO::WaitStatus::gpuHang;
 
     Mock<Module> module(device, nullptr, ModuleType::user);
-    Mock<KernelImp> kernel;
+    Mock<KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = &module;
     kernel.immutableData.device = device;
 
@@ -877,7 +878,7 @@ TEST_F(DeviceCreateCommandQueueTest, givenLowPriorityDescWhenCreateCommandQueueI
     EXPECT_NE(commandQueue, nullptr);
     EXPECT_TRUE(commandQueue->getCsr()->getOsContext().isLowPriority());
     NEO::CommandStreamReceiver *csr = nullptr;
-    device->getCsrForLowPriority(&csr, false);
+    device->getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS);
     EXPECT_EQ(commandQueue->getCsr(), csr);
     commandQueue->destroy();
 }
@@ -901,16 +902,14 @@ TEST_F(DeviceCreateCommandQueueTest, givenCopyOrdinalWhenCreateCommandQueueWithL
 
     engineGroups.push_back(NEO::EngineGroupT{});
     engineGroups.back().engineGroupType = EngineGroupType::compute;
-    engineGroups.back().engines.resize(1);
-    engineGroups.back().engines[0].commandStreamReceiver = computeCsr.get();
     EngineControl computeEngine{computeCsr.get(), computeOsContext};
+    engineGroups.back().engines.push_back(computeEngine);
     allEngines.push_back(computeEngine);
 
     engineGroups.push_back(NEO::EngineGroupT{});
     engineGroups.back().engineGroupType = EngineGroupType::copy;
-    engineGroups.back().engines.resize(1);
-    engineGroups.back().engines[0].commandStreamReceiver = copyCsr.get();
     EngineControl copyEngine{copyCsr.get(), copyOsContext};
+    engineGroups.back().engines.push_back(copyEngine);
     allEngines.push_back(copyEngine);
 
     uint32_t count = 0u;
@@ -955,6 +954,7 @@ TEST_F(DeviceCreateCommandQueueTest, givenCopyOrdinalWhenCreateCommandQueueWithL
 struct DeferredContextCreationDeviceCreateCommandQueueTest : DeviceCreateCommandQueueTest {
     void SetUp() override {
         debugManager.flags.DeferOsContextInitialization.set(1);
+        debugManager.flags.ContextGroupSize.set(0);
         DeviceCreateCommandQueueTest::SetUp();
     }
 
@@ -963,7 +963,7 @@ struct DeferredContextCreationDeviceCreateCommandQueueTest : DeviceCreateCommand
 
 TEST_F(DeferredContextCreationDeviceCreateCommandQueueTest, givenLowPriorityEngineNotInitializedWhenCreateLowPriorityCommandQueueIsCalledThenEngineIsInitialized) {
     NEO::CommandStreamReceiver *lowPriorityCsr = nullptr;
-    device->getCsrForLowPriority(&lowPriorityCsr, false);
+    device->getCsrForLowPriority(&lowPriorityCsr, aub_stream::ENGINE_CCS);
     ASSERT_FALSE(lowPriorityCsr->getOsContext().isInitialized());
 
     ze_command_queue_desc_t desc{};
@@ -995,7 +995,7 @@ TEST_F(DeviceCreateCommandQueueTest, givenLowPriorityDescWhenCreateImmediateComm
     EXPECT_NE(commandList, nullptr);
     EXPECT_TRUE(commandList->getCsr(false)->getOsContext().isLowPriority());
     NEO::CommandStreamReceiver *csr = nullptr;
-    device->getCsrForLowPriority(&csr, false);
+    device->getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS);
     EXPECT_EQ(commandList->getCsr(false), csr);
     commandList->destroy();
 }
@@ -1075,14 +1075,16 @@ TEST_F(DeviceCreateCommandQueueTest, givenLowPriorityDescAndWithoutLowPriorityCs
     EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->createCommandQueue(&desc, &commandQueueHandle));
 }
 
+template <int32_t contextGroupSize>
 struct MultiDeviceCreateCommandQueueFixture : MultiDeviceFixture {
     void setUp() {
         debugManager.flags.EnableImplicitScaling.set(false);
+        debugManager.flags.ContextGroupSize.set(contextGroupSize);
         MultiDeviceFixture::setUp();
     }
 };
 
-using MultiDeviceCreateCommandQueueTest = Test<MultiDeviceCreateCommandQueueFixture>;
+using MultiDeviceCreateCommandQueueTest = Test<MultiDeviceCreateCommandQueueFixture<0>>;
 
 TEST_F(MultiDeviceCreateCommandQueueTest, givenLowPriorityDescWhenCreateCommandQueueIsCalledThenLowPriorityCsrIsAssigned) {
     auto device = driverHandle->devices[0];
@@ -1100,9 +1102,110 @@ TEST_F(MultiDeviceCreateCommandQueueTest, givenLowPriorityDescWhenCreateCommandQ
     EXPECT_NE(commandQueue, nullptr);
     EXPECT_TRUE(commandQueue->getCsr()->getOsContext().isLowPriority());
     NEO::CommandStreamReceiver *csr = nullptr;
-    device->getCsrForLowPriority(&csr, false);
+    device->getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS);
     EXPECT_EQ(commandQueue->getCsr(), csr);
     commandQueue->destroy();
+}
+
+using MultiDeviceWithContextGroupCreateCommandQueueTest = Test<MultiDeviceCreateCommandQueueFixture<8>>;
+
+TEST_F(MultiDeviceWithContextGroupCreateCommandQueueTest, givenLowPriorityDescWhenCreateCommandQueueIsCalledThenSecondaryContextFromRootLowPriorityContextGroupIsAssigned) {
+    auto device = driverHandle->devices[0];
+    auto neoRootDevice = static_cast<NEO::MockDevice *>(device->getNEODevice());
+    auto defaultEngineType = neoRootDevice->getDefaultEngine().getEngineType();
+    if (!NEO::EngineHelpers::isCcs(defaultEngineType) || !neoRootDevice->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+
+    auto rootLowPriorityEngine = neoRootDevice->tryGetEngine(defaultEngineType, NEO::EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, rootLowPriorityEngine);
+    EXPECT_TRUE(rootLowPriorityEngine->osContext->isRootDevice());
+    EXPECT_TRUE(rootLowPriorityEngine->osContext->isPartOfContextGroup());
+    auto lowPrioritySecondaryEnginesIt = neoRootDevice->lowPrioritySecondaryEngines.find(defaultEngineType);
+    ASSERT_NE(neoRootDevice->lowPrioritySecondaryEngines.end(), lowPrioritySecondaryEnginesIt);
+
+    ze_command_queue_desc_t desc{};
+    desc.ordinal = 0u;
+    desc.index = 0u;
+    desc.priority = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW;
+
+    ze_command_queue_handle_t commandQueueHandle = {};
+
+    ze_result_t res = device->createCommandQueue(&desc, &commandQueueHandle);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, res);
+    auto commandQueue = L0::CommandQueue::fromHandle(commandQueueHandle);
+    ASSERT_NE(commandQueue, nullptr);
+    EXPECT_EQ(lowPrioritySecondaryEnginesIt->second.engines[0].commandStreamReceiver, commandQueue->getCsr());
+    EXPECT_TRUE(commandQueue->getCsr()->getOsContext().isLowPriority());
+    commandQueue->destroy();
+}
+
+struct MultiDeviceWithContextGroupAndCopyEnginesFixture : MultiDeviceCreateCommandQueueFixture<8> {
+    void setUp() {
+        defaultHwInfo->capabilityTable.blitterOperationsSupported = true;
+        defaultHwInfo->featureTable.ftrBcsInfo = 0b111;
+        MultiDeviceCreateCommandQueueFixture<8>::setUp();
+        rootDevice = driverHandle->devices[0];
+        activeSubDevice = static_cast<NEO::MockSubDevice *>(rootDevice->getNEODevice()->getSubDevice(0));
+        auto &engineGroups = activeSubDevice->getRegularEngineGroups();
+        for (uint32_t ordinal = 0; ordinal < static_cast<uint32_t>(engineGroups.size()); ordinal++) {
+            if (NEO::EngineHelper::isCopyOnlyEngineType(engineGroups[ordinal].engineGroupType)) {
+                copyOrdinal = ordinal;
+                copyEngineType = engineGroups[ordinal].engines[0].getEngineType();
+                copySecondaryContextsAvailable = rootDevice->getNEODevice()->areSecondaryEnginesAvailable() && activeSubDevice->secondaryEngines.contains(copyEngineType);
+                break;
+            }
+        }
+    }
+
+    bool isCsrOfSecondaryEngines(const std::unordered_map<aub_stream::EngineType, NEO::SecondaryContexts> &secondaryEngines, const NEO::CommandStreamReceiver *csr) const {
+        auto secondaryEnginesIt = secondaryEngines.find(csr->getOsContext().getEngineType());
+        if (secondaryEnginesIt == secondaryEngines.end()) {
+            return false;
+        }
+        auto &engines = secondaryEnginesIt->second.engines;
+        return std::any_of(engines.begin(), engines.end(), [csr](const auto &engine) { return engine.commandStreamReceiver == csr; });
+    }
+
+    VariableBackup<HardwareInfo> hwInfoBackup{defaultHwInfo.get()};
+    L0::Device *rootDevice = nullptr;
+    NEO::MockSubDevice *activeSubDevice = nullptr;
+    std::optional<uint32_t> copyOrdinal;
+    aub_stream::EngineType copyEngineType = aub_stream::EngineType::NUM_ENGINES;
+    bool copySecondaryContextsAvailable = false;
+};
+using MultiDeviceWithContextGroupAndCopyEnginesTest = Test<MultiDeviceWithContextGroupAndCopyEnginesFixture>;
+
+TEST_F(MultiDeviceWithContextGroupAndCopyEnginesTest, givenRootDeviceWithActiveSubDeviceWhenGettingCsrForCopyQueueThenSecondaryContextOfActiveSubDeviceIsAssigned) {
+    ASSERT_TRUE(copyOrdinal.has_value());
+    if (!copySecondaryContextsAvailable) {
+        GTEST_SKIP();
+    }
+
+    NEO::CommandStreamReceiver *csr = nullptr;
+    bool queueOwnershipTaken = false;
+    auto result = rootDevice->getCsrForOrdinalAndIndex(&csr, copyOrdinal.value(), 0u, ZE_COMMAND_QUEUE_PRIORITY_NORMAL, std::nullopt, 0u, &queueOwnershipTaken);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_TRUE(queueOwnershipTaken);
+    ASSERT_NE(nullptr, csr);
+    EXPECT_TRUE(isCsrOfSecondaryEngines(activeSubDevice->secondaryEngines, csr));
+}
+
+TEST_F(MultiDeviceWithContextGroupAndCopyEnginesTest, givenRootDeviceWithActiveSubDeviceWhenGettingCsrForLowPriorityCopyQueueThenSecondaryContextOfActiveSubDeviceLowPriorityContextGroupIsAssigned) {
+    ASSERT_TRUE(copyOrdinal.has_value());
+    NEO::CommandStreamReceiver *lowPriorityCopyCsr = nullptr;
+    if (!copySecondaryContextsAvailable || rootDevice->getCsrForLowPriority(&lowPriorityCopyCsr, copyEngineType) != ZE_RESULT_SUCCESS || !lowPriorityCopyCsr->getOsContext().isPartOfContextGroup()) {
+        GTEST_SKIP();
+    }
+
+    NEO::CommandStreamReceiver *csr = nullptr;
+    bool queueOwnershipTaken = false;
+    auto result = rootDevice->getCsrForOrdinalAndIndex(&csr, copyOrdinal.value(), 0u, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_TRUE(queueOwnershipTaken);
+    ASSERT_NE(nullptr, csr);
+    EXPECT_TRUE(csr->getOsContext().isLowPriority());
+    EXPECT_TRUE(isCsrOfSecondaryEngines(activeSubDevice->lowPrioritySecondaryEngines, csr));
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>

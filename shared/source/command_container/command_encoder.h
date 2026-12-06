@@ -21,7 +21,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <list>
 #include <optional>
 
 namespace NEO {
@@ -116,7 +115,8 @@ struct EncodeDispatchKernelArgs {
     uint64_t outImplicitArgsGpuVa = 0;
     void *outCrossThreadDataPtr = nullptr;
     uint64_t outCrossThreadDataGpuVa = 0;
-    std::list<void *> *additionalCommands = nullptr;
+    void *outPauseBeforeWorkloadPtr = nullptr;
+    void *outPauseAfterWorkloadPtr = nullptr;
     EncodeKernelArgsExt *extendedArgs = nullptr;
     NEO::EncodePostSyncArgs postSyncArgs{};
     PauseOnGpuProperties::PauseSelection pauseOnEnqueue{};
@@ -136,8 +136,6 @@ struct EncodeDispatchKernelArgs {
     bool isHeaplessModeEnabled = false;
     bool immediateScratchAddressPatching = false;
     bool makeCommandView = false;
-    bool isFlushL3AfterPostSyncForExternalAllocationRequired = false;
-    bool isFlushL3AfterPostSyncForHostUsmRequired = false;
     bool kernelUsesRayTracing = false;
     bool threadDataCacheHitOnPrefetch = false;
 };
@@ -285,7 +283,7 @@ struct EncodeDispatchKernel : public EncodeDispatchKernelBase<GfxFamily> {
     template <typename WalkerType, typename InterfaceDescriptorType>
     static void encodeThreadGroupDispatch(InterfaceDescriptorType &interfaceDescriptor, const Device &device, const HardwareInfo &hwInfo,
                                           const uint32_t *threadGroupDimensions, const uint32_t threadGroupCount, const uint32_t requiredThreadGroupDispatchSize,
-                                          const uint32_t grfCount, const uint32_t threadsPerThreadGroup, WalkerType &walkerCmd);
+                                          const uint32_t grfCount, const uint32_t threadsPerThreadGroup, const bool usesSlm, WalkerType &walkerCmd);
 
     template <typename WalkerType>
     static void adjustWalkOrder(WalkerType &walkerCmd, uint32_t requiredWorkGroupOrder, const HardwareInfo &hwInfo);
@@ -316,6 +314,7 @@ struct EncodeDispatchKernel : public EncodeDispatchKernelBase<GfxFamily> {
     static uint32_t computeSlmValues(const HardwareInfo &hwInfo, uint32_t slmSize, const ReleaseHelper &releaseHelper);
 
     static bool singleTileExecImplicitScalingRequired(bool cooperativeKernel);
+    static bool isDispatchAllWalkerCandidate(const RootDeviceEnvironment &rootDeviceEnvironment, uint32_t threadCount, uint32_t maxFrontEndThreads);
 
     template <typename WalkerType, typename InterfaceDescriptorType>
     static void overrideDefaultValues(WalkerType &walkerCmd, InterfaceDescriptorType &interfaceDescriptor);
@@ -323,16 +322,25 @@ struct EncodeDispatchKernel : public EncodeDispatchKernelBase<GfxFamily> {
     static void encodeWalkerPostSyncFields(WalkerType &walkerCmd, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeWalkerArgs &walkerArgs);
     template <typename WalkerType, typename InterfaceDescriptorType>
     static void encodeComputeDispatchAllWalker(WalkerType &walkerCmd, const InterfaceDescriptorType *idd, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeWalkerArgs &walkerArgs);
+    template <typename WalkerType, typename InterfaceDescriptorType>
+    static bool isComputeDispatchAllWalkerEnabled(const WalkerType &walkerCmd, const InterfaceDescriptorType *idd, const RootDeviceEnvironment &rootDeviceEnvironment, const EncodeWalkerArgs &walkerArgs);
 };
 
 template <typename GfxFamily>
 struct EncodeStates {
     using DefaultWalkerType = typename GfxFamily::DefaultWalkerType;
     using INTERFACE_DESCRIPTOR_DATA = typename DefaultWalkerType::InterfaceDescriptorType;
-    using SAMPLER_STATE = typename GfxFamily::SAMPLER_STATE;
-    using SAMPLER_BORDER_COLOR_STATE = typename GfxFamily::SAMPLER_BORDER_COLOR_STATE;
 
     static constexpr uint32_t alignIndirectStatePointer = MemoryConstants::cacheLineSize;
+    static constexpr uint32_t extendedIndirectStatePointerShift = 24;
+
+    static constexpr size_t getSamplerStateSize() {
+        if constexpr (requires { typename GfxFamily::SAMPLER_STATE; }) {
+            return sizeof(typename GfxFamily::SAMPLER_STATE);
+        } else {
+            return 0;
+        }
+    }
     static constexpr size_t alignInterfaceDescriptorData = MemoryConstants::cacheLineSize;
 
     static uint32_t copySamplerState(IndirectHeap *dsh,
@@ -343,7 +351,10 @@ struct EncodeStates {
                                      BindlessHeapsHelper *bindlessHeapHelper,
                                      const RootDeviceEnvironment &rootDeviceEnvironment);
 
-    static void adjustSamplerStateBorderColor(SAMPLER_STATE &samplerState, const SAMPLER_BORDER_COLOR_STATE &borderColorState);
+    static void adjustSamplerStateBorderColor(void *samplerState, const void *borderColorState);
+    static void setSamplerStateBorderColorOffset(void *samplerState, uint32_t borderColorOffset);
+    static uint32_t getSamplerStateBorderColorOffset(const void *samplerState);
+    static uint32_t getBindlessBorderColorOffset(const void *borderColor, uint32_t defaultBorderColorOffset, uint32_t alphaBorderColorOffset);
     static size_t getSshHeapSize();
     static void dshAlign(IndirectHeap *dsh);
 };
@@ -588,12 +599,12 @@ struct EncodeSemaphore {
 template <typename GfxFamily>
 struct EncodeAtomic {
     using MI_ATOMIC = typename GfxFamily::MI_ATOMIC;
-    using ATOMIC_OPCODES = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODES;
+    using ATOMIC_OPCODE = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename GfxFamily::MI_ATOMIC::DATA_SIZE;
 
     static void programMiAtomic(LinearStream &commandStream,
                                 uint64_t writeAddress,
-                                ATOMIC_OPCODES opcode,
+                                ATOMIC_OPCODE opcode,
                                 DATA_SIZE dataSize,
                                 uint32_t returnDataControl,
                                 uint32_t csStall,
@@ -602,14 +613,12 @@ struct EncodeAtomic {
 
     static void programMiAtomic(MI_ATOMIC *atomic,
                                 uint64_t writeAddress,
-                                ATOMIC_OPCODES opcode,
+                                ATOMIC_OPCODE opcode,
                                 DATA_SIZE dataSize,
                                 uint32_t returnDataControl,
                                 uint32_t csStall,
                                 uint64_t operand1Data,
                                 uint64_t operand2Data);
-
-    static void setMiAtomicAddress(MI_ATOMIC &atomic, uint64_t writeAddress);
 };
 
 template <typename GfxFamily>
@@ -688,6 +697,8 @@ template <typename GfxFamily>
 struct EncodeMemoryPrefetch {
     static void programMemoryPrefetch(LinearStream &commandStream, const GraphicsAllocation &graphicsAllocation, uint32_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment);
     static size_t getSizeForMemoryPrefetch(size_t size, const RootDeviceEnvironment &rootDeviceEnvironment);
+    static void programAdditionalMemoryPrefetch(LinearStream &commandStream, const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment);
+    static size_t getSizeForAdditionalMemoryPrefetch(const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment);
 };
 
 template <typename GfxFamily>

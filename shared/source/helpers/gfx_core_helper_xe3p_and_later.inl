@@ -62,7 +62,7 @@ uint32_t GfxCoreHelperHw<Family>::getContextGroupHpContextsCount(EngineGroupType
 
 template <>
 void GfxCoreHelperHw<Family>::adjustCopyEngineRegularContextCount(const size_t enginesCount, uint32_t &contextCount) const {
-    if (enginesCount == 2) {
+    if (enginesCount == 2 && dedicatedHpCopyEngineSupported) {
         contextCount = contextCount / 2;
     }
 }
@@ -70,7 +70,7 @@ void GfxCoreHelperHw<Family>::adjustCopyEngineRegularContextCount(const size_t e
 template <>
 void GfxCoreHelperHw<Family>::initializeDefaultHpCopyEngine(const HardwareInfo &hwInfo) {
     uint32_t hpIndex = 0;
-    if (debugManager.flags.SkipHpBcsInitialization.get()) {
+    if (!dedicatedHpCopyEngineSupported) {
         return;
     }
     if (areSecondaryContextsSupported()) {
@@ -102,12 +102,14 @@ uint32_t GfxCoreHelperHw<Family>::getInternalCopyEngineIndex(const HardwareInfo 
 
     constexpr uint32_t defaultInternalCopyEngineIndex = 3u;
     uint64_t supportedBcsBits = hwInfo.featureTable.ftrBcsInfo.to_ullong();
-    auto highestAvailableIndex = getMostSignificantSetBitIndex(supportedBcsBits);
 
-    if (areSecondaryContextsSupported() && (getDefaultHpCopyEngine(hwInfo) == EngineHelpers::getBcsEngineAtIdx(highestAvailableIndex))) {
-        highestAvailableIndex = getMostSignificantSetBitIndex(supportedBcsBits & ~(1 << highestAvailableIndex));
+    const auto hpCopyEngine = getDefaultHpCopyEngine(hwInfo);
+    if (hpCopyEngine != aub_stream::EngineType::NUM_ENGINES) {
+        supportedBcsBits &= ~(1ull << EngineHelpers::getBcsIndex(hpCopyEngine));
     }
-    return std::min(defaultInternalCopyEngineIndex, highestAvailableIndex);
+
+    const uint64_t internalCopyEngineCandidates = supportedBcsBits & maxNBitValue(defaultInternalCopyEngineIndex + 1);
+    return getMostSignificantSetBitIndex(internalCopyEngineCandidates != 0 ? internalCopyEngineCandidates : supportedBcsBits);
 }
 
 template <>
@@ -136,7 +138,15 @@ const EngineInstancesContainer GfxCoreHelperHw<Family>::getGpgpuEngineInstances(
         return !(internalEngineFromContextGroup && contextGroupEngineType);
     };
 
-    engines.push_back({defaultEngine, EngineUsage::lowPriority});
+    const bool lowPriorityEnginePerComputeEngine = areSecondaryContextsSupported() && hwInfo.featureTable.flags.ftrCCSNode && EngineHelpers::isCcs(defaultEngine);
+    if (lowPriorityEnginePerComputeEngine) {
+        for (uint32_t i = 0; i < numCcs; i++) {
+            auto engineType = static_cast<aub_stream::EngineType>(i + aub_stream::ENGINE_CCS);
+            engines.push_back({engineType, EngineUsage::lowPriority});
+        }
+    } else {
+        engines.push_back({defaultEngine, EngineUsage::lowPriority});
+    }
     if (isInternalEngineRequired(defaultEngine)) {
         engines.push_back({defaultEngine, EngineUsage::internal});
     }
@@ -146,18 +156,16 @@ const EngineInstancesContainer GfxCoreHelperHw<Family>::getGpgpuEngineInstances(
         engines.push_back({defaultEngine, EngineUsage::powerHint});
     }
 
-    bool lowPriorityBcsCreated = false;
     bool regularPriorityCreated = false;
     bool powerHintBcsCreated = false;
 
-    const auto pushDefaultCopyEngineInstances = [&engines, &lowPriorityBcsCreated, &powerHintBcsCreated, isPowerHintEngineSupported, &isInternalEngineRequired](aub_stream::EngineType defaultCopyEngineType, bool addLowPriorityEngine) {
+    const auto pushDefaultCopyEngineInstances = [&engines, &powerHintBcsCreated, isPowerHintEngineSupported, &isInternalEngineRequired](aub_stream::EngineType defaultCopyEngineType, bool addLowPriorityEngine) {
         engines.push_back({defaultCopyEngineType, EngineUsage::regular}); // Main copy engine
         if (isInternalEngineRequired(defaultCopyEngineType)) {
             engines.push_back({defaultCopyEngineType, EngineUsage::internal}); // Internal usage
         }
-        if (addLowPriorityEngine && !lowPriorityBcsCreated) {
+        if (addLowPriorityEngine) {
             engines.push_back({defaultCopyEngineType, EngineUsage::lowPriority});
-            lowPriorityBcsCreated = true;
         }
         if (isPowerHintEngineSupported && !powerHintBcsCreated) {
             engines.push_back({defaultCopyEngineType, EngineUsage::powerHint});
@@ -191,9 +199,8 @@ const EngineInstancesContainer GfxCoreHelperHw<Family>::getGpgpuEngineInstances(
                     engines.push_back({engineType, EngineUsage::regular});
                     regularPriorityCreated = true;
 
-                    if (areSecondaryContextsSupported() && !lowPriorityBcsCreated) {
+                    if (areSecondaryContextsSupported()) {
                         engines.push_back({engineType, EngineUsage::lowPriority});
-                        lowPriorityBcsCreated = true;
                     }
 
                     if (i == internalIndex && isInternalEngineRequired(engineType)) {
@@ -206,34 +213,6 @@ const EngineInstancesContainer GfxCoreHelperHw<Family>::getGpgpuEngineInstances(
 
     return engines;
 };
-
-template <>
-EngineGroupType GfxCoreHelperHw<Family>::getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const {
-    if (engineType == aub_stream::ENGINE_CCCS) {
-        return EngineGroupType::renderCompute;
-    }
-    if (engineType >= aub_stream::ENGINE_CCS && engineType < (aub_stream::ENGINE_CCS + hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled)) {
-        if (engineUsage == EngineUsage::cooperative) {
-            return EngineGroupType::cooperativeCompute;
-        }
-        return EngineGroupType::compute;
-    }
-    if (engineType == aub_stream::ENGINE_BCS) {
-        return EngineGroupType::copy;
-    }
-    if (engineType >= aub_stream::ENGINE_BCS1 && engineType < aub_stream::ENGINE_BCS1 + hwInfo.featureTable.ftrBcsInfo.size() - 1) {
-        return EngineGroupType::linkedCopy;
-    }
-    UNRECOVERABLE_IF(true);
-}
-
-template <>
-uint32_t GfxCoreHelperHw<Family>::getMocsIndex(const GmmHelper &gmmHelper, bool l3enabled, bool l1enabled) const {
-    if (l3enabled) {
-        return gmmHelper.getL3EnabledMOCS() >> 1;
-    }
-    return gmmHelper.getUncachedMOCS() >> 1;
-}
 
 template <>
 aub_stream::MMIOList GfxCoreHelperHw<Family>::getExtraMmioList(const HardwareInfo &hwInfo, const GmmHelper &gmmHelper) const {
@@ -347,7 +326,8 @@ void MemorySynchronizationCommands<Family>::setPipeControlExtraProperties(Family
     pipeControl.setCompressionControlSurfaceCcsFlush(args.compressionControlSurfaceCcsFlush);
     pipeControl.setWorkloadPartitionIdOffsetEnable(args.workloadPartitionOffset);
     pipeControl.setAmfsFlushEnable(args.amfsFlushEnable);
-    pipeControl.setDisableGoSyncWithWalkerPostSync(!args.isWalkerWithProfilingEnqueued);
+    pipeControl.setDisableGoSyncWithWalkerPostSync(args.isWalkerWithProfilingEnqueued ? Family::PIPE_CONTROL::DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_ENSURE_GO_WITH_WALKER_POST_SYNC
+                                                                                      : Family::PIPE_CONTROL::DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_IGNORE_GO_WITH_WALKER_POST_SYNC);
     setPipeControlRequiredFields(pipeControl, args);
 
     auto flushCachesMask = debugManager.flags.FlushAllCaches.get();
@@ -356,7 +336,7 @@ void MemorySynchronizationCommands<Family>::setPipeControlExtraProperties(Family
                                               FlushCachesBitmask::tlb;
     auto isCacheInvalidated = args.instructionCacheInvalidateEnable || args.stateCacheInvalidationEnable ||
                               args.textureCacheInvalidationEnable || args.constantCacheInvalidationEnable ||
-                              args.tlbInvalidation ||
+                              (args.tlbInvalidation && debugManager.flags.DrainAllQueuesOnTlbInvalidation.get() == 1) ||
                               (flushCachesMask & cacheInvalidationMask) != 0;
     if (debugManager.flags.DrainAllQueuesOnCacheInvalidation.get() == 0) {
         isCacheInvalidated = false;
@@ -396,6 +376,7 @@ void MemorySynchronizationCommands<Family>::addStateCacheFlush(LinearStream &com
     cmd.setRenderTargetCacheFlushEnable(true);
     cmd.setStateCacheInvalidationEnable(true);
     cmd.setTextureCacheInvalidationEnable(true);
+    cmd.setDcFlushEnable(getDcFlushEnable(true, rootDeviceEnvironment));
     cmd.setQueueDrainMode(QueueDrainMode::drainAllQueues);
 
     if (debugManager.flags.DrainAllQueuesOnCacheInvalidation.get() == 0) {
@@ -411,16 +392,6 @@ void MemorySynchronizationCommands<Family>::addStateCacheFlush(LinearStream &com
 
 template <>
 void MemorySynchronizationCommands<Family>::setBarrierWa(void *&commandsBuffer, uint64_t gpuAddress, const RootDeviceEnvironment &rootDeviceEnvironment, NEO::PostSyncMode postSyncMode) {
-}
-
-template <>
-void GfxCoreHelperHw<Family>::setL1CachePolicy(bool useL1Cache, typename Family::RENDER_SURFACE_STATE *surfaceState, const HardwareInfo *hwInfo) const {
-    if (useL1Cache) {
-        surfaceState->setL1CacheControlCachePolicy(Family::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB);
-        if (debugManager.flags.OverrideL1CacheControlInSurfaceStateForScratchSpace.get() != -1) {
-            surfaceState->setL1CacheControlCachePolicy(static_cast<typename Family::RENDER_SURFACE_STATE::L1_CACHE_CONTROL>(debugManager.flags.OverrideL1CacheControlInSurfaceStateForScratchSpace.get()));
-        }
-    }
 }
 
 template <>

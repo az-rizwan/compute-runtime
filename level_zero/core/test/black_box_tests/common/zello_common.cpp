@@ -590,7 +590,7 @@ void printDeviceProperties(const ze_device_properties_t &props) {
         for (uint32_t i = 0; i < ZE_MAX_UUID_SIZE; i++) {
             std::cout << std::hex << static_cast<uint32_t>(props.uuid.id[i]) << " ";
         }
-        std::cout << "\n";
+        std::cout << std::dec << "\n";
     } else {
         std::cout << "Device : \n"
                   << " * name : " << props.name << "\n"
@@ -680,22 +680,6 @@ void printCommandQueueGroupsProperties(ze_device_handle_t &device) {
                       << " * numQueues : " << queueProperties[i].numQueues << "\n";
         }
     }
-}
-
-const std::vector<const char *> &getResourcesSearchLocations() {
-    static std::vector<const char *> locations{
-        "test_files/spv_modules/",
-#if defined(OS_DATADIR)
-#define QTR(a) #a
-#define TOSTR(b) QTR(b)
-
-        TOSTR(OS_DATADIR),
-
-#undef QTR
-#undef TOSTR
-#endif
-    };
-    return locations;
 }
 
 void setEnvironmentVariable(const char *variableName, const char *variableValue) {
@@ -925,8 +909,8 @@ VisitApi &loadVisitApi(ze_driver_handle_t driver) {
     bool visitExtensionPresent = LevelZeroBlackBoxTests::checkExtensionIsPresent(driver, extensionVector);
 
     if (visitExtensionPresent) {
-        zeDriverGetExtensionFunctionAddress(driver, "zeGraphVisitExt", reinterpret_cast<void **>(&visitFunctions.graphVisit));
-        zeDriverGetExtensionFunctionAddress(driver, "zeCommandListVisitExt", reinterpret_cast<void **>(&visitFunctions.commandListVisit));
+        visitFunctions.graphVisit = zeGraphVisitExt;
+        visitFunctions.commandListVisit = zeCommandListVisitExt;
     }
     visitFunctions.loaded = true;
     return visitFunctions;

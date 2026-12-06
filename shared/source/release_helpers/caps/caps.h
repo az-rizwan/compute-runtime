@@ -41,6 +41,8 @@ struct Caps {
     bool adjustWalkOrderAvailable = false;
     bool auxSurfaceModeOverrideRequired = false;
     bool availableSemaphore64 = false;
+    bool bcsSplitAggregatedModeEnabled = false;
+    bool bcsVirtualEngineForAllCopyEnginesSupported = false;
     bool bFloat16ConversionSupported = false;
     bool bindlessAddressingDisabled = false;
     bool blitImageAllowedForDepthFormat = false;
@@ -53,15 +55,16 @@ struct Caps {
     bool directSubmissionLightSupported = false;
     bool dotProductAccumulateSystolicSupported = false;
     bool dummyBlitWaRequired = false;
-    bool exposingSubdevicesAllowed = false;
     bool forceEmuInt32DivRemSPRequired = false;
     bool ftrXe2Compression = false;
     bool globalBindlessAllocatorEnabled = false;
+    bool goSyncWithWalkerPostSyncRequired = false;
     bool grfLimitedPreferredSlmSizeEnabled = false;
     bool hvAlign4Required = false;
     bool initBuiltinAsyncSupported = false;
     bool initDeviceWithFirstSubmissionRequired = false;
     bool latePreemptionStartSupported = false;
+    bool leoSupported = false;
     bool localOnlyAllowed = false;
     bool memSetExtendedPayloadSupported = false;
     bool misalignedUserPtr2WayCoherent = false;
@@ -83,7 +86,6 @@ struct Caps {
     bool reducedSurfaceStateSupported = false;
     bool scratchSpaceBasePointerInGrf = false;
     bool sharedUsmAllocationReuseSupported = false;
-    bool sharingWith3dOrMediaAllowed = false;
     bool singleDispatchRequiredForMultiCCS = false;
     bool splitMatrixMultiplyAccumulateSupported = false;
     bool storageInfoAdjustmentRequired = false;

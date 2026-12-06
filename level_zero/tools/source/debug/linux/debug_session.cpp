@@ -7,6 +7,7 @@
 
 #include "level_zero/tools/source/debug/debug_session.h"
 
+#include "shared/source/built_ins/sip.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/helpers/aligned_memory.h"
@@ -35,6 +36,12 @@ DebugSession *DebugSession::create(const zet_debug_config_t &config, Device *dev
         result = ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
         return nullptr;
     }
+    auto neoDevice = device->getNEODevice();
+    auto sipLibInterface = neoDevice->getSipExternalLibInterface();
+    if (sipLibInterface == nullptr && NEO::SipKernel::isExternalLibRequired(neoDevice->getGfxCoreHelper())) {
+        result = ZE_RESULT_ERROR_NOT_AVAILABLE;
+        return nullptr;
+    }
     auto drm = device->getOsInterface()->getDriverModel()->as<NEO::Drm>();
     auto drmVersion = NEO::Drm::getDrmVersion(drm->getFileDescriptor());
 
@@ -55,32 +62,22 @@ DebugSession *DebugSession::create(const zet_debug_config_t &config, Device *dev
     if (result != ZE_RESULT_SUCCESS) {
         debugSession->closeConnection();
         delete debugSession;
-        debugSession = nullptr;
-    } else {
-        debugSession->startAsyncThread();
+        return nullptr;
     }
-
-    auto neoDevice = device->getNEODevice();
-    if (neoDevice->getSipExternalLibInterface()) {
+    if (sipLibInterface) {
         std::vector<char> sipBinary;
         std::vector<char> stateSaveAreaHeader;
-        auto sipLibInterface = neoDevice->getSipExternalLibInterface();
 
-        auto ret = sipLibInterface->getSipKernelBinary(*neoDevice, NEO::SipKernelType::dbgHeapless, sipBinary, stateSaveAreaHeader);
-        if (ret != 0) {
+        if (sipLibInterface->getSipKernelBinary(*neoDevice, NEO::SipKernelType::dbgHeapless, sipBinary, stateSaveAreaHeader) != 0 ||
+            !sipLibInterface->createRegisterDescriptorMap()) {
             debugSession->closeConnection();
             delete debugSession;
-            debugSession = nullptr;
-            return debugSession;
-        }
-
-        if (!sipLibInterface->createRegisterDescriptorMap()) {
-            debugSession->closeConnection();
-            delete debugSession;
-            debugSession = nullptr;
+            result = ZE_RESULT_ERROR_NOT_AVAILABLE;
+            return nullptr;
         }
     }
 
+    debugSession->startAsyncThread();
     return debugSession;
 }
 
@@ -496,7 +493,7 @@ ze_result_t DebugSessionLinux::readSlm(EuThread::ThreadId threadId, const zet_de
     if (getSlmAccessProtocol() == SlmAccessProtocol::v2) {
         return slmMemoryReadV2(threadId, desc, size, buffer);
     }
-    return slmMemoryAccess<void *, false>(threadId, desc, size, buffer);
+    return slmMemoryReadV1(threadId, desc, size, buffer);
 }
 
 ze_result_t DebugSessionLinux::readMemory(ze_device_thread_t thread, const zet_debug_memory_space_desc_t *desc, size_t size, void *buffer) {
@@ -545,7 +542,7 @@ ze_result_t DebugSessionLinux::writeSlm(EuThread::ThreadId threadId, const zet_d
     if (getSlmAccessProtocol() == SlmAccessProtocol::v2) {
         return slmMemoryWriteV2(threadId, desc, size, buffer);
     }
-    return slmMemoryAccess<const void *, true>(threadId, desc, size, buffer);
+    return slmMemoryWriteV1(threadId, desc, size, buffer);
 }
 
 ze_result_t DebugSessionLinux::writeMemory(ze_device_thread_t thread, const zet_debug_memory_space_desc_t *desc, size_t size, const void *buffer) {

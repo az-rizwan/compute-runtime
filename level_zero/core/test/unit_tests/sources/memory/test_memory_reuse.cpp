@@ -86,10 +86,10 @@ TEST_F(MultiDeviceReuseTest, givenUsmReuseForcedByDebugKeysWhenInitializingMulti
 
 using MultiDeviceDefaultReuseTest = UsmReuseMemoryTest<-1, -1, 2, true>;
 
-TEST_F(MultiDeviceDefaultReuseTest, givenUsmReuseSupportedAndDebugKeysNotSetWhenInitializingMultiDeviceDriverHandleThenDoNotInitializeUsmReuse) {
-    EXPECT_EQ(nullptr, svmAllocsManager->usmHostAllocationsCache.get());
-    EXPECT_EQ(nullptr, svmAllocsManager->usmDeviceAllocationsCache.get());
-    EXPECT_EQ(nullptr, svmAllocsManager->usmSharedAllocationsCache.get());
+TEST_F(MultiDeviceDefaultReuseTest, givenUsmReuseSupportedAndDebugKeysNotSetWhenInitializingMultiDeviceDriverHandleThenInitializeUsmReuse) {
+    EXPECT_NE(nullptr, svmAllocsManager->usmHostAllocationsCache.get());
+    EXPECT_NE(nullptr, svmAllocsManager->usmDeviceAllocationsCache.get());
+    EXPECT_NE(nullptr, svmAllocsManager->usmSharedAllocationsCache.get());
 }
 
 using SingleDeviceDefaultReuseTest = UsmReuseMemoryTest<-1, -1, 1, true>;
@@ -161,6 +161,60 @@ TEST_F(MultiDeviceReuseWithoutPoolingTest, givenDeviceAllocationWithoutPeerImpor
     ASSERT_EQ(ZE_RESULT_SUCCESS, deferFree(ptr));
 
     EXPECT_EQ(1u, svmAllocsManager->usmDeviceAllocationsCache->allocations.size());
+}
+
+TEST_F(MultiDeviceReuseWithoutPoolingTest, givenDeviceAllocationSavedForReuseWhenQueryingUsableMemorySizeThenSavedSizeIsReportedAsUsable) {
+    auto device = driverHandle->devices[0];
+    const auto globalMemSize = device->getNEODevice()->getDeviceInfo().globalMemSize;
+    memoryManager->currentUsedMemorySize = globalMemSize / 2;
+    void *ptr = allocateOnOwnerDevice();
+    ASSERT_NE(nullptr, ptr);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+    ASSERT_EQ(1u, svmAllocsManager->usmDeviceAllocationsCache->allocations.size());
+    const auto allocationSize = svmAllocsManager->usmDeviceAllocationsCache->allocations[0].allocationSize;
+
+    ze_device_properties_t deviceProperties = {ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+    ze_device_usablemem_size_ext_properties_t usableMemProperties = {ZE_STRUCTURE_TYPE_DEVICE_USABLEMEM_SIZE_EXT_PROPERTIES};
+    deviceProperties.pNext = &usableMemProperties;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, device->getProperties(&deviceProperties));
+    EXPECT_EQ(globalMemSize - globalMemSize / 2 + allocationSize, usableMemProperties.currUsableMemSize);
+
+    memoryManager->currentUsedMemorySize = 0u;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, device->getProperties(&deviceProperties));
+    EXPECT_EQ(globalMemSize, usableMemProperties.currUsableMemSize);
+}
+
+TEST_F(MultiDeviceReuseWithoutPoolingTest, givenDeviceAllocationWithoutGuaranteedBackingSavedForReuseWhenQueryingUsableMemorySizeThenUsableMemoryDoesNotIncrease) {
+    auto device = driverHandle->devices[0];
+    const auto globalMemSize = device->getNEODevice()->getDeviceInfo().globalMemSize;
+    memoryManager->currentUsedMemorySize = globalMemSize / 2;
+    memoryManager->memoryBackingGuaranteed = false;
+    void *ptr = allocateOnOwnerDevice();
+    ASSERT_NE(nullptr, ptr);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+    ASSERT_EQ(1u, svmAllocsManager->usmDeviceAllocationsCache->allocations.size());
+
+    ze_device_properties_t deviceProperties = {ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+    ze_device_usablemem_size_ext_properties_t usableMemProperties = {ZE_STRUCTURE_TYPE_DEVICE_USABLEMEM_SIZE_EXT_PROPERTIES};
+    deviceProperties.pNext = &usableMemProperties;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, device->getProperties(&deviceProperties));
+    EXPECT_EQ(globalMemSize - globalMemSize / 2, usableMemProperties.currUsableMemSize);
+}
+
+TEST_F(MultiDeviceReuseWithoutPoolingTest, givenNoRecycledMemoryWhenDeviceAllocationFailsThenNothingIsReleasedAndOutOfDeviceMemoryIsReturned) {
+    auto ownerDevice = driverHandle->devices[0]->getNEODevice();
+    ASSERT_EQ(0u, driverHandle->getRecycledDeviceMemorySize(*ownerDevice));
+    memoryManager->failAllocateGraphicsMemoryWithProperties = true;
+    const auto waitsBefore = memoryManager->waitForEnginesCompletionCalled;
+
+    void *ptr = nullptr;
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, context->allocDeviceMem(driverHandle->devices[0]->toHandle(), &deviceDesc, MemoryConstants::pageSize, 0u, &ptr));
+
+    EXPECT_EQ(nullptr, ptr);
+    EXPECT_FALSE(driverHandle->releaseRecycledDeviceMemory(*ownerDevice));
+    EXPECT_EQ(waitsBefore, memoryManager->waitForEnginesCompletionCalled);
+    memoryManager->failAllocateGraphicsMemoryWithProperties = false;
 }
 
 TEST_F(MultiDeviceReuseWithoutPoolingTest, givenFreedDeviceAllocationWhenAllocatingOnSameDeviceThenAllocationIsReused) {
@@ -333,6 +387,86 @@ TEST_F(MultiDevicePeerImportDeferFreeTest, givenMappedPeerImportWithPendingPeerW
     EXPECT_LT(waitsBefore, memoryManager->waitForEnginesCompletionCalled);
     EXPECT_EQ(nullptr, svmAllocsManager->getSVMAlloc(ptr));
     EXPECT_EQ(nullptr, driverHandle->findPeerAllocation(peerDevice, ptr));
+}
+
+TEST_F(MultiDevicePeerImportDeferFreeTest, givenDeferFreedDeviceAllocationWithPendingPeerWorkWhenRecycledDeviceMemoryIsReleasedThenItIsKeptWithoutWaitingUntilWorkCompletes) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.RecycledDeviceMemoryReleaseTimeoutMs.set(1);
+    void *ptr = allocateOnDevice(driverHandle->devices[0]);
+    ASSERT_NE(nullptr, ptr);
+    const auto allocationSize = svmAllocsManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->getUnderlyingBufferSize();
+    auto peerAllocation = importMappedOnPeer(ptr);
+    ASSERT_NE(nullptr, peerAllocation);
+    markPendingOnPeer(*peerAllocation);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, deferFree(ptr));
+    auto ownerDevice = driverHandle->devices[0]->getNEODevice();
+    EXPECT_EQ(allocationSize, driverHandle->getRecycledDeviceMemorySize(*ownerDevice));
+    EXPECT_EQ(0u, driverHandle->getRecycledDeviceMemorySize(*peerDevice->getNEODevice()));
+    const auto waitsBefore = memoryManager->waitForEnginesCompletionCalled;
+
+    EXPECT_TRUE(driverHandle->releaseRecycledDeviceMemory(*ownerDevice));
+    EXPECT_NE(nullptr, svmAllocsManager->getSVMAlloc(ptr));
+    EXPECT_EQ(allocationSize, driverHandle->getRecycledDeviceMemorySize(*ownerDevice));
+    EXPECT_EQ(waitsBefore, memoryManager->waitForEnginesCompletionCalled);
+
+    completePeerWork();
+    EXPECT_TRUE(driverHandle->releaseRecycledDeviceMemory(*ownerDevice));
+    EXPECT_EQ(nullptr, svmAllocsManager->getSVMAlloc(ptr));
+    EXPECT_EQ(0u, driverHandle->getRecycledDeviceMemorySize(*ownerDevice));
+    EXPECT_FALSE(driverHandle->releaseRecycledDeviceMemory(*ownerDevice));
+}
+
+TEST_F(MultiDevicePeerImportDeferFreeTest, givenDeferFreedDeviceAllocationWhoseWorkNeverCompletesWhenDeviceAllocationFailsThenOutOfDeviceMemoryIsReturnedAndAllocationIsKept) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.RecycledDeviceMemoryReleaseTimeoutMs.set(0);
+    void *deferFreedPtr = allocateOnDevice(driverHandle->devices[0]);
+    ASSERT_NE(nullptr, deferFreedPtr);
+    auto peerAllocation = importMappedOnPeer(deferFreedPtr);
+    ASSERT_NE(nullptr, peerAllocation);
+    markPendingOnPeer(*peerAllocation);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, deferFree(deferFreedPtr));
+    memoryManager->failAllocateGraphicsMemoryWithProperties = true;
+    const auto waitsBefore = memoryManager->waitForEnginesCompletionCalled;
+
+    void *ptr = nullptr;
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, context->allocDeviceMem(driverHandle->devices[0]->toHandle(), &deviceDesc, MemoryConstants::pageSize, 0u, &ptr));
+
+    EXPECT_EQ(waitsBefore, memoryManager->waitForEnginesCompletionCalled);
+    EXPECT_EQ(1u, svmAllocsManager->getNumDeferFreeAllocs());
+    EXPECT_EQ(peerAllocation, driverHandle->findPeerAllocation(peerDevice, deferFreedPtr));
+}
+
+TEST_F(MultiDevicePeerImportDeferFreeTest, givenDeferFreedDeviceAllocationWhoseWorkCompletedWhenDeviceAllocationFailsThenItIsReleasedBeforeAllocationIsRetried) {
+    void *deferFreedPtr = allocateOnDevice(driverHandle->devices[0]);
+    ASSERT_NE(nullptr, deferFreedPtr);
+    auto peerAllocation = importMappedOnPeer(deferFreedPtr);
+    ASSERT_NE(nullptr, peerAllocation);
+    markPendingOnPeer(*peerAllocation);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, deferFree(deferFreedPtr));
+    completePeerWork();
+    memoryManager->failAllocateGraphicsMemoryWithProperties = true;
+    memoryManager->stopFailingAllocateGraphicsMemoryWithPropertiesOnFree = true;
+
+    void *ptr = allocateOnDevice(driverHandle->devices[0]);
+
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(0u, svmAllocsManager->getNumDeferFreeAllocs());
+    EXPECT_EQ(nullptr, driverHandle->findPeerAllocation(peerDevice, deferFreedPtr));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+}
+
+TEST_F(MultiDevicePeerImportDeferFreeTest, givenDeferredFreeClaimedByAnotherDrainWhenRecycledDeviceMemoryIsReleasedThenReleaseRunsUntilTimeout) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.RecycledDeviceMemoryReleaseTimeoutMs.set(0);
+    auto ownerDevice = driverHandle->devices[0]->getNEODevice();
+    ASSERT_EQ(0u, driverHandle->getRecycledDeviceMemorySize(*ownerDevice));
+    svmAllocsManager->deferFreeInFlight++;
+
+    EXPECT_TRUE(driverHandle->releaseRecycledDeviceMemory(*ownerDevice));
+
+    EXPECT_EQ(1u, svmAllocsManager->getNumInFlightDeferFreeAllocs());
+    svmAllocsManager->deferFreeInFlight--;
 }
 
 TEST_F(MultiDevicePeerImportDeferFreeTest, givenNonMappedPeerImportWithPendingPeerWorkWhenOwnerIsDeferFreedThenOwnerAndImportAreFreedOnlyAfterPeerWorkCompletes) {
@@ -521,6 +655,38 @@ TEST_F(SingleDeviceReuseWithoutPoolingTest, givenIpcExportedHostAllocationWhenFr
     ASSERT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
 
     EXPECT_TRUE(svmAllocsManager->usmHostAllocationsCache->allocations.empty());
+}
+
+TEST_F(SingleDeviceReuseWithoutPoolingTest, givenCachedExportableDeviceAllocationWithoutIpcHandleTypeWhenReusedForIpcHandleTypeRequestThenGetIpcMemHandleSucceeds) {
+    constexpr size_t size = MemoryConstants::pageSize;
+    auto device = driverHandle->devices[0];
+    context->settings.enableIpcHandleSharingByDefault = false;
+
+    ze_external_memory_export_desc_t exportDesc = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC};
+    exportDesc.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
+    ze_device_mem_alloc_desc_t exportDeviceDesc = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
+    exportDeviceDesc.pNext = &exportDesc;
+
+    void *cachedPtr = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &exportDeviceDesc, size, 0u, &cachedPtr));
+    ASSERT_NE(nullptr, cachedPtr);
+    auto cachedAllocData = svmAllocsManager->getSVMAlloc(cachedPtr);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->freeMem(cachedPtr));
+    ASSERT_EQ(1u, svmAllocsManager->usmDeviceAllocationsCache->allocations.size());
+
+    ze_ipc_mem_handle_type_ext_desc_t ipcHandleTypeDesc = {ZE_STRUCTURE_TYPE_IPC_MEM_HANDLE_TYPE_EXT_DESC};
+    ipcHandleTypeDesc.typeFlags = ZE_IPC_MEM_HANDLE_TYPE_FLAG_DEFAULT;
+    ze_device_mem_alloc_desc_t ipcDeviceDesc = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
+    ipcDeviceDesc.pNext = &ipcHandleTypeDesc;
+
+    void *ptr = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &ipcDeviceDesc, size, 0u, &ptr));
+    ASSERT_EQ(cachedAllocData, svmAllocsManager->getSVMAlloc(ptr));
+
+    ze_ipc_mem_handle_t ipcHandle = {};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, context->getIpcMemHandle(ptr, nullptr, &ipcHandle));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
 }
 
 struct SingleDeviceWithPoolingTest : public UsmReuseMemoryTest<2, 8, 1> {

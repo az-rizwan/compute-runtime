@@ -5,12 +5,15 @@
  *
  */
 
+#include "shared/source/gmm_helper/cache_settings_helper.h"
+#include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/source/memory_manager/unified_memory_properties.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
 #include "shared/test/common/libult/linux/drm_mock_helper.h"
-#include "shared/test/common/mocks/linux/mock_os_context_linux.h"
+#include "shared/test/common/mocks/mock_gmm_client_context.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/unit_test/os_interface/linux/drm_memory_manager_local_memory_fixture.h"
 
@@ -108,44 +111,6 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenUseKmdMigrationSetWhenCreateSharedU
     unifiedMemoryManager.freeSVMAlloc(ptr);
 }
 
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenNoVmBoAtomicAdviseWhenCreateSharedUnifiedMemoryAllocationThenBosAreBoundAndSystemAtomicAccessIsSetOnAllocationRange) {
-    ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
-    DebugManagerStateRestore restorer;
-    debugManager.flags.UseKmdMigration.set(1);
-    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
-    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
-
-    std::vector<MemoryRegion> regionInfo(2);
-    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
-    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
-
-    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
-    mock->setBindAvailable();
-    ioctlHelper->vmBindAvailable = true;
-
-    executionEnvironment->calculateMaxOsContextCount();
-    SVMAllocsManager unifiedMemoryManager(memoryManager);
-
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties, nullptr);
-    ASSERT_NE(ptr, nullptr);
-    auto allocation = unifiedMemoryManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation();
-    ASSERT_NE(allocation, nullptr);
-
-    EXPECT_EQ(1u, ioctlHelper->vmBindCalled);
-    EXPECT_EQ(0u, ioctlHelper->vmBoAdviseCalled);
-    ASSERT_EQ(1u, ioctlHelper->vmSharedSystemMemAdviseCalls.size());
-    const auto &adviseCall = ioctlHelper->vmSharedSystemMemAdviseCalls[0];
-    EXPECT_EQ(castToUint64(allocation->getUnderlyingBuffer()), adviseCall.handle);
-    EXPECT_EQ(allocation->getUnderlyingBufferSize(), adviseCall.size);
-    EXPECT_EQ(ioctlHelper->getAtomicAdvise(false), adviseCall.attribute);
-    EXPECT_EQ(ioctlHelper->getAtomicAccess(AtomicAccessMode::system), adviseCall.param);
-    ASSERT_EQ(1u, adviseCall.vmIds.size());
-    EXPECT_EQ(mock->getVirtualMemoryAddressSpace(0u), adviseCall.vmIds[0]);
-
-    unifiedMemoryManager.freeSVMAlloc(ptr);
-}
-
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenDeferBackingWhenCreateSharedUnifiedMemoryAllocationThenBoIsBoundAtAllocationAddress) {
     ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
     ioctlHelper->deferBackingEnabledForAllocation = true;
@@ -175,132 +140,57 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenDeferBackingWhenCreateSharedUnified
     EXPECT_EQ(1u, ioctlHelper->vmBindCalled);
     ASSERT_TRUE(ioctlHelper->receivedVmBind.has_value());
     EXPECT_EQ(castToUint64(allocation->getUnderlyingBuffer()), ioctlHelper->receivedVmBind->start);
-    ASSERT_EQ(1u, ioctlHelper->vmSharedSystemMemAdviseCalls.size());
-    EXPECT_EQ(castToUint64(allocation->getUnderlyingBuffer()), ioctlHelper->vmSharedSystemMemAdviseCalls[0].handle);
 
     unifiedMemoryManager.freeSVMAlloc(ptr);
 }
 
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenNoVmBoAtomicAdviseAndPerContextVmsWhenCreateSharedUnifiedMemoryAllocationThenSystemAtomicAccessIsSetInDefaultContextVm) {
-    ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
-    DebugManagerStateRestore restorer;
-    debugManager.flags.UseKmdMigration.set(1);
-    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
-    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
+class DrmMemoryManagerSharedUsmDeferBackingTest : public DrmMemoryManagerDeferBackingTest {
+  public:
+    void SetUp() override {
+        DrmMemoryManagerDeferBackingTest::SetUp();
+        ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
+        executionEnvironment->calculateMaxOsContextCount();
 
-    std::vector<MemoryRegion> regionInfo(2);
-    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
-    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
-
-    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
-    mock->setBindAvailable();
-    ioctlHelper->vmBindAvailable = true;
-    mock->setPerContextVMRequired(true);
-    constexpr uint32_t contextVmId = 0x45u;
-    auto osContext = static_cast<MockOsContextLinux *>(memoryManager->getDefaultOsContext(rootDeviceIndex));
-    osContext->drmVmIds = {contextVmId};
-
-    executionEnvironment->calculateMaxOsContextCount();
-    SVMAllocsManager unifiedMemoryManager(memoryManager);
-
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties, nullptr);
-    ASSERT_NE(ptr, nullptr);
-
-    EXPECT_EQ(contextVmId, ioctlHelper->receivedVmBind->vmId);
-    ASSERT_EQ(1u, ioctlHelper->vmSharedSystemMemAdviseCalls.size());
-    ASSERT_EQ(1u, ioctlHelper->vmSharedSystemMemAdviseCalls[0].vmIds.size());
-    EXPECT_EQ(contextVmId, ioctlHelper->vmSharedSystemMemAdviseCalls[0].vmIds[0]);
-
-    unifiedMemoryManager.freeSVMAlloc(ptr);
-}
-
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenNoVmBoAtomicAdviseAndBindOrAtomicAdviseFailsWhenCreateSharedUnifiedMemoryAllocationThenNullptrIsReturned) {
-    ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
-    DebugManagerStateRestore restorer;
-    debugManager.flags.UseKmdMigration.set(1);
-    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
-    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
-
-    std::vector<MemoryRegion> regionInfo(2);
-    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
-    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
-
-    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
-    mock->setBindAvailable();
-    ioctlHelper->vmBindAvailable = true;
-
-    executionEnvironment->calculateMaxOsContextCount();
-    SVMAllocsManager unifiedMemoryManager(memoryManager);
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-
-    memoryManager->munmapFunction = [](void *addr, size_t len) throw() {
-        DrmMemoryManagerLocalMemoryTest::munmapCalledCount++;
-        return SysCalls::munmap(addr, len);
-    };
-
-    for (auto bindFails : {true, false}) {
-        ioctlHelper->vmBindResult = bindFails ? -1 : 0;
-        ioctlHelper->vmSharedSystemMemAdviseResult = bindFails;
-        ioctlHelper->vmSharedSystemMemAdviseCalls.clear();
-        ioctlHelper->vmUnbindCalled = 0u;
-        munmapCalledCount = 0u;
-
-        auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties, nullptr);
-        EXPECT_EQ(nullptr, ptr);
-        EXPECT_EQ(bindFails ? 0u : 1u, ioctlHelper->vmSharedSystemMemAdviseCalls.size());
-        EXPECT_EQ(bindFails ? 0u : 1u, ioctlHelper->vmUnbindCalled);
-        EXPECT_EQ(1u, munmapCalledCount);
+        allocationData.size = MemoryConstants::pageSize64k;
+        allocationData.alignment = MemoryConstants::pageSize64k;
+        allocationData.type = AllocationType::unifiedSharedMemory;
+        allocationData.rootDeviceIndex = rootDeviceIndex;
+        allocationData.useMmapObject = true;
     }
-    munmapCalledCount = 0u;
+
+    AllocationData allocationData{};
+};
+
+TEST_F(DrmMemoryManagerSharedUsmDeferBackingTest, givenCacheRegionWhenCreateSharedUnifiedMemoryAllocationThenBoIsBoundWithItsPatIndex) {
+    if (defaultHwInfo->caps.numCacheRegions == 0) {
+        GTEST_SKIP();
+    }
+    setUpCacheRegions();
+    allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::region1);
+
+    auto allocation = static_cast<DrmAllocation *>(memoryManager->createSharedUnifiedMemoryAllocation(allocationData));
+    ASSERT_NE(nullptr, allocation);
+
+    EXPECT_EQ(1u, ioctlHelper->vmBindCalled);
+    ASSERT_TRUE(ioctlHelper->receivedVmBind.has_value());
+    EXPECT_EQ(allocation->getBO()->peekPatIndex(), ioctlHelper->receivedVmBind->patIndex);
+    EXPECT_EQ(CacheRegion::region1, allocation->getBO()->peekCacheRegion());
+    memoryManager->freeGraphicsMemory(allocation);
 }
 
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenNoVmBoAtomicAdviseAndAtomicAdviseAndUnbindFailWhenCreateSharedUnifiedMemoryAllocationThenEveryBoIsUnboundAndVaRangeIsNotReleased) {
+TEST_F(DrmMemoryManagerSharedUsmDeferBackingTest, givenUnavailableCacheRegionWhenCreateSharedUnifiedMemoryAllocationThenBoIsNotBoundAndIsClosed) {
+    mock->ioctlCount.gemClose = 0;
+    allocationData.cacheRegion = static_cast<uint32_t>(CacheRegion::region1);
+
+    auto allocation = memoryManager->createSharedUnifiedMemoryAllocation(allocationData);
+
+    EXPECT_EQ(nullptr, allocation);
+    EXPECT_EQ(0u, ioctlHelper->vmBindCalled);
+    EXPECT_EQ(1, mock->ioctlCount.gemClose.load());
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenNoVmBoAtomicAdviseWhenSetAtomicAccessOnKmdMigratedSharedAllocationThenBosAreBoundAndAtomicAccessIsSetOnAllocationRange) {
     ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
-    DebugManagerStateRestore restorer;
-    debugManager.flags.UseKmdMigration.set(1);
-    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
-    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
-
-    std::vector<MemoryRegion> regionInfo(3);
-    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
-    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
-    regionInfo[2].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(1, 0)};
-
-    auto hwInfo = mock->getRootDeviceEnvironment().getMutableHardwareInfo();
-    hwInfo->gtSystemInfo.MultiTileArchInfo.IsValid = 1;
-    hwInfo->gtSystemInfo.MultiTileArchInfo.TileCount = 2;
-
-    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
-    mock->setBindAvailable();
-    ioctlHelper->vmBindAvailable = true;
-    ioctlHelper->vmSharedSystemMemAdviseResult = false;
-    ioctlHelper->vmUnbindResult = -1;
-
-    executionEnvironment->calculateMaxOsContextCount();
-    SVMAllocsManager unifiedMemoryManager(memoryManager);
-
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    memoryManager->mmapFunction = [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() {
-        return addr ? addr : reinterpret_cast<void *>(0x12345678);
-    };
-    memoryManager->munmapFunction = [](void *addr, size_t len) throw() {
-        DrmMemoryManagerLocalMemoryTest::munmapCalledCount++;
-        return 0;
-    };
-    munmapCalledCount = 0u;
-    auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(2 * MemoryConstants::megaByte, unifiedMemoryProperties, nullptr);
-    EXPECT_EQ(nullptr, ptr);
-    EXPECT_EQ(2u, ioctlHelper->vmBindCalled);
-    EXPECT_EQ(2u, ioctlHelper->vmUnbindCalled);
-    EXPECT_EQ(0u, munmapCalledCount);
-
-    memoryManager->mmapFunction = SysCalls::mmap;
-    memoryManager->munmapFunction = SysCalls::munmap;
-}
-
-TEST_F(DrmMemoryManagerLocalMemoryTest, givenVmBoAtomicAdviseWhenCreateSharedUnifiedMemoryAllocationThenAtomicAccessIsNotSetOnAllocationRange) {
-    ioctlHelper->vmAdviseAtomicAttribute = 1u;
     DebugManagerStateRestore restorer;
     debugManager.flags.UseKmdMigration.set(1);
     RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
@@ -311,6 +201,8 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenVmBoAtomicAdviseWhenCreateSharedUni
     regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
 
     mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
+    mock->setBindAvailable();
+    ioctlHelper->vmBindAvailable = true;
 
     executionEnvironment->calculateMaxOsContextCount();
     SVMAllocsManager unifiedMemoryManager(memoryManager);
@@ -318,11 +210,87 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenVmBoAtomicAdviseWhenCreateSharedUni
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
     auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties, nullptr);
     ASSERT_NE(ptr, nullptr);
-
-    EXPECT_EQ(1u, ioctlHelper->vmBoAdviseCalled);
+    auto allocation = unifiedMemoryManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation();
+    ASSERT_NE(allocation, nullptr);
+    EXPECT_EQ(0u, ioctlHelper->vmBindCalled);
     EXPECT_TRUE(ioctlHelper->vmSharedSystemMemAdviseCalls.empty());
 
+    std::pair<AtomicAccessMode, AtomicAccessMode> modes[] = {{AtomicAccessMode::system, AtomicAccessMode::system},
+                                                             {AtomicAccessMode::host, AtomicAccessMode::system},
+                                                             {AtomicAccessMode::device, AtomicAccessMode::none},
+                                                             {AtomicAccessMode::none, AtomicAccessMode::none}};
+    for (auto [mode, kmdMode] : modes) {
+        ioctlHelper->vmSharedSystemMemAdviseCalls.clear();
+
+        EXPECT_TRUE(memoryManager->setAtomicAccess(allocation, MemoryConstants::pageSize, mode, rootDeviceIndex));
+
+        EXPECT_EQ(1u, ioctlHelper->vmBindCalled);
+        ASSERT_EQ(1u, ioctlHelper->vmSharedSystemMemAdviseCalls.size());
+        const auto &adviseCall = ioctlHelper->vmSharedSystemMemAdviseCalls[0];
+        EXPECT_EQ(castToUint64(allocation->getUnderlyingBuffer()), adviseCall.handle);
+        EXPECT_EQ(allocation->getUnderlyingBufferSize(), adviseCall.size);
+        EXPECT_EQ(ioctlHelper->getAtomicAdvise(false), adviseCall.attribute);
+        EXPECT_EQ(ioctlHelper->getAtomicAccess(kmdMode), adviseCall.param);
+        ASSERT_EQ(1u, adviseCall.vmIds.size());
+        EXPECT_EQ(mock->getVirtualMemoryAddressSpace(0u), adviseCall.vmIds[0]);
+    }
+    EXPECT_EQ(0u, ioctlHelper->vmBoAdviseCalled);
+
+    ioctlHelper->vmSharedSystemMemAdviseResult = false;
+    EXPECT_FALSE(memoryManager->setAtomicAccess(allocation, MemoryConstants::pageSize, AtomicAccessMode::system, rootDeviceIndex));
+
     unifiedMemoryManager.freeSVMAlloc(ptr);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenBindFailureWhenSetAtomicAccessOnKmdMigratedSharedAllocationThenFalseIsReturnedAndAtomicAccessIsNotSet) {
+    ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
+    DebugManagerStateRestore restorer;
+    debugManager.flags.UseKmdMigration.set(1);
+    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
+    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
+
+    std::vector<MemoryRegion> regionInfo(2);
+    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
+    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
+
+    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
+    mock->setBindAvailable();
+    ioctlHelper->vmBindAvailable = true;
+
+    executionEnvironment->calculateMaxOsContextCount();
+    SVMAllocsManager unifiedMemoryManager(memoryManager);
+
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties, nullptr);
+    ASSERT_NE(ptr, nullptr);
+    auto allocation = unifiedMemoryManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation();
+    ASSERT_NE(allocation, nullptr);
+
+    ioctlHelper->vmBindResult = -1;
+    EXPECT_FALSE(memoryManager->setAtomicAccess(allocation, MemoryConstants::pageSize, AtomicAccessMode::system, rootDeviceIndex));
+    EXPECT_TRUE(ioctlHelper->vmSharedSystemMemAdviseCalls.empty());
+    ioctlHelper->vmBindResult = 0;
+
+    unifiedMemoryManager.freeSVMAlloc(ptr);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenVmBoAtomicAdviseOrAllocationNotKmdMigratedWhenSetAtomicAccessThenAtomicAccessIsSetPerBo) {
+    BufferObject bo(rootDeviceIndex, mock, 3, 1, MemoryConstants::pageSize64k, 1);
+
+    struct {
+        std::optional<uint32_t> vmAdviseAtomicAttribute;
+        AllocationType allocationType;
+    } testCases[] = {{1u, AllocationType::unifiedSharedMemory}, {std::nullopt, AllocationType::svmGpu}};
+
+    for (const auto &testCase : testCases) {
+        ioctlHelper->vmAdviseAtomicAttribute = testCase.vmAdviseAtomicAttribute;
+        ioctlHelper->vmBoAdviseCalled = 0u;
+        DrmAllocation allocation(rootDeviceIndex, 1u /*num gmms*/, testCase.allocationType, &bo, nullptr, 0u, 0u, MemoryPool::localMemory);
+
+        EXPECT_TRUE(memoryManager->setAtomicAccess(&allocation, MemoryConstants::pageSize, AtomicAccessMode::device, rootDeviceIndex));
+        EXPECT_EQ(1u, ioctlHelper->vmBoAdviseCalled);
+        EXPECT_TRUE(ioctlHelper->vmSharedSystemMemAdviseCalls.empty());
+    }
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, MmapFailWhenCreateSharedUnifiedMemoryAllocationThenNullPtrReturned) {
@@ -409,6 +377,51 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenGemCreateExtFailWhenCreateUnifiedMe
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(gpuProperties);
 
     EXPECT_EQ(allocation, nullptr);
+}
+
+TEST_F(DrmMemoryManagerLocalMemoryTest, givenMultipleBosAndSecondGemCreateExtFailsWhenCreateSharedUnifiedMemoryAllocationThenNoBoIsBoundAndReservationIsReleased) {
+    ioctlHelper->vmAdviseAtomicAttribute = std::nullopt;
+    ioctlHelper->deferBackingEnabledForAllocation = true;
+    debugManager.flags.UseKmdMigration.set(1);
+    RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
+    std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
+
+    std::vector<MemoryRegion> regionInfo(3);
+    regionInfo[0].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_SYSTEM, 1};
+    regionInfo[1].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(0, 0)};
+    regionInfo[2].region = {drm_i915_gem_memory_class::I915_MEMORY_CLASS_DEVICE, DrmMockHelper::getEngineOrMemoryInstanceValue(1, 0)};
+
+    auto hwInfo = mock->getRootDeviceEnvironment().getMutableHardwareInfo();
+    hwInfo->gtSystemInfo.MultiTileArchInfo.IsValid = 1;
+    hwInfo->gtSystemInfo.MultiTileArchInfo.TileCount = 2;
+
+    mock->memoryInfo.reset(new MemoryInfo(regionInfo, *mock));
+    mock->setBindAvailable();
+    ioctlHelper->vmBindAvailable = true;
+    ioctlHelper->createGemExtFailingCallIndex = 1u;
+    executionEnvironment->calculateMaxOsContextCount();
+
+    static constexpr uintptr_t reservedCpuRangeNotAlignedToAllocationAlignment = 0x10000000u + MemoryConstants::pageSize64k;
+    static void *unmappedAddress;
+    VariableBackup<void *> unmappedAddressBackup(&unmappedAddress, nullptr);
+    VariableBackup<uint32_t> munmapCalledCountBackup(&munmapCalledCount, 0u);
+    VariableBackup<decltype(memoryManager->mmapFunction)> mmapBackup(&memoryManager->mmapFunction, [](void *addr, size_t len, int prot, int flags, int fd, off_t offset) throw() { return prot == PROT_NONE ? reinterpret_cast<void *>(reservedCpuRangeNotAlignedToAllocationAlignment) : addr; });
+    VariableBackup<decltype(memoryManager->munmapFunction)> munmapBackup(&memoryManager->munmapFunction, [](void *addr, size_t len) throw() {
+        munmapCalledCount++;
+        unmappedAddress = addr;
+        return 0; });
+    mock->ioctlCount.gemClose = 0;
+
+    SVMAllocsManager unifiedMemoryManager(memoryManager);
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(2 * MemoryConstants::megaByte, unifiedMemoryProperties, nullptr);
+
+    EXPECT_EQ(nullptr, ptr);
+    EXPECT_EQ(2u, ioctlHelper->createGemExtCalls.size());
+    EXPECT_EQ(0u, ioctlHelper->vmBindCalled);
+    EXPECT_EQ(1u, munmapCalledCount);
+    EXPECT_EQ(reinterpret_cast<void *>(reservedCpuRangeNotAlignedToAllocationAlignment), unmappedAddress);
+    EXPECT_EQ(1, mock->ioctlCount.gemClose.load());
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenAllocationWithUnifiedMemoryAllocationWithoutUseMmapObjectThenReturnNullptr) {
@@ -561,6 +574,8 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenUseKmdMigrationSetWhenCreateSharedU
     auto size = 2 * MemoryConstants::megaByte;
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
     auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(size, unifiedMemoryProperties, nullptr);
+    auto freeSvmAlloc = [&unifiedMemoryManager](void *svmPtr) { unifiedMemoryManager.freeSVMAlloc(svmPtr); };
+    std::unique_ptr<void, decltype(freeSvmAlloc)> svmAllocGuard(ptr, freeSvmAlloc);
     EXPECT_NE(ptr, nullptr);
 
     auto allocation = unifiedMemoryManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation();
@@ -581,7 +596,15 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenUseKmdMigrationSetWhenCreateSharedU
         gpuAddress += size / 2;
     }
 
-    unifiedMemoryManager.freeSVMAlloc(ptr);
+    const auto &rootDeviceEnvironment = mock->getRootDeviceEnvironment();
+    const auto expectedUsage = CacheSettingsHelper::getGmmUsageType(drmAllocation->getAllocationType(), false, rootDeviceEnvironment.getProductHelper(), *rootDeviceEnvironment.getHardwareInfo());
+    ASSERT_EQ(bos.size(), drmAllocation->getNumGmms());
+    for (auto handleId = 0u; handleId < drmAllocation->getNumGmms(); handleId++) {
+        const auto gmm = drmAllocation->getGmm(handleId);
+        ASSERT_NE(nullptr, gmm);
+        EXPECT_EQ(expectedUsage, gmm->getResourceUsageType());
+        EXPECT_EQ(bos[handleId]->peekSize(), gmm->gmmResourceInfo->getSizeAllocation());
+    }
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenCreateKmdMigratedSharedAllocationWithMultipleBOsClearedWhenCreateSharedUnifiedMemoryAllocationIsCalledThenKmdMigratedAllocationWithSingleBOsIsCreated) {
@@ -589,6 +612,7 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenCreateKmdMigratedSharedAllocationWi
     DebugManagerStateRestore restorer;
     debugManager.flags.UseKmdMigration.set(1);
     debugManager.flags.CreateKmdMigratedSharedAllocationWithMultipleBOs.set(0);
+    mock->vmBindPatIndexProgrammingSupported = true;
     RootDeviceIndicesContainer rootDeviceIndices = {mockRootDeviceIndex};
     std::map<uint32_t, DeviceBitfield> deviceBitfields{{mockRootDeviceIndex, mockDeviceBitfield}};
 
@@ -608,6 +632,8 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenCreateKmdMigratedSharedAllocationWi
     auto size = 2 * MemoryConstants::megaByte;
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
     auto ptr = unifiedMemoryManager.createSharedUnifiedMemoryAllocation(size, unifiedMemoryProperties, nullptr);
+    auto freeSvmAlloc = [&unifiedMemoryManager](void *svmPtr) { unifiedMemoryManager.freeSVMAlloc(svmPtr); };
+    std::unique_ptr<void, decltype(freeSvmAlloc)> svmAllocGuard(ptr, freeSvmAlloc);
     EXPECT_NE(ptr, nullptr);
 
     auto allocation = unifiedMemoryManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation();
@@ -624,7 +650,13 @@ TEST_F(DrmMemoryManagerLocalMemoryTest, givenCreateKmdMigratedSharedAllocationWi
     EXPECT_EQ(castToUint64(ptr), bos[0]->peekAddress());
     EXPECT_EQ(size, bos[0]->peekSize());
 
-    unifiedMemoryManager.freeSVMAlloc(ptr);
+    ASSERT_EQ(1u, drmAllocation->getNumGmms());
+    const auto gmm = drmAllocation->getDefaultGmm();
+    ASSERT_NE(nullptr, gmm);
+    EXPECT_EQ(bos[0]->peekSize(), gmm->gmmResourceInfo->getSizeAllocation());
+
+    const auto mockClientContext = static_cast<MockGmmClientContextBase *>(mock->getRootDeviceEnvironment().getGmmClientContext());
+    EXPECT_EQ(gmm->gmmResourceInfo->peekGmmResourceInfo(), mockClientContext->passedResourceInfoForGetPatIndexQuery);
 }
 
 TEST_F(DrmMemoryManagerLocalMemoryTest, givenKMDSupportForCrossTileMigrationPolicyWhenCreateUnifiedMemoryAllocationWithMultiMemoryRegionsThenGemCreateExtIsUsedWithAllRegions) {

@@ -46,8 +46,10 @@ class WddmMock : public Wddm {
     using Wddm::adjustEvictNeededParameter;
     using Wddm::checkDeviceState;
     using Wddm::createPagingFenceLogger;
+    using Wddm::createPagingQueue;
     using Wddm::currentPagingFenceValue;
     using Wddm::dedicatedVideoMemory;
+    using Wddm::destroyPagingQueue;
     using Wddm::device;
     using Wddm::deviceRegistryPath;
     using Wddm::enablePreemptionRegValue;
@@ -66,9 +68,11 @@ class WddmMock : public Wddm {
     using Wddm::lmemBarSize;
     using Wddm::mapGpuVirtualAddress;
     using Wddm::minAddress;
+    using Wddm::numPhysicalAdapters;
     using Wddm::pagingFenceAddress;
     using Wddm::pagingFenceDelayTime;
     using Wddm::pagingQueue;
+    using Wddm::peerPagingQueues;
     using Wddm::platformSupportsEvictIfNecessary;
     using Wddm::populateAdditionalAdapterInfoOptions;
     using Wddm::populateIpVersion;
@@ -135,12 +139,6 @@ class WddmMock : public Wddm {
             return Wddm::verifyAdapterLuid(adapterLuid);
         }
         return verifyAdapterLuidReturnValue;
-    }
-    bool isNativeFenceAvailable() override {
-        if (callBaseIsNativeFenceAvailable) {
-            return Wddm::isNativeFenceAvailable();
-        }
-        return isNativeFenceAvailableReturnValue;
     }
     bool waitExternalSemaphoresFromGpu(OsContextWin &osContext, std::span<const ExternalSemaphoreOperation> waits) override {
         waitExternalSemaphoresFromGpuCalled++;
@@ -264,15 +262,15 @@ class WddmMock : public Wddm {
     bool callBaseWaitFromCpu = true;
     bool callBaseWaitFromCpuWithTimeout = true;
     WaitStatus waitFromCpuWithTimeoutReturnValue = WaitStatus::ready;
-    bool failFreeGpuVirtualAddress = false;
-    bool callBaseIsNativeFenceAvailable = true;
-    bool isNativeFenceAvailableReturnValue = false;
     uint32_t waitExternalSemaphoresFromGpuCalled = 0;
     OsContextWin *waitExternalSemaphoresFromGpuOsContext = nullptr;
     std::vector<ExternalSemaphoreOperation> waitExternalSemaphoresFromGpuWaits;
     bool callBaseWaitExternalSemaphoresFromGpu = true;
     bool waitExternalSemaphoresFromGpuReturnValue = true;
     bool failReserveGpuVirtualAddress = false;
+    D3DGPU_VIRTUAL_ADDRESS failReserveGpuVirtualAddressAtBase = 0u;
+    bool failReserveValidAddressRange = false;
     bool failCreateAllocation = false;
+    bool failDestroyAllocations = false;
 };
 } // namespace NEO

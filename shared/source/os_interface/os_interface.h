@@ -72,6 +72,10 @@ class DriverModel : public NonCopyableClass {
         return 0u;
     }
 
+    virtual uint32_t getDeviceMemoryMaxBandwidthInMbps(uint32_t tileId) {
+        return 0u;
+    }
+
     virtual bool isDriverAvailable() {
         return true;
     }
@@ -118,6 +122,7 @@ class OSInterface : public NonCopyableClass {
     MOCKABLE_VIRTUAL bool isLockablePointer(bool isLockable) const;
     MOCKABLE_VIRTUAL bool isSizeWithinThresholdForStaging(const void *ptr, size_t size) const;
     MOCKABLE_VIRTUAL uint32_t getAggregatedProcessCount() const;
+    MOCKABLE_VIRTUAL bool isLowPriorityContextGroupSupported() const;
     void registerTrimCallback();
     void unregisterTrimCallback();
 

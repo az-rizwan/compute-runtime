@@ -36,7 +36,6 @@ struct CapsXeLpgCore {
     static constexpr bool bFloat16ConversionSupported = true;
     static constexpr bool bufferPoolAllocatorSupported = true;
     static constexpr bool directSubmissionLightSupported = true;
-    static constexpr bool exposingSubdevicesAllowed = true;
     static constexpr bool globalBindlessAllocatorEnabled = true;
     static constexpr bool localOnlyAllowed = true;
     static constexpr bool newCoherencyModelSupported = true;
@@ -44,7 +43,6 @@ struct CapsXeLpgCore {
     static constexpr bool numRtStacksPerDssFixedValue = true;
     static constexpr bool rayTracingSupported = true;
     static constexpr bool scratchSpaceBasePointerInGrf = true;
-    static constexpr bool sharingWith3dOrMediaAllowed = true;
 };
 
 struct CapsMtlU : CapsXeLpgCore {

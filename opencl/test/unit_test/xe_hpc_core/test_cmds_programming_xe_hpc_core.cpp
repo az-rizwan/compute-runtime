@@ -18,6 +18,7 @@
 #include "shared/test/common/test_macros/test.h"
 
 #include "opencl/source/mem_obj/buffer.h"
+#include "opencl/source/sampler/sampler.h"
 #include "opencl/test/unit_test/fixtures/ult_command_stream_receiver_fixture.h"
 #include "opencl/test/unit_test/mocks/mock_cl_device.h"
 #include "opencl/test/unit_test/mocks/mock_context.h"
@@ -43,7 +44,7 @@ XE_HPC_CORETEST_F(CmdsProgrammingTestsXeHpcCore, givenL3ToL1DebugFlagWhenStatele
 
     auto stateBaseAddress = static_cast<STATE_BASE_ADDRESS *>(hwParserCsr.cmdStateBaseAddress);
 
-    auto actualL1CachePolocy = static_cast<uint8_t>(stateBaseAddress->getL1CacheControlCachePolicy());
+    auto actualL1CachePolocy = static_cast<uint8_t>(stateBaseAddress->getL1CacheControl());
 
     const uint8_t expectedL1CachePolicy = 0;
     EXPECT_EQ(expectedL1CachePolicy, actualL1CachePolocy);
@@ -76,7 +77,7 @@ XE_HPC_CORETEST_F(CmdsProgrammingTestsXeHpcCore, whenAppendingRssThenProgramWtL1
 
     EncodeSurfaceState<FamilyType>::encodeBuffer(args);
 
-    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP, rssCmd.getL1CacheControlCachePolicy());
+    EXPECT_EQ(FamilyType::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WBP, rssCmd.getL1CacheControl());
 }
 
 XE_HPC_CORETEST_F(CmdsProgrammingTestsXeHpcCore, givenAlignedCacheableReadOnlyBufferThenChoseOclBufferConstPolicy) {
@@ -101,10 +102,27 @@ XE_HPC_CORETEST_F(CmdsProgrammingTestsXeHpcCore, givenAlignedCacheableReadOnlyBu
     const auto actualMocs = surfaceState.getMemoryObjectControlState();
     EXPECT_EQ(expectedMocs, actualMocs);
 
-    auto actualL1CachePolocy = static_cast<uint8_t>(surfaceState.getL1CacheControlCachePolicy());
+    auto actualL1CachePolocy = static_cast<uint8_t>(surfaceState.getL1CacheControl());
 
     const uint8_t expectedL1CachePolicy = 0;
     EXPECT_EQ(expectedL1CachePolicy, actualL1CachePolocy);
 
     alignedFree(ptr);
+}
+
+using SamplerXeHpcCoreTest = ::testing::Test;
+
+XE_HPC_CORETEST_F(SamplerXeHpcCoreTest, whenSettingSamplerArgThenSamplerStateMemoryIsNotChanged) {
+    MockContext context;
+    cl_int retVal = CL_SUCCESS;
+    std::unique_ptr<Sampler> sampler(Sampler::create(&context, CL_TRUE, CL_ADDRESS_CLAMP, CL_FILTER_LINEAR, retVal));
+    ASSERT_NE(nullptr, sampler);
+    EXPECT_EQ(CL_SUCCESS, retVal);
+
+    uint32_t samplerState[8] = {};
+    sampler->setArg(samplerState, context.getDevice(0)->getRootDeviceEnvironment());
+
+    for (auto dword : samplerState) {
+        EXPECT_EQ(0u, dword);
+    }
 }

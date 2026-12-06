@@ -12,9 +12,9 @@
 
 namespace NEO {
 
-int DrmMemoryManager::obtainReservedHandleData(int fd, uint32_t rootDeviceindex, void *reservedHandleData) {
+int DrmMemoryManager::obtainReservedHandleData(int fd, uint32_t boHandle, uint32_t rootDeviceindex, void *reservedHandleData) {
     auto &drm = getDrm(rootDeviceindex);
-    return drm.getDrmFabric()->fdToHandle(fd, reservedHandleData);
+    return drm.getDrmFabric()->exportHandle(fd, boHandle, reservedHandleData);
 }
 
 void DrmMemoryManager::closeInternalHandleWithReservedData(uint64_t &handle, uint32_t handleId, GraphicsAllocation *graphicsAllocation, void *reservedHandleData) {
@@ -25,6 +25,10 @@ void DrmMemoryManager::closeInternalHandleWithReservedData(uint64_t &handle, uin
         PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "handleClose for reservedHandleData returned %d\n", ret);
         DEBUG_BREAK_IF(ret != 0);
     }
+}
+
+bool DrmMemoryManager::isReservedHandleDataExportUnsupported(uint32_t rootDeviceIndex) const {
+    return !getDrm(rootDeviceIndex).getDrmFabric()->isAvailable();
 }
 
 int DrmMemoryManager::getImportHandleFromReservedHandleData(void *reservedHandleData, uint32_t rootDeviceIndex) {

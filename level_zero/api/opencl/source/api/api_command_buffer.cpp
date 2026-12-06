@@ -133,11 +133,9 @@ CL_API_ENTRY cl_command_buffer_khr CL_API_CALL clCreateCommandBufferKHR(
         return nullptr;
     }
 
-    // A command buffer may be enqueued again while an earlier replay is still executing. Without the
-    // patch preamble each execution resets the in-order counter from the host, under the running replay.
-    if (false == pCommandQueue->isOutOfOrder()) {
-        L0::CommandList::fromHandle(cmdListHandle)->setupPatchPreambleEnabled(true);
-    }
+    // A replay may be enqueued while an earlier one still executes; the patch preamble lets the GPU,
+    // not the host, program the return jump (and in-order counter) after the replay's dependencies.
+    L0::CommandList::fromHandle(cmdListHandle)->setupPatchPreambleEnabled(true);
     L0::CommandList::fromHandle(cmdListHandle)->setImageCopyOffloadAllowed(false);
 
     return new NEO::LEO::CommandBuffer(pCommandQueue->getContext(), pCommandQueue, cmdListHandle, properties);
@@ -582,6 +580,10 @@ CL_API_ENTRY cl_int CL_API_CALL clCommandFillImageKHR(
     if (pImage->isMultiDevice()) {
         return CL_INVALID_OPERATION;
     }
+    retVal = NEO::LEO::validateImageRegionAndOrigin(origin, region, pImage->getClImageDesc());
+    if (retVal != CL_SUCCESS) {
+        return retVal;
+    }
 
     auto result = pCommandBuffer->appendSyncPointBarrier(numSyncPointsInWaitList);
     if (result != ZE_RESULT_SUCCESS) {
@@ -721,6 +723,7 @@ CL_API_ENTRY cl_int CL_API_CALL clCommandNDRangeKernelKHR(
         }
         result = pCommandBuffer->appendSyncPointBarrier(numSyncPointsInWaitList);
         if (result == ZE_RESULT_SUCCESS) {
+            pKernel->addExecInfoAllocationsToResidency(pCommandBuffer->getL0Handle(), pDevice->getRootDeviceIndex());
             result = zeCommandListAppendLaunchKernel(pCommandBuffer->getL0Handle(), pKernel->getL0Handle(pDevice->getRootDeviceIndex()),
                                                      &wgc, nullptr, 0u, nullptr);
         }

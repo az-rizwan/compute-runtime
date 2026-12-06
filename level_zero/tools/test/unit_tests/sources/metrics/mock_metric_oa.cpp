@@ -86,6 +86,11 @@ void MetricContextFixture::setupDefaultMocksForMetricDevice(Mock<IMetricsDevice_
     metricDevice.GetParamsResult = &metricsDeviceParams;
 }
 
+void MetricContextFixture::addConcurrentGroup(MockOaConcurrentGroup &oaConcurrentGroup) {
+    this->metricsDevice.getConcurrentGroupResults.push_back(&oaConcurrentGroup.concurrentGroup);
+    this->metricsDeviceParams.ConcurrentGroupsCount = static_cast<uint32_t>(this->metricsDevice.getConcurrentGroupResults.size());
+}
+
 void MetricMultiDeviceFixture::setUp() {
     debugManager.flags.DisableProgrammableMetricsSupport.set(1);
     debugManager.flags.EnableImplicitScaling.set(1);
@@ -202,6 +207,11 @@ void MetricMultiDeviceFixture::setupDefaultMocksForMetricDevice(Mock<IMetricsDev
     metricDevice.GetParamsResult = &metricsDeviceParams;
 }
 
+void MetricMultiDeviceFixture::addConcurrentGroup(MockOaConcurrentGroup &oaConcurrentGroup) {
+    this->metricsDevice.getConcurrentGroupResults.push_back(&oaConcurrentGroup.concurrentGroup);
+    this->metricsDeviceParams.ConcurrentGroupsCount = static_cast<uint32_t>(this->metricsDevice.getConcurrentGroupResults.size());
+}
+
 void MetricStreamerMultiDeviceFixture::cleanup(zet_device_handle_t &hDevice, zet_metric_streamer_handle_t &hStreamer) {
 
     OaMetricStreamerImp *pStreamerImp = static_cast<OaMetricStreamerImp *>(MetricStreamer::fromHandle(hStreamer));
@@ -210,15 +220,15 @@ void MetricStreamerMultiDeviceFixture::cleanup(zet_device_handle_t &hDevice, zet
     for (size_t index = 0; index < l0Device.subDevices.size(); index++) {
         zet_metric_streamer_handle_t metricStreamerSubDeviceHandle = pStreamerImp->getMetricStreamers()[index];
         OaMetricStreamerImp *pStreamerSubDevImp = static_cast<OaMetricStreamerImp *>(MetricStreamer::fromHandle(metricStreamerSubDeviceHandle));
+        auto hMetricGroup = pStreamerSubDevImp->getMetricGroup();
+        const uint32_t domain = static_cast<OaMetricGroupImp *>(MetricGroup::fromHandle(hMetricGroup))->getConcurrentGroupIndex();
         auto device = l0Device.subDevices[index];
         auto &metricSource = device->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
         auto &metricsLibrary = metricSource.getMetricsLibrary();
-        metricSource.setMetricStreamer(nullptr);
+        metricSource.setMetricStreamer(domain, nullptr);
         metricsLibrary.release();
         delete pStreamerSubDevImp;
     }
-    auto &metricSource = devices[0]->getMetricDeviceContext().getMetricSource<OaMetricSourceImp>();
-    metricSource.setMetricStreamer(nullptr);
     delete pStreamerImp;
 }
 

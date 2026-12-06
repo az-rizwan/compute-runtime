@@ -17,7 +17,6 @@
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/debugger/debugger_l0.h"
 #include "shared/source/execution_environment/root_device_environment.h"
-#include "shared/source/gmm_helper/client_context/gmm_client_context.h"
 #include "shared/source/gmm_helper/gmm.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/resource_info.h"
@@ -391,7 +390,7 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
             const auto pauseSize = EncodeDebugPause<Family>::getSize(rootDeviceEnvironment, false);
             void *pauseCommands = listCmdBufferStream->getSpace(pauseSize);
             memset(pauseCommands, 0, pauseSize);
-            args.additionalCommands->push_back(pauseCommands);
+            args.outPauseBeforeWorkloadPtr = pauseCommands;
         }
     }
 
@@ -444,7 +443,8 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
     auto threadGroupCount = args.threadGroupStart ? threadDimsVec[0] * threadDimsVec[1] * threadDimsVec[2]
                                                   : walkerCmd.getThreadGroupIdXDimension() * walkerCmd.getThreadGroupIdYDimension() * walkerCmd.getThreadGroupIdZDimension();
     EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(idd, *args.device, hwInfo, threadDimsVec, threadGroupCount,
-                                                            kernelDescriptor.kernelMetadata.requiredThreadGroupDispatchSize, kernelDescriptor.kernelAttributes.numGrfRequired, threadsPerThreadGroup, walkerCmd);
+                                                            kernelDescriptor.kernelMetadata.requiredThreadGroupDispatchSize, kernelDescriptor.kernelAttributes.numGrfRequired, threadsPerThreadGroup,
+                                                            args.dispatchInterface->getSlmTotalSizePerThreadGroup() > 0, walkerCmd);
     PRINT_STRING(debugManager.flags.PrintKernelDispatchParameters.get(), stdout,
                  "kernel, %s, grfCount, %d, simdSize, %d, tilesCount, %d, implicitScaling, %s, slmTotalSize, %d, threadGroupCount, %d, threadsPerThreadGroup, %d, numberOfThreadsInGpgpuThreadGroup, %d, threadGroupDimensions, %d, %d, %d, threadGroupDispatchSize enum, %d\n",
                  kernelDescriptor.kernelMetadata.kernelName.c_str(),
@@ -549,7 +549,7 @@ bool EncodeDispatchKernel<Family>::encode(CommandContainer &container, EncodeDis
             const auto pauseSize = EncodeDebugPause<Family>::getSize(rootDeviceEnvironment, false);
             void *pauseCommands = listCmdBufferStream->getSpace(pauseSize);
             memset(pauseCommands, 0, pauseSize);
-            args.additionalCommands->push_back(pauseCommands);
+            args.outPauseAfterWorkloadPtr = pauseCommands;
         }
     }
     return true;
@@ -850,30 +850,27 @@ template <typename Family>
 inline void EncodeMediaInterfaceDescriptorLoad<Family>::encode(CommandContainer &container, IndirectHeap *childDsh) {}
 
 template <typename Family>
+uint32_t EncodeSurfaceState<Family>::getBufferMocsForCachePolicy(const EncodeSurfaceStateArgs &args, uint32_t mocs) {
+    const bool isConstantSurface = args.allocation && args.allocation->getAllocationType() == AllocationType::constantSurface;
+    const bool isL1CachingForced = mocs == args.gmmHelper->getL3EnabledMOCS() && debugManager.flags.ForceL1Caching.get() != 0;
+    if (isConstantSurface || isL1CachingForced) {
+        return args.gmmHelper->getL1EnabledMOCS();
+    }
+    return mocs;
+}
+
+template <typename Family>
 void EncodeSurfaceState<Family>::encodeExtraBufferParams(EncodeSurfaceStateArgs &args) {
     auto surfaceState = reinterpret_cast<R_SURFACE_STATE *>(args.outMemory);
     Gmm *gmm = args.allocation ? args.allocation->getDefaultGmm() : nullptr;
     uint32_t compressionFormat = 0;
 
-    bool setConstCachePolicy = false;
-    if (args.allocation && args.allocation->getAllocationType() == AllocationType::constantSurface) {
-        setConstCachePolicy = true;
-    }
-
-    if (surfaceState->getMemoryObjectControlState() == args.gmmHelper->getL3EnabledMOCS() &&
-        debugManager.flags.ForceL1Caching.get() != 0) {
-        setConstCachePolicy = true;
-    }
-
-    if (setConstCachePolicy == true) {
-        surfaceState->setMemoryObjectControlState(args.gmmHelper->getL1EnabledMOCS());
-    }
+    surfaceState->setMemoryObjectControlState(getBufferMocsForCachePolicy(args, surfaceState->getMemoryObjectControlState()));
 
     encodeExtraCacheSettings(surfaceState, args);
 
     if (EncodeSurfaceState<Family>::isAuxModeEnabled(surfaceState, gmm)) {
-        auto resourceFormat = gmm->gmmResourceInfo->getResourceFormat();
-        compressionFormat = args.gmmHelper->getClientContext()->getSurfaceStateCompressionFormat(resourceFormat);
+        compressionFormat = gmm->gmmResourceInfo->getSurfaceStateCompressionFormat();
 
         if (debugManager.flags.ForceBufferCompressionFormat.get() != -1) {
             compressionFormat = debugManager.flags.ForceBufferCompressionFormat.get();
@@ -1080,10 +1077,15 @@ void EncodeDispatchKernel<Family>::overrideDefaultValues(WalkerType &walkerCmd, 
 }
 
 template <typename Family>
+bool EncodeDispatchKernel<Family>::isDispatchAllWalkerCandidate(const RootDeviceEnvironment &rootDeviceEnvironment, uint32_t threadCount, uint32_t maxFrontEndThreads) {
+    return rootDeviceEnvironment.getProductHelper().adjustDispatchAllRequired(rootDeviceEnvironment) && threadCount < maxFrontEndThreads;
+}
+
+template <typename Family>
 template <typename WalkerType, typename InterfaceDescriptorType>
 void EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(InterfaceDescriptorType &interfaceDescriptor, const Device &device, const HardwareInfo &hwInfo,
                                                              const uint32_t *threadGroupDimensions, const uint32_t threadGroupCount, const uint32_t requiredThreadGroupDispatchSize,
-                                                             const uint32_t grfCount, const uint32_t threadsPerThreadGroup, WalkerType &walkerCmd) {
+                                                             const uint32_t grfCount, const uint32_t threadsPerThreadGroup, const bool usesSlm, WalkerType &walkerCmd) {
     const auto &productHelper = device.getProductHelper();
 
     if (requiredThreadGroupDispatchSize != 0) {
@@ -1183,6 +1185,10 @@ void EncodeDispatchKernel<Family>::encodeThreadGroupDispatch(InterfaceDescriptor
                 }
             }
         }
+
+        if (usesSlm && isDispatchAllWalkerCandidate(device.getRootDeviceEnvironment(), threadsPerThreadGroup * threadGroupCount, device.getDeviceInfo().maxFrontEndThreads)) {
+            interfaceDescriptor.setThreadGroupDispatchSize(InterfaceDescriptorType::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_1);
+        }
     }
 
     if (debugManager.flags.ForceThreadGroupDispatchSize.get() != -1) {
@@ -1213,7 +1219,7 @@ void EncodeSurfaceState<Family>::encodeExtraCacheSettings(R_SURFACE_STATE *surfa
         debugManager.flags.ForceAllResourcesUncached.get() == false) {
         cachePolicy = static_cast<L1_CACHE_CONTROL>(debugManager.flags.OverrideL1CacheControlInSurfaceState.get());
     }
-    surfaceState->setL1CacheControlCachePolicy(cachePolicy);
+    surfaceState->setL1CacheControl(cachePolicy);
 }
 
 template <typename Family>

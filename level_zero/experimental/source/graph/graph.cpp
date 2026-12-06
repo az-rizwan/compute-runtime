@@ -7,6 +7,9 @@
 
 #include "level_zero/experimental/source/graph/graph.h"
 
+#include "shared/source/command_stream/command_stream_receiver.h"
+#include "shared/source/command_stream/csr_definitions.h"
+#include "shared/source/command_stream/wait_status.h"
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/os_interface/product_helper.h"
@@ -18,14 +21,17 @@
 #include "level_zero/core/source/context/context.h"
 #include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/event/event.h"
+#include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
 #include "level_zero/core/source/helpers/pnext.h"
 #include "level_zero/core/source/kernel/kernel_imp.h"
 #include "level_zero/core/source/mutable_cmdlist/mutable_cmdlist.h"
+#include "level_zero/core/source/mutable_cmdlist/mutable_kernel_argument.h"
 #include "level_zero/driver_experimental/zex_cmdlist.h"
 #include "level_zero/driver_experimental/zex_graph.h"
 #include "level_zero/experimental/source/graph/graph_export.h"
 #include "level_zero/tools/source/metrics/metric.h"
 
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 #include <unordered_map>
@@ -86,7 +92,7 @@ inline void updateKernelArgumentForClosure(Closure<api> &closure, ClosureExterna
             auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(kernelHandle));
             auto &explicitArgs = kernel->getKernelDescriptor().payloadMappings.explicitArgs;
             auto arguments = externalStorage.getKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), closure.indirectArgs.argumentsId);
-            memcpy_s(arguments[argIndex], explicitArgs[argIndex].getTraits().argByValSize, argValue, argSize);
+            CommandList::setKernelStateArgument(explicitArgs[argIndex], arguments[argIndex], argSize, argValue);
         }
     }
 }
@@ -334,6 +340,13 @@ ze_result_t Graph::obtainGraphDumpSettings(const ze_base_desc_t *desc,
             case ZE_RECORD_REPLAY_GRAPH_EXT_DUMP_MODE_SIMPLE:
                 exportStyle = L0::GraphExportStyle::simple;
                 break;
+            case ZE_RECORD_REPLAY_GRAPH_EXT_DUMP_MODE_DETAILED_WITH_EVENT_NODES:
+                exportEventNodes = L0::GraphExportEventNodes::show;
+                break;
+            case ZE_RECORD_REPLAY_GRAPH_EXT_DUMP_MODE_SIMPLE_WITH_EVENT_NODES:
+                exportStyle = L0::GraphExportStyle::simple;
+                exportEventNodes = L0::GraphExportEventNodes::show;
+                break;
             default:
                 PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Could not recognize provided graph dump mode, mode: 0x%x.\n",
                              dumpDesc->mode);
@@ -357,11 +370,15 @@ void Graph::startCapturingFrom(L0::CommandList &captureSrc, bool isSubGraph) {
     captureSrc.getDeviceHandle(&this->captureTargetDesc.hDevice);
     this->captureTargetDesc.desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
     this->captureTargetDesc.desc.pNext = nullptr;
+    if (this->mutableGraph) {
+        this->enableMutableCommandList();
+    }
     this->captureTargetDesc.desc.flags = captureSrc.getCmdListFlags();
     if (this->captureTargetDesc.desc.flags & ZE_COMMAND_LIST_FLAG_IN_ORDER) {
         this->enableInOrderGraph();
     }
     this->captureTargetDesc.desc.commandQueueGroupOrdinal = captureSrc.getOrdinal();
+    this->captureTargetDesc.priority = captureSrc.getImmediateQueuePriority();
     if (isSubGraph) {
         this->executionTarget = &captureSrc;
     }
@@ -437,6 +454,262 @@ ze_result_t Graph::resumeCapturing() {
     return ZE_RESULT_SUCCESS;
 }
 
+auto GraphNode::updateKernelArgument(const ClosureExternalStorage::KernelArguments &storedKernelArguments, const void *argValue, size_t argSize, uint32_t argIndex) -> ze_result_t {
+    const auto &entry = this->getCurrentKernelEntry();
+    UNRECOVERABLE_IF(nullptr == entry.kernel);
+    if (ClosureExternalStorage::invalidKernelArgumentsId == entry.argumentsId) {
+        return entry.kernel->setArgumentValue(argIndex, argSize, argValue);
+    }
+    const auto &explicitArgs = entry.kernel->getKernelDescriptor().payloadMappings.explicitArgs;
+    if (argIndex >= explicitArgs.size()) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    return CommandList::setKernelStateArgument(explicitArgs[argIndex], storedKernelArguments[argIndex], argSize, argValue);
+}
+
+auto GraphNode::getCurrentKernelArguments() -> CurrentKernelArguments {
+    auto &entry = this->getCurrentKernelEntry();
+    UNRECOVERABLE_IF(nullptr == entry.kernel);
+    const auto &explicitArgs = entry.kernel->getKernelDescriptor().payloadMappings.explicitArgs;
+    const auto numKernelArguments = static_cast<uint32_t>(explicitArgs.size());
+    CurrentKernelArguments currentArguments;
+    currentArguments.reserve(numKernelArguments);
+    if (ClosureExternalStorage::invalidKernelArgumentsId == entry.argumentsId) {
+        if (entry.immediateValueBuffers.empty()) {
+            entry.immediateValueBuffers.resize(numKernelArguments);
+        }
+        for (uint32_t argIndex = 0u; argIndex < numKernelArguments; ++argIndex) {
+            currentArguments.push_back(entry.kernel->getArgumentValue(argIndex, entry.immediateValueBuffers[argIndex]));
+        }
+        return currentArguments;
+    }
+    const auto storedArguments = this->getStoredKernelArguments();
+    for (uint32_t argIndex = 0u; argIndex < numKernelArguments; ++argIndex) {
+        const auto &argDescriptor = explicitArgs[argIndex];
+        if (L0::MCL::isSlmKernelArgument(argDescriptor)) {
+            currentArguments.push_back({nullptr, *static_cast<const size_t *>(storedArguments[argIndex])});
+        } else {
+            currentArguments.push_back({storedArguments[argIndex], argDescriptor.getTraits().argByValSize});
+        }
+    }
+    return currentArguments;
+}
+
+auto GraphNode::addKernelEntry(ze_kernel_handle_t userKernel, const ze_group_count_t &groupCount) -> void {
+    auto &entry = this->kernelEntries.emplace_back();
+    entry.userKernel = userKernel;
+    entry.ownedKernel = static_cast<KernelImp *>(Kernel::fromHandle(userKernel))->makeDependentClone();
+    entry.kernel = entry.ownedKernel.get();
+    entry.groupCount = groupCount;
+}
+
+auto GraphNode::initializeGroupKernelEntriesWithArguments() -> void {
+    UNRECOVERABLE_IF(nullptr == this->externalStorage);
+    for (size_t entryIndex = appendedKernelEntryIndex + 1u; entryIndex < this->kernelEntries.size(); ++entryIndex) {
+        auto &entry = this->kernelEntries[entryIndex];
+        const auto &explicitArgs = entry.kernel->getKernelDescriptor().payloadMappings.explicitArgs;
+        entry.argumentsId = this->externalStorage->registerKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), nullptr);
+        const auto kernelGroupSize = entry.kernel->getGroupSize();
+        entry.groupSize = ze_group_size_t{kernelGroupSize[0], kernelGroupSize[1], kernelGroupSize[2]};
+    }
+}
+
+auto GraphNode::getKernelEntryClones() const -> std::vector<ze_kernel_handle_t> {
+    std::vector<ze_kernel_handle_t> clones;
+    clones.reserve(this->kernelEntries.size());
+    for (const auto &entry : this->kernelEntries) {
+        clones.push_back(entry.kernel->toHandle());
+    }
+    return clones;
+}
+
+auto Graph::getNodes(uint32_t *pGraphNodesCount, ze_graph_node_handle_t *phGraphNodes) -> ze_result_t {
+    if (false == this->mutableGraph) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    if (false == this->closed()) {
+        return ZE_RESULT_NOT_READY;
+    }
+
+    const auto graphNodesCount = static_cast<uint32_t>(this->graphNodes->size());
+    if (0U == *pGraphNodesCount) {
+        *pGraphNodesCount = graphNodesCount;
+        return ZE_RESULT_SUCCESS;
+    }
+
+    *pGraphNodesCount = std::min(*pGraphNodesCount, graphNodesCount);
+    if (nullptr != phGraphNodes) {
+        for (uint32_t i = 0U; i < *pGraphNodesCount; ++i) {
+            phGraphNodes[i] = (*this->graphNodes)[i]->toHandle();
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline const auto &getKernelExplicitArgs(const GraphNode &graphNode) {
+    return graphNode.getKernel()->getKernelDescriptor().payloadMappings.explicitArgs;
+}
+
+inline ze_result_t validateLaunchKernelArgumentsUpdate(const GraphNode &graphNode, const ze_graph_node_update_launch_kernel_exp_desc_t &launchKernelDesc) {
+    if (0u == (graphNode.getEffectiveFlags() & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT)) {
+        return ZE_RESULT_SUCCESS;
+    }
+    const auto &explicitArgs = getKernelExplicitArgs(graphNode);
+    if ((false == explicitArgs.empty()) && ((nullptr == launchKernelDesc.pArgSizes) || (nullptr == launchKernelDesc.pArgValues))) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    for (uint32_t argIndex = 0U; argIndex < explicitArgs.size(); ++argIndex) {
+        if (false == CommandList::isKernelStateArgumentSizeValid(explicitArgs[argIndex], launchKernelDesc.pArgSizes[argIndex])) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline ze_result_t validateKernelArgumentUpdate(const GraphNode &graphNode, const ze_graph_node_update_kernel_argument_exp_desc_t &kernelArgumentDesc) {
+    if (0u == (graphNode.getEffectiveFlags() & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    const auto &explicitArgs = getKernelExplicitArgs(graphNode);
+    if ((kernelArgumentDesc.argIndex >= explicitArgs.size()) ||
+        (false == CommandList::isKernelStateArgumentSizeValid(explicitArgs[kernelArgumentDesc.argIndex], kernelArgumentDesc.argSize))) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline ze_result_t validateGraphNodeUpdateDescriptors(const GraphNode &graphNode, const void *pUpdateDesc) {
+    if (nullptr == pUpdateDesc) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    const auto nodeFlags = graphNode.getEffectiveFlags();
+    auto desc = static_cast<const ze_base_desc_t *>(pUpdateDesc);
+    while (desc) {
+        if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_LAUNCH_KERNEL_EXP_DESC) {
+            if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION)) {
+                return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+            }
+            const auto result = validateLaunchKernelArgumentsUpdate(graphNode, *reinterpret_cast<const ze_graph_node_update_launch_kernel_exp_desc_t *>(desc));
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_KERNEL_ARGUMENT_EXP_DESC) {
+            const auto result = validateKernelArgumentUpdate(graphNode, *reinterpret_cast<const ze_graph_node_update_kernel_argument_exp_desc_t *>(desc));
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GROUP_COUNT_EXP_DESC) {
+            if (0u == (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT)) {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GROUP_SIZE_EXP_DESC) {
+            if (0u == (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE)) {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GLOBAL_OFFSET_EXP_DESC) {
+            if (0u == (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET)) {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            }
+        } else {
+            return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+        }
+        desc = static_cast<const ze_base_desc_t *>(desc->pNext);
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline ze_result_t validateGraphNodesUpdate(const GraphNodesContainer &graphNodes, uint32_t numNodes, const ze_graph_node_handle_t *phNodes, const void *const *ppUpdateDescs) {
+    for (uint32_t i = 0U; i < numNodes; ++i) {
+        if (nullptr == phNodes[i]) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+        const auto *graphNode = GraphNode::fromHandle(phNodes[i]);
+        const auto nodeIndex = graphNode->getIndex();
+        if ((nodeIndex >= graphNodes.size()) || (graphNodes[nodeIndex].get() != graphNode)) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+        const auto result = validateGraphNodeUpdateDescriptors(*graphNode, ppUpdateDescs[i]);
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline ze_result_t applyGraphNodeUpdateDescriptors(GraphNode &graphNode, const void *pUpdateDesc) {
+    const auto nodeFlags = graphNode.getEffectiveFlags();
+    const auto storedKernelArguments = graphNode.getStoredKernelArguments();
+    auto desc = static_cast<const ze_base_desc_t *>(pUpdateDesc);
+    while (desc) {
+        if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_LAUNCH_KERNEL_EXP_DESC) {
+            auto launchKernelDesc = reinterpret_cast<const ze_graph_node_update_launch_kernel_exp_desc_t *>(desc);
+            if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT)) {
+                const auto numKernelArguments = getKernelExplicitArgs(graphNode).size();
+                for (uint32_t argIndex = 0U; argIndex < numKernelArguments; ++argIndex) {
+                    const auto result = graphNode.updateKernelArgument(storedKernelArguments, launchKernelDesc->pArgValues[argIndex], launchKernelDesc->pArgSizes[argIndex], argIndex);
+                    if (ZE_RESULT_SUCCESS != result) {
+                        return result;
+                    }
+                }
+            }
+            if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT)) {
+                graphNode.updateGroupCount(launchKernelDesc->groupCount);
+            }
+            if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE)) {
+                auto result = graphNode.updateGroupSize(launchKernelDesc->groupSize);
+                if (ZE_RESULT_SUCCESS != result) {
+                    return result;
+                }
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_KERNEL_ARGUMENT_EXP_DESC) {
+            const auto kernelArgumentDesc = reinterpret_cast<const ze_graph_node_update_kernel_argument_exp_desc_t *>(desc);
+            const auto result = graphNode.updateKernelArgument(storedKernelArguments, kernelArgumentDesc->pArgValue, kernelArgumentDesc->argSize, kernelArgumentDesc->argIndex);
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GROUP_COUNT_EXP_DESC) {
+            auto groupCountDesc = reinterpret_cast<const ze_graph_node_update_group_count_exp_desc_t *>(desc);
+            graphNode.updateGroupCount(groupCountDesc->groupCount);
+        } else if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GLOBAL_OFFSET_EXP_DESC) {
+            auto globalOffsetDesc = reinterpret_cast<const ze_graph_node_update_global_offset_exp_desc_t *>(desc);
+            auto result = graphNode.updateGlobalOffset(globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ);
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        } else {
+            auto groupSizeDesc = reinterpret_cast<const ze_graph_node_update_group_size_exp_desc_t *>(desc);
+            auto result = graphNode.updateGroupSize(groupSizeDesc->groupSize);
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        }
+        desc = static_cast<const ze_base_desc_t *>(desc->pNext);
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+auto Graph::updateNodes(uint32_t numNodes, ze_graph_node_handle_t *phNodes, const void **ppUpdateDescs) -> ze_result_t {
+    if (false == this->mutableGraph) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    if (false == this->closed()) {
+        return ZE_RESULT_NOT_READY;
+    }
+
+    const auto validationResult = validateGraphNodesUpdate(this->getGraphNodes(), numNodes, phNodes, ppUpdateDescs);
+    if (ZE_RESULT_SUCCESS != validationResult) {
+        return validationResult;
+    }
+
+    for (uint32_t i = 0U; i < numNodes; ++i) {
+        auto result = applyGraphNodeUpdateDescriptors(*GraphNode::fromHandle(phNodes[i]), ppUpdateDescs[i]);
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
 void Graph::tryJoinOnNextCommand(L0::CommandList &childCmdList, L0::Event &joinEvent) {
     // A fork is always registered in the direct parent graph of the forked (child) command list.
     // For a direct join, that parent is 'this'. Transitive joins additionally allow the join event
@@ -471,7 +744,7 @@ void Graph::tryJoinOnNextCommand(L0::CommandList &childCmdList, L0::Event &joinE
 
 void Graph::forkTo(L0::CommandList &childCmdList, Graph *&child, L0::Event &forkEvent) {
     UNRECOVERABLE_IF(child || childCmdList.getGraphCaptureTarget()); // should not be capturing already
-    child = new Graph(this->ctx, false, this->orderedCommands.share());
+    child = new Graph(this->ctx, false, this->mutableGraph, this->orderedCommands.share(), this->graphNodes.share());
     child->parentGraph = this;
     child->startCapturingFrom(childCmdList, true);
     childCmdList.setGraphCaptureTarget(child);
@@ -521,11 +794,8 @@ ze_result_t GraphInternalEvents::addInternalEvent(L0::Event *originalEvent, ze_c
     if (false == isInternalEventDependency(originalEvent)) {
         return ZE_RESULT_SUCCESS;
     }
-    {
-        std::lock_guard lock(entriesMutex);
-        if (nullptr != getInternal(originalEvent)) {
-            return ZE_RESULT_SUCCESS;
-        }
+    if (nullptr != getInternal(originalEvent)) {
+        return ZE_RESULT_SUCCESS;
     }
 
     auto *device = originalEvent->getDevice();
@@ -554,26 +824,25 @@ ze_result_t GraphInternalEvents::addInternalEvent(L0::Event *originalEvent, ze_c
     return ZE_RESULT_SUCCESS;
 }
 
-void handleExternalCbSignalEvent(L0::Event *event, CbExternalEventInstantiateContext &cbEventContext) {
-    if ((nullptr == cbEventContext.cbEventInfoContainer) || (nullptr == event)) {
+void handleExternalCbSignalEvent(L0::Event *event, ClosureInstantiateContext &instantiateContext) {
+    if ((nullptr == instantiateContext.cbEventInfoContainer) || (nullptr == event)) {
         return;
     }
 
     if (event->isExternalForCurrentSignal()) {
-        cbEventContext.cbEventInfoContainer->addSignalCbEventInfo(event, cbEventContext.executorCommandList, event->getApiRequiredGraphExternalEvent());
-        cbEventContext.storedCbEventState.restoreToEvent(event);
+        instantiateContext.cbEventInfoContainer->addSignalCbEventInfo(event, instantiateContext.executorCommandList, event->getApiRequiredGraphExternalEvent());
+        instantiateContext.storedCbEventState.restoreToEvent(event);
     } else {
-        cbEventContext.cbEventInfoContainer->retainTimestampNodes(event->getInOrderExecEventHelper());
+        instantiateContext.cbEventInfoContainer->retainTimestampNodes(event->getInOrderExecEventHelper());
     }
 }
 
-void handleExternalCbWaitEvents(uint32_t numWaitEvents,
+bool isExternalWaitEventPresent(uint32_t numWaitEvents,
                                 ze_event_handle_t *phWaitEvents,
-                                CbExternalEventInstantiateContext &cbEventContext,
-                                L0::CommandList *executionTarget,
+                                const ClosureInstantiateContext &instantiateContext,
                                 bool apiRequiredExternalFlag) {
-    if (nullptr == cbEventContext.cbEventInfoContainer) {
-        return;
+    if (nullptr == instantiateContext.cbEventInfoContainer) {
+        return false;
     }
 
     bool isExternalEventPresent = apiRequiredExternalFlag;
@@ -581,14 +850,61 @@ void handleExternalCbWaitEvents(uint32_t numWaitEvents,
         auto event = L0::Event::fromHandle(phWaitEvents[i]);
         isExternalEventPresent |= event->isExternalEvent();
     }
-    if (isExternalEventPresent) {
-        uint64_t commandId = 0;
-        ze_mutable_command_id_ext_desc_t flagsDesc{ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXT_DESC};
-        flagsDesc.flags = ZE_MUTABLE_COMMAND_EXT_FLAG_WAIT_EVENTS;
-        static_cast<L0::MCL::MutableCommandList *>(executionTarget->asMutable())->getNextCommandId(&flagsDesc, 0, nullptr, &commandId);
+    return isExternalEventPresent;
+}
 
-        cbEventContext.cbEventInfoContainer->addWaitCbEventsInfo(numWaitEvents, phWaitEvents, commandId, executionTarget);
+void registerExternalCbWaitEvents(uint32_t numWaitEvents,
+                                  ze_event_handle_t *phWaitEvents,
+                                  ClosureInstantiateContext &instantiateContext,
+                                  L0::CommandList *executionTarget,
+                                  bool externalWaitEventPresent,
+                                  uint64_t commandId) {
+    if ((false == externalWaitEventPresent) || (nullptr == instantiateContext.cbEventInfoContainer)) {
+        return;
     }
+
+    if (ExecutableGraphNodeCommand::invalidCommandId == commandId) {
+        static_cast<L0::MCL::MutableCommandList *>(executionTarget->asMutable())->getNextCommandIdForGraphNode(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_WAIT_EVENTS, 0, nullptr, &commandId);
+    }
+
+    instantiateContext.cbEventInfoContainer->addWaitCbEventsInfo(numWaitEvents, phWaitEvents, commandId, executionTarget);
+}
+
+void handleExternalCbWaitEvents(uint32_t numWaitEvents,
+                                ze_event_handle_t *phWaitEvents,
+                                ClosureInstantiateContext &instantiateContext,
+                                L0::CommandList *executionTarget,
+                                bool apiRequiredExternalFlag) {
+    const bool externalWaitEventPresent = isExternalWaitEventPresent(numWaitEvents, phWaitEvents, instantiateContext, apiRequiredExternalFlag);
+    registerExternalCbWaitEvents(numWaitEvents, phWaitEvents, instantiateContext, executionTarget, externalWaitEventPresent, ExecutableGraphNodeCommand::invalidCommandId);
+}
+
+ze_result_t handleGraphNodeCommandWithExternalCbWaitEvents(ze_graph_node_handle_t graphNodeHandle,
+                                                           uint32_t numWaitEvents,
+                                                           ze_event_handle_t *phWaitEvents,
+                                                           ClosureInstantiateContext &instantiateContext,
+                                                           L0::CommandList *executionTarget) {
+    const bool externalWaitEventPresent = isExternalWaitEventPresent(numWaitEvents, phWaitEvents, instantiateContext, false);
+    uint64_t commandId = ExecutableGraphNodeCommand::invalidCommandId;
+    if ((nullptr != graphNodeHandle) && (nullptr != instantiateContext.nodeCommands)) {
+        const auto graphNode = GraphNode::fromHandle(graphNodeHandle);
+        ze_mutable_graph_node_exp_flags_t nodeFlags = graphNode->getFlags();
+        if ((0u != nodeFlags) && externalWaitEventPresent) {
+            nodeFlags |= ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_WAIT_EVENTS;
+        }
+        auto mutableCommandList = static_cast<L0::MCL::MutableCommandList *>(executionTarget->asMutable());
+        std::vector<ze_kernel_handle_t> kernelGroupClones;
+        if (0u != (graphNode->getEffectiveFlags() & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION)) {
+            kernelGroupClones = graphNode->getKernelEntryClones();
+        }
+        if (auto ret = mutableCommandList->getNextCommandIdForGraphNode(nodeFlags, static_cast<uint32_t>(kernelGroupClones.size()), kernelGroupClones.data(), &commandId); ZE_RESULT_SUCCESS != ret) {
+            return ret;
+        }
+        UNRECOVERABLE_IF(graphNode->getIndex() >= instantiateContext.nodeCommands->size());
+        (*instantiateContext.nodeCommands)[graphNode->getIndex()] = {commandId, executionTarget};
+    }
+    registerExternalCbWaitEvents(numWaitEvents, phWaitEvents, instantiateContext, executionTarget, externalWaitEventPresent, commandId);
+    return ZE_RESULT_SUCCESS;
 }
 
 SubstitutedWaitEvents substituteEventList(std::span<const ze_event_handle_t> events, const GraphInternalEvents *internalEvents, bool externalWaitEvents) {
@@ -623,26 +939,26 @@ InstantiationEventParams getEffectiveEventParams(const typename Closure<api>::Ap
                                                  IndirectArgsT &indirectArgs,
                                                  ClosureExternalStorage &externalStorage,
                                                  std::optional<EventParams> enforcedEvents,
-                                                 CbExternalEventInstantiateContext &cbEventsContext,
+                                                 ClosureInstantiateContext &instantiateContext,
                                                  const ExternalEventProperties &eventProperties) {
     if (enforcedEvents.has_value()) {
-        return {*enforcedEvents, cbEventsContext.internalEvents, eventProperties};
+        return {*enforcedEvents, instantiateContext.internalEvents, eventProperties};
     }
 
     auto waitEventsList = getClosureWaitEventsList<api>(apiArgs, indirectArgs, externalStorage);
     auto signalEventHandle = getClosureSignalEvent<api>(apiArgs);
     if (signalEventHandle) {
-        auto effectiveSignalEvent = cbEventsContext.internalEvents->getInternal(signalEventHandle);
+        auto effectiveSignalEvent = instantiateContext.internalEvents->getInternal(signalEventHandle);
         if (L0::Event::fromHandle(effectiveSignalEvent)->isExternalEvent() || eventProperties.signalEventExternal) {
-            UNRECOVERABLE_IF(nullptr == cbEventsContext.cbEventInfoContainer);
-            cbEventsContext.storedCbEventState.storeFromEvent(L0::Event::fromHandle(signalEventHandle));
+            UNRECOVERABLE_IF(nullptr == instantiateContext.cbEventInfoContainer);
+            instantiateContext.storedCbEventState.storeFromEvent(L0::Event::fromHandle(signalEventHandle));
         }
     }
     return {EventParams{
                 .hSignalEvent = signalEventHandle,
                 .numWaitEvents = static_cast<uint32_t>(waitEventsList.size()),
                 .phWaitEvents = waitEventsList.empty() ? nullptr : waitEventsList.data()},
-            cbEventsContext.internalEvents, eventProperties};
+            instantiateContext.internalEvents, eventProperties};
 }
 
 static auto hasSameTimestampNodes(const NEO::InOrderExecEventHelper &eventHelper,
@@ -826,25 +1142,104 @@ void ExternalCbEventInfoContainer::commitMclForExternalCbWaitEvents() {
     }
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopy>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopy>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ClosureExternalStorage::~ClosureExternalStorage() = default;
+
+inline const ze_graph_node_exp_desc_t *findGraphNodeDescriptor(const void *pNext) {
+    auto desc = static_cast<const ze_base_desc_t *>(pNext);
+    while (desc) {
+        if (desc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_EXP_DESC) {
+            return reinterpret_cast<const ze_graph_node_exp_desc_t *>(desc);
+        }
+        desc = static_cast<const ze_base_desc_t *>(desc->pNext);
+    }
+    return nullptr;
+}
+
+inline ze_result_t addGroupKernelEntries(GraphNode &graphNode, const void *pNext, ze_kernel_handle_t appendedKernel, const ze_group_count_t &groupCount) {
+    const auto kernelDataDesc = PNextRange(pNext).get<ze_mutable_kernel_data_exp_desc_t>(static_cast<ze_structure_type_t>(ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_DATA_EXP_DESC));
+    if ((nullptr == kernelDataDesc) || (0u == kernelDataDesc->numKernels)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    if (nullptr == kernelDataDesc->phKernelGroup) {
+        return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
+    std::unordered_set<ze_kernel_handle_t> collectedKernels;
+    collectedKernels.reserve(kernelDataDesc->numKernels);
+    graphNode.reserveKernelEntries(kernelDataDesc->numKernels);
+    for (uint32_t kernelIndex = 0u; kernelIndex < kernelDataDesc->numKernels; ++kernelIndex) {
+        const auto kernelHandle = kernelDataDesc->phKernelGroup[kernelIndex];
+        if (nullptr == kernelHandle) {
+            return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
+        }
+        if (collectedKernels.insert(kernelHandle).second && (appendedKernel != kernelHandle)) {
+            graphNode.addKernelEntry(kernelHandle, groupCount);
+        }
+    }
+    if (false == collectedKernels.contains(appendedKernel)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+inline void updateClonedGraphNodeHandlePointer(void *clonedPNext, ze_graph_node_handle_t *phNodeHandle) {
+    auto clonedGraphNodeDesc = const_cast<ze_graph_node_exp_desc_t *>(findGraphNodeDescriptor(clonedPNext));
+    UNRECOVERABLE_IF(nullptr == clonedGraphNodeDesc);
+    clonedGraphNodeDesc->phNodeHandle = phNodeHandle;
+}
+
+void updateGraphNodeReferences(ze_graph_node_handle_t graphNodeHandle, ze_group_count_t *groupCounts, ze_group_size_t *groupSizes) {
+    auto graphNode = GraphNode::fromHandle(graphNodeHandle);
+    graphNode->setGroupCounts(groupCounts);
+    graphNode->setGroupSizes(groupSizes);
+}
+
+inline ze_result_t createLaunchKernelGraphNode(const void *pNext, CapturedLaunchKernelState &state, ze_kernel_handle_t userKernel, KernelImp *kernel, const ze_group_count_t &groupCount, ClosureExternalStorage &externalStorage) {
+    auto graphNodeDesc = findGraphNodeDescriptor(pNext);
+    if (nullptr == graphNodeDesc) {
+        return ZE_RESULT_SUCCESS;
+    }
+    if (false == externalStorage.graphNodeCreationEnabled) {
+        updateClonedGraphNodeHandlePointer(state.clonedPNext, nullptr);
+        return ZE_RESULT_SUCCESS;
+    }
+    if (nullptr == graphNodeDesc->phNodeHandle) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    auto graphNode = std::make_unique<GraphNode>(ZE_GRAPH_NODE_EXP_TYPE_LAUNCH_KERNEL, graphNodeDesc->flags);
+    graphNode->setKernel(kernel);
+    graphNode->setUserKernel(userKernel);
+    if (0u != (resolveGraphNodeFlags(graphNodeDesc->flags) & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION)) {
+        if (auto result = addGroupKernelEntries(*graphNode, pNext, userKernel, groupCount); ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    state.graphNodeHandle = graphNode->toHandle();
+    *graphNodeDesc->phNodeHandle = state.graphNodeHandle;
+    updateClonedGraphNodeHandlePointer(state.clonedPNext, &state.graphNodeHandle);
+
+    externalStorage.graphNode = std::move(graphNode);
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopy>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopy>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryCopy(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.dstptr, apiArgs.srcptr, apiArgs.size, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendBarrier>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendBarrier>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendBarrier(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendWaitOnEvents>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitOnEvents>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendWaitOnEvents>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitOnEvents>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     return zeCommandListAppendWaitOnEvents(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), eventParams.numWaitEvents, eventParams.phWaitEvents);
 }
 
@@ -870,107 +1265,107 @@ Closure<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters>::IndirectArgs
     CommandList::freeClonedAppendEventExtensions(this->clonedPNext);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, indirectArgs.isGraphExternalFlagSet});
+ze_result_t Closure<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, indirectArgs.isGraphExternalFlagSet});
 
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, indirectArgs.isGraphExternalFlagSet);
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, indirectArgs.isGraphExternalFlagSet);
     return zeCommandListAppendWaitOnEventsWithParameters(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), indirectArgs.clonedPNext, eventParams.numWaitEvents, eventParams.phWaitEvents);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendWriteGlobalTimestamp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWriteGlobalTimestamp>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendWriteGlobalTimestamp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWriteGlobalTimestamp>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendWriteGlobalTimestamp(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.dstptr, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryRangesBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryRangesBarrier>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryRangesBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryRangesBarrier>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryRangesBarrier(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.numRanges, getOptionalData(indirectArgs.rangeSizes), const_cast<const void **>(getOptionalData(indirectArgs.ranges)),
                                                          eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryFill>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryFill>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryFill>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryFill>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryFill(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.ptr, getOptionalData(indirectArgs.pattern), apiArgs.patternSize, apiArgs.size,
                                                 eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyRegion>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyRegion>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyRegion>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyRegion>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryCopyRegion(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.dstptr, externalStorage.getCopyRegion(indirectArgs.dstRegion), apiArgs.dstPitch, apiArgs.dstSlicePitch,
                                                       apiArgs.srcptr, externalStorage.getCopyRegion(indirectArgs.srcRegion), apiArgs.srcPitch, apiArgs.srcSlicePitch,
                                                       eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyFromContext>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyFromContext>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyFromContext>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyFromContext>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryCopyFromContext(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.dstptr, apiArgs.hContextSrc, apiArgs.srcptr, apiArgs.size,
                                                            eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopy>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopy>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopy>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopy>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopy(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.hDstImage, apiArgs.hSrcImage,
                                                eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyRegion>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyRegion>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyRegion>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyRegion>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopyRegion(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.hDstImage, apiArgs.hSrcImage, externalStorage.getImageRegion(indirectArgs.dstRegion), externalStorage.getImageRegion(indirectArgs.srcRegion),
                                                      eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyToMemory>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyToMemory>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyToMemory>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyToMemory>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopyToMemory(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                        apiArgs.dstptr,
                                                        apiArgs.hSrcImage,
                                                        externalStorage.getImageRegion(indirectArgs.srcRegion),
                                                        eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyFromMemory>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyFromMemory>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyFromMemory>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyFromMemory>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopyFromMemory(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                          apiArgs.hDstImage,
                                                          apiArgs.srcptr,
                                                          externalStorage.getImageRegion(indirectArgs.dstRegion),
                                                          eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryPrefetch>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryPrefetch>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     return zeCommandListAppendMemoryPrefetch(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                              apiArgs.ptr,
                                              apiArgs.size);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemAdvise>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemAdvise>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     return zeCommandListAppendMemAdvise(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                         apiArgs.hDevice,
                                         apiArgs.ptr,
@@ -978,10 +1373,10 @@ ze_result_t Closure<CaptureApi::zeCommandListAppendMemAdvise>::instantiateTo(L0:
                                         apiArgs.advice);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendSignalEvent>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalEvent>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
+ze_result_t Closure<CaptureApi::zeCommandListAppendSignalEvent>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalEvent>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
     auto result = zeCommandListAppendSignalEvent(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), eventParams.hSignalEvent);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1006,58 +1401,58 @@ Closure<CaptureApi::zeCommandListAppendSignalEventWithParameters>::IndirectArgs:
     CommandList::freeClonedAppendEventExtensions(this->clonedPNext);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendSignalEventWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalEventWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {indirectArgs.isGraphExternalFlagSet, false});
+ze_result_t Closure<CaptureApi::zeCommandListAppendSignalEventWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalEventWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {indirectArgs.isGraphExternalFlagSet, false});
     auto result = zeCommandListAppendSignalEventWithParameters(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), indirectArgs.clonedPNext, eventParams.hSignalEvent);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendEventReset>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
+ze_result_t Closure<CaptureApi::zeCommandListAppendEventReset>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
     return zeCommandListAppendEventReset(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.hEvent);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendQueryKernelTimestamps>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendQueryKernelTimestamps>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
-    auto queryEvents = substituteEventList(indirectArgs.events, cbEventContext.internalEvents, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendQueryKernelTimestamps>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendQueryKernelTimestamps>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
+    auto queryEvents = substituteEventList(indirectArgs.events, instantiateContext.internalEvents, false);
     auto result = zeCommandListAppendQueryKernelTimestamps(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                            apiArgs.numEvents,
                                                            getOptionalData(queryEvents),
                                                            apiArgs.dstptr,
                                                            getOptionalData(indirectArgs.offsets),
                                                            eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendSignalExternalSemaphoreExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalExternalSemaphoreExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendSignalExternalSemaphoreExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendSignalExternalSemaphoreExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendSignalExternalSemaphoreExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                                 apiArgs.numSemaphores,
                                                                 const_cast<ze_external_semaphore_ext_handle_t *>(getOptionalData(indirectArgs.semaphores)),
                                                                 const_cast<ze_external_semaphore_signal_params_ext_t *>(&indirectArgs.signalParams),
                                                                 eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendWaitExternalSemaphoreExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitExternalSemaphoreExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendWaitExternalSemaphoreExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendWaitExternalSemaphoreExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendWaitExternalSemaphoreExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                               apiArgs.numSemaphores,
                                                               const_cast<ze_external_semaphore_ext_handle_t *>(getOptionalData(indirectArgs.semaphores)),
                                                               const_cast<ze_external_semaphore_wait_params_ext_t *>(&indirectArgs.waitParams),
                                                               eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyToMemoryExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyToMemoryExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyToMemoryExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyToMemoryExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopyToMemoryExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                           apiArgs.dstptr,
                                                           apiArgs.hSrcImage,
@@ -1065,13 +1460,13 @@ ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyToMemoryExt>::instan
                                                           apiArgs.destRowPitch,
                                                           apiArgs.destSlicePitch,
                                                           eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendImageCopyFromMemoryExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList),
                                                             apiArgs.hDstImage,
                                                             apiArgs.srcptr,
@@ -1079,35 +1474,35 @@ ze_result_t Closure<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt>::inst
                                                             apiArgs.srcRowPitch,
                                                             apiArgs.srcSlicePitch,
                                                             eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zetCommandListAppendMetricStreamerMarker>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zetCommandListAppendMetricStreamerMarker>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     auto *target = resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList);
     return target->appendMetricStreamerMarker(apiArgs.hMetricStreamer, apiArgs.value);
 }
 
-ze_result_t Closure<CaptureApi::zetCommandListAppendMetricQueryBegin>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zetCommandListAppendMetricQueryBegin>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     auto *target = resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList);
     return target->appendMetricQueryBegin(apiArgs.hMetricQuery);
 }
 
-ze_result_t Closure<CaptureApi::zetCommandListAppendMetricQueryEnd>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zetCommandListAppendMetricQueryEnd>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zetCommandListAppendMetricQueryEnd>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zetCommandListAppendMetricQueryEnd>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto *target = resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList);
     auto result = target->appendMetricQueryEnd(apiArgs.hMetricQuery, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zetCommandListAppendMetricMemoryBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zetCommandListAppendMetricMemoryBarrier>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     auto *target = resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList);
     return target->appendMetricMemoryBarrier();
 }
 
-ze_result_t Closure<CaptureApi::zetCommandListAppendMarkerExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zetCommandListAppendMarkerExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &, ClosureInstantiateContext &, std::optional<EventParams>) const {
     return L0::metricAppendMarker(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.hMetricGroup, apiArgs.value);
 }
 
@@ -1117,12 +1512,12 @@ Closure<CaptureApi::zeCommandListAppendLaunchKernel>::IndirectArgs::IndirectArgs
     this->capturedKernel = kernel->makeDependentClone();
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernel>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernel>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernel>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernel>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto *kernelHandle = this->indirectArgs.capturedKernel.get();
     auto result = zeCommandListAppendLaunchKernel(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), kernelHandle, &indirectArgs.launchKernelArgs, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1132,12 +1527,12 @@ Closure<CaptureApi::zeCommandListAppendLaunchCooperativeKernel>::IndirectArgs::I
     this->capturedKernel = kernel->makeDependentClone();
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchCooperativeKernel>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchCooperativeKernel>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchCooperativeKernel>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchCooperativeKernel>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto *kernelHandle = this->indirectArgs.capturedKernel.get();
     auto result = zeCommandListAppendLaunchCooperativeKernel(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), kernelHandle, &indirectArgs.launchKernelArgs, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1146,12 +1541,12 @@ Closure<CaptureApi::zeCommandListAppendLaunchKernelIndirect>::IndirectArgs::Indi
     this->capturedKernel = kernel->makeDependentClone();
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelIndirect>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelIndirect>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelIndirect>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelIndirect>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
     // Indirect launches reject mutable command IDs, so external waits keep their existing behavior.
     auto *kernelHandle = this->indirectArgs.capturedKernel.get();
     auto result = zeCommandListAppendLaunchKernelIndirect(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), kernelHandle, apiArgs.launchArgsBuffer, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1163,54 +1558,54 @@ Closure<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect>::IndirectA
     }
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
     // Indirect launches reject mutable command IDs, so external waits keep their existing behavior.
     std::vector<ze_kernel_handle_t> phKernelClones(apiArgs.numKernels);
     for (uint32_t i{0U}; i < apiArgs.numKernels; ++i) {
         phKernelClones[i] = this->indirectArgs.capturedKernels[i].get();
     }
     auto result = zeCommandListAppendLaunchMultipleKernelsIndirect(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.numKernels, phKernelClones.data(), apiArgs.pCountBuffer, apiArgs.launchArgsBuffer, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::IndirectArgs::IndirectArgs(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : IndirectArgsWithWaitEvents(apiArgs, externalStorage) {
-    this->groupCounts = *apiArgs.pGroupCounts;
-
-    externalStorage.lastResult = CommandList::cloneAppendKernelExtensions(reinterpret_cast<const ze_base_desc_t *>(apiArgs.pNext), this->clonedPNext);
-    if (externalStorage.lastResult == ZE_RESULT_SUCCESS) {
-        auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(apiArgs.kernelHandle));
-        this->capturedKernel = kernel->makeDependentClone();
-    }
-}
-
-auto Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::IndirectArgs::operator=(IndirectArgs &&other) noexcept -> IndirectArgs & {
-    if (this != &other) {
-        IndirectArgsWithWaitEvents::operator=(std::move(static_cast<IndirectArgsWithWaitEvents &>(other)));
-        groupCounts = other.groupCounts;
-        CommandList::freeClonedAppendKernelExtensions(clonedPNext);
-        clonedPNext = std::exchange(other.clonedPNext, nullptr);
-        capturedKernel = std::move(other.capturedKernel);
-    }
-    return *this;
-}
-
-Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::IndirectArgs::~IndirectArgs() {
+CapturedLaunchKernelState::~CapturedLaunchKernelState() {
     CommandList::freeClonedAppendKernelExtensions(this->clonedPNext);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
-    auto *kernelHandle = this->indirectArgs.capturedKernel.get();
-    auto result = zeCommandListAppendLaunchKernelWithParameters(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), kernelHandle, &indirectArgs.groupCounts, indirectArgs.clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::IndirectArgs::IndirectArgs(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : IndirectArgsWithWaitEvents(apiArgs, externalStorage), capturedLaunchKernelState(std::make_unique<CapturedLaunchKernelState>()) {
+    this->groupCounts = *apiArgs.pGroupCounts;
+
+    auto &state = *this->capturedLaunchKernelState;
+    externalStorage.lastResult = CommandList::cloneAppendKernelExtensions(reinterpret_cast<const ze_base_desc_t *>(apiArgs.pNext), state.clonedPNext);
+    if (externalStorage.lastResult == ZE_RESULT_SUCCESS) {
+        auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(apiArgs.kernelHandle));
+        this->capturedKernel = kernel->makeDependentClone();
+        externalStorage.lastResult = createLaunchKernelGraphNode(apiArgs.pNext, state, apiArgs.kernelHandle, this->capturedKernel.get(), this->groupCounts, externalStorage);
+    }
+}
+
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    if (auto ret = handleGraphNodeCommandWithExternalCbWaitEvents(this->indirectArgs.capturedLaunchKernelState->graphNodeHandle, eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget); ZE_RESULT_SUCCESS != ret) {
+        return ret;
+    }
+    ze_kernel_handle_t kernelHandle = this->indirectArgs.capturedKernel.get();
+    auto groupCounts = this->indirectArgs.groupCounts;
+    if (const auto graphNodeHandle = this->indirectArgs.capturedLaunchKernelState->graphNodeHandle; nullptr != graphNodeHandle) {
+        const auto graphNode = GraphNode::fromHandle(graphNodeHandle);
+        kernelHandle = graphNode->getKernel()->toHandle();
+        groupCounts = graphNode->getCurrentGroupCount();
+    }
+    auto result = zeCommandListAppendLaunchKernelWithParameters(resolveExecutionTargetForInstantiate(executionTarget, this->apiArgs.hCommandList), kernelHandle, &groupCounts, this->indirectArgs.capturedLaunchKernelState->clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::IndirectArgs::IndirectArgs(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : IndirectArgsWithWaitEvents(apiArgs, externalStorage) {
-    externalStorage.lastResult = CommandList::cloneAppendKernelExtensions(reinterpret_cast<const ze_base_desc_t *>(apiArgs.pNext), this->clonedPNext);
+Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::IndirectArgs::IndirectArgs(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : IndirectArgsWithWaitEvents(apiArgs, externalStorage), capturedLaunchKernelState(std::make_unique<CapturedLaunchKernelState>()) {
+    auto &state = *this->capturedLaunchKernelState;
+    externalStorage.lastResult = CommandList::cloneAppendKernelExtensions(reinterpret_cast<const ze_base_desc_t *>(apiArgs.pNext), state.clonedPNext);
     if (externalStorage.lastResult == ZE_RESULT_SUCCESS) {
         auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(apiArgs.kernelHandle));
         externalStorage.lastResult = CommandList::setKernelState(kernel, apiArgs.groupSizes, apiArgs.pArguments);
@@ -1219,34 +1614,38 @@ Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::IndirectArgs:
             this->argumentsId = externalStorage.registerKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), apiArgs.pArguments);
 
             this->capturedKernel = kernel->makeDependentClone();
+            externalStorage.lastResult = createLaunchKernelGraphNode(apiArgs.pNext, state, apiArgs.kernelHandle, this->capturedKernel.get(), apiArgs.groupCounts, externalStorage);
+            if (nullptr != state.graphNodeHandle) {
+                auto graphNode = GraphNode::fromHandle(state.graphNodeHandle);
+                graphNode->setArgumentsId(this->argumentsId);
+                graphNode->setExternalStorage(&externalStorage);
+                graphNode->initializeGroupKernelEntriesWithArguments();
+            }
         }
     }
 }
 
-auto Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::IndirectArgs::operator=(IndirectArgs &&other) noexcept -> IndirectArgs & {
-    if (this != &other) {
-        IndirectArgsWithWaitEvents::operator=(std::move(static_cast<IndirectArgsWithWaitEvents &>(other)));
-        CommandList::freeClonedAppendKernelExtensions(clonedPNext);
-        clonedPNext = std::exchange(other.clonedPNext, nullptr);
-        argumentsId = other.argumentsId;
-        capturedKernel = std::move(other.capturedKernel);
+ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    if (auto ret = handleGraphNodeCommandWithExternalCbWaitEvents(this->indirectArgs.capturedLaunchKernelState->graphNodeHandle, eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget); ZE_RESULT_SUCCESS != ret) {
+        return ret;
     }
-    return *this;
-}
-
-Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::IndirectArgs::~IndirectArgs() {
-    CommandList::freeClonedAppendKernelExtensions(this->clonedPNext);
-}
-
-ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
-    auto *kernelHandle = this->indirectArgs.capturedKernel.get();
-    auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(kernelHandle));
-    auto &explicitArgs = kernel->getKernelDescriptor().payloadMappings.explicitArgs;
-    auto arguments = externalStorage.getKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), this->indirectArgs.argumentsId);
-    auto result = zeCommandListAppendLaunchKernelWithArguments(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), kernelHandle, apiArgs.groupCounts, apiArgs.groupSizes, arguments.data(), this->indirectArgs.clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    ze_kernel_handle_t kernelHandle = this->indirectArgs.capturedKernel.get();
+    auto groupCounts = this->apiArgs.groupCounts;
+    auto groupSizes = this->apiArgs.groupSizes;
+    ClosureExternalStorage::KernelArguments arguments;
+    if (const auto graphNodeHandle = this->indirectArgs.capturedLaunchKernelState->graphNodeHandle; nullptr != graphNodeHandle) {
+        const auto graphNode = GraphNode::fromHandle(graphNodeHandle);
+        kernelHandle = graphNode->getKernel()->toHandle();
+        groupCounts = graphNode->getCurrentGroupCount();
+        groupSizes = graphNode->getCurrentGroupSize();
+        arguments = graphNode->getStoredKernelArguments();
+    } else {
+        const auto &explicitArgs = this->indirectArgs.capturedKernel->getKernelDescriptor().payloadMappings.explicitArgs;
+        arguments = externalStorage.getKernelArguments(std::span(explicitArgs.begin(), explicitArgs.end()), this->indirectArgs.argumentsId);
+    }
+    auto result = zeCommandListAppendLaunchKernelWithArguments(resolveExecutionTargetForInstantiate(executionTarget, this->apiArgs.hCommandList), kernelHandle, groupCounts, groupSizes, arguments.data(), this->indirectArgs.capturedLaunchKernelState->clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1267,11 +1666,11 @@ Closure<CaptureApi::zeCommandListAppendMemoryCopyWithParameters>::IndirectArgs::
     CommandList::freeClonedAppendMemoryCopyExtensions(this->clonedPNext);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryCopyWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryCopyWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryCopyWithParameters(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.dstptr, apiArgs.srcptr, apiArgs.size, indirectArgs.clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
@@ -1296,41 +1695,41 @@ Closure<CaptureApi::zeCommandListAppendMemoryFillWithParameters>::IndirectArgs::
     CommandList::freeClonedAppendMemoryCopyExtensions(this->clonedPNext);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryFillWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryFillWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+ze_result_t Closure<CaptureApi::zeCommandListAppendMemoryFillWithParameters>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendMemoryFillWithParameters>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = zeCommandListAppendMemoryFillWithParameters(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.ptr, getOptionalData(indirectArgs.pattern), apiArgs.patternSize, apiArgs.size, indirectArgs.clonedPNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListAppendHostFunction>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
+ze_result_t Closure<CaptureApi::zeCommandListAppendHostFunction>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
     // if pNext exist, it must be cloned and stored in indirectArgs, IndirectArgs needs to have ctor cloning it, move ctor handling passing this raw pointer and dtor to free it
     UNRECOVERABLE_IF(apiArgs.pNext != nullptr);
-    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendHostFunction>(apiArgs, indirectArgs, externalStorage, enforcedEvents, cbEventContext, {false, false});
-    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, cbEventContext, executionTarget, false);
+    auto eventParams = getEffectiveEventParams<CaptureApi::zeCommandListAppendHostFunction>(apiArgs, indirectArgs, externalStorage, enforcedEvents, instantiateContext, {false, false});
+    handleExternalCbWaitEvents(eventParams.numWaitEvents, eventParams.phWaitEvents, instantiateContext, executionTarget, false);
     auto result = L0::zeCommandListAppendHostFunction(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), apiArgs.pHostFunction, apiArgs.pUserData, apiArgs.pNext, eventParams.hSignalEvent, eventParams.numWaitEvents, eventParams.phWaitEvents);
-    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), cbEventContext);
+    handleExternalCbSignalEvent(L0::Event::fromHandle(eventParams.hSignalEvent), instantiateContext);
     return result;
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &, std::optional<EventParams>) const {
     uint64_t commandId = indirectArgs.commandId;
     return zeCommandListGetNextCommandIdExp(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), &indirectArgs.desc, &commandId);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExp>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &, std::optional<EventParams>) const {
     uint64_t commandId = indirectArgs.commandId;
     auto kernelHandles = indirectArgs.kernels.empty() ? nullptr : const_cast<ze_kernel_handle_t *>(indirectArgs.kernels.data());
     return zeCommandListGetNextCommandIdWithKernelsExp(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), &indirectArgs.desc, static_cast<uint32_t>(indirectArgs.kernels.size()), kernelHandles, &commandId);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &, std::optional<EventParams>) const {
     uint64_t commandId = indirectArgs.commandId;
     return zeCommandListGetNextCommandIdExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), &indirectArgs.desc, &commandId);
 }
 
-ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &, std::optional<EventParams>) const {
+ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExt>::instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &, std::optional<EventParams>) const {
     uint64_t commandId = indirectArgs.commandId;
     auto kernelHandles = indirectArgs.kernels.empty() ? nullptr : const_cast<ze_kernel_handle_t *>(indirectArgs.kernels.data());
     return zeCommandListGetNextCommandIdWithKernelsExt(resolveExecutionTargetForInstantiate(executionTarget, apiArgs.hCommandList), &indirectArgs.desc, static_cast<uint32_t>(indirectArgs.kernels.size()), kernelHandles, &commandId);
@@ -1527,7 +1926,7 @@ ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect
 ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>::invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const {
     auto cb = reinterpret_cast<ze_result_t(ZE_VISITOR_CCONV *)(ze_command_list_handle_t, ze_kernel_handle_t, const ze_group_count_t *, const void *, ze_event_handle_t, uint32_t, ze_event_handle_t *, void *)>(visitorCallback);
     auto waitEventsList = getClosureWaitEventsList<CaptureApi::zeCommandListAppendLaunchKernelWithParameters>(apiArgs, indirectArgs, externalStorage);
-    return cb(apiArgs.hCommandList, indirectArgs.capturedKernel.get(), &indirectArgs.groupCounts, indirectArgs.clonedPNext,
+    return cb(this->apiArgs.hCommandList, this->indirectArgs.capturedKernel.get(), &this->indirectArgs.groupCounts, this->indirectArgs.capturedLaunchKernelState->clonedPNext,
               apiArgs.hSignalEvent, static_cast<uint32_t>(waitEventsList.size()), waitEventsList.empty() ? nullptr : waitEventsList.data(), userData);
 }
 
@@ -1538,7 +1937,7 @@ ze_result_t Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments>::i
     auto kernel = static_cast<KernelImp *>(Kernel::fromHandle(kernelHandle));
     auto &explicitArgs = kernel->getKernelDescriptor().payloadMappings.explicitArgs;
     auto arguments = externalStorage.getKernelArguments(explicitArgs, this->indirectArgs.argumentsId);
-    return cb(apiArgs.hCommandList, kernelHandle, apiArgs.groupCounts, apiArgs.groupSizes, arguments.data(), indirectArgs.clonedPNext,
+    return cb(this->apiArgs.hCommandList, kernelHandle, this->apiArgs.groupCounts, this->apiArgs.groupSizes, arguments.data(), this->indirectArgs.capturedLaunchKernelState->clonedPNext,
               apiArgs.hSignalEvent, static_cast<uint32_t>(waitEventsList.size()), waitEventsList.empty() ? nullptr : waitEventsList.data(), userData);
 }
 
@@ -1617,11 +2016,17 @@ ze_result_t Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExt>::in
 }
 
 ExecutableGraph::ExecutableGraph(WeaklyShared<OrderedExecutableSegmentsList> &&orderedCommands,
-                                 WeaklyShared<ExternalCbEventInfoContainer> &&externalCbEvent) : orderedCommands(std::move(orderedCommands)),
-                                                                                                 externalCbEventStorage(std::move(externalCbEvent)) {
+                                 WeaklyShared<ExternalCbEventInfoContainer> &&externalCbEvent,
+                                 WeaklyShared<ExecutableGraphNodeCommands> &&nodeCommands) : orderedCommands(std::move(orderedCommands)),
+                                                                                             externalCbEventStorage(std::move(externalCbEvent)),
+                                                                                             nodeCommands(std::move(nodeCommands)) {
     int32_t overrideDisablePatchingPreamble = NEO::debugManager.flags.ForceDisableGraphPatchPreamble.get();
     if (overrideDisablePatchingPreamble != -1) {
         this->usePatchingPreamble = (overrideDisablePatchingPreamble == 0);
+    }
+    const int32_t overrideImplicitSyncMutation = NEO::debugManager.flags.ForceGraphImplicitSyncMutation.get();
+    if (overrideImplicitSyncMutation != -1) {
+        this->implicitSyncMutation = (overrideImplicitSyncMutation == 1);
     }
 }
 
@@ -1656,7 +2061,8 @@ L0::CommandList *ExecutableGraph::allocateAndAddCommandListSubmissionNode(uint32
 
 void prepareExecSubGraphs(const Graph &currLevelSrc, ExecutableGraph &parent, std::unordered_map<const Graph *, ExecSubGraphBuilder> &subgraphs) {
     std::unique_ptr<ExecutableGraph> currLevelDst = std::make_unique<ExecutableGraph>(parent.getOrderedCommands().share(),
-                                                                                      parent.getExternalCbEventInfoContainer().share());
+                                                                                      parent.getExternalCbEventInfoContainer().share(),
+                                                                                      parent.getNodeCommands().share());
     subgraphs[&currLevelSrc] = {currLevelDst.get()};
     for (auto &child : currLevelSrc.getSubgraphs()) {
         prepareExecSubGraphs(*child, *currLevelDst, subgraphs);
@@ -1775,15 +2181,19 @@ void ExecGraphBuilder::finalize(const GraphInstatiateSettings &settings) {
 
 ze_result_t ExecutableGraph::instantiateFrom(Graph &rootSrc, const GraphInstatiateSettings &settings) {
     this->src = &rootSrc;
-    this->patchPreambleBarrierSupported = L0::Device::fromHandle(rootSrc.getCaptureTargetDesc().hDevice)->getProductHelper().isGraphPatchPreambleBarrierSupported();
+    this->patchPreambleBarrierSupported = L0::Device::fromHandle(rootSrc.getCaptureTargetDesc().hDevice)->getL0GfxCoreHelper().isGraphPatchPreambleBarrierSupported(rootSrc.getPatchPreambleCrossSync());
     rootSrc.getInternalEvents().unbindInternalEvents();
     ExecGraphBuilder builder{rootSrc, *this};
+    this->nodeCommands->resize(rootSrc.getGraphNodes().size());
     const auto &allCommands = rootSrc.getOrderedCommands();
     for (const auto &segment : allCommands) {
         auto err = builder.getSubGraphBuilder(segment.subgraph).dst->instantiateFrom(segment, builder, settings);
         if (ZE_RESULT_SUCCESS != err) {
             return err;
         }
+    }
+    for (const auto &nodeCommand : *this->nodeCommands) {
+        UNRECOVERABLE_IF(nullptr == nodeCommand.commandList);
     }
     builder.finalize(settings);
     this->trailingEventsPool = builder.releaseTrailingEventsPool();
@@ -1808,9 +2218,10 @@ ze_result_t ExecutableGraph::instantiateFrom(const OrderedCommandsSegment &segme
     this->executionTarget = this->src->getExecutionTarget();
     auto &segmentBuilder = builder.getSubGraphBuilder(segment.subgraph);
 
-    CbExternalEventInstantiateContext externalCbEventsContext{this->getExternalCbEventInfoContainer().get(),
-                                                              this->executionTarget,
-                                                              &builder.getRootSrc().getInternalEvents()};
+    ClosureInstantiateContext instantiateContext{this->getExternalCbEventInfoContainer().get(),
+                                                 this->executionTarget,
+                                                 &builder.getRootSrc().getInternalEvents(),
+                                                 this->getNodeCommands().get()};
 
     if (segment.empty() == false) {
         const auto &allCommands = src->getCapturedCommands();
@@ -1836,10 +2247,10 @@ ze_result_t ExecutableGraph::instantiateFrom(const OrderedCommandsSegment &segme
             switch (static_cast<CaptureApi>(cmd.index())) {
             default:
                 break;
-#define RR_CAPTURED_API(X)                                                                                                               \
-    case CaptureApi::X: {                                                                                                                \
-        const auto &closure = std::get<static_cast<size_t>(CaptureApi::X)>(cmd);                                                         \
-        err = closure.instantiateTo(segmentBuilder.currCmdList, this->src->getExternalStorage(), externalCbEventsContext, std::nullopt); \
+#define RR_CAPTURED_API(X)                                                                                                          \
+    case CaptureApi::X: {                                                                                                           \
+        const auto &closure = std::get<static_cast<size_t>(CaptureApi::X)>(cmd);                                                    \
+        err = closure.instantiateTo(segmentBuilder.currCmdList, this->src->getExternalStorage(), instantiateContext, std::nullopt); \
     } break;
                 RR_CAPTURED_APIS()
 #undef RR_CAPTURED_API
@@ -1856,11 +2267,149 @@ ze_result_t ExecutableGraph::instantiateFrom(const OrderedCommandsSegment &segme
     return ZE_RESULT_SUCCESS;
 }
 
+auto ExecutableGraph::updateNodes(uint32_t numNodes, ze_graph_node_handle_t *phNodes, const void **ppUpdateDescs) -> ze_result_t {
+    const auto validationResult = validateGraphNodesUpdate(this->src->getGraphNodes(), numNodes, phNodes, ppUpdateDescs);
+    if (ZE_RESULT_SUCCESS != validationResult) {
+        return validationResult;
+    }
+
+    if (this->implicitSyncMutation) {
+        const auto waitResult = this->waitForLastExecution();
+        if (ZE_RESULT_SUCCESS != waitResult) {
+            return waitResult;
+        }
+    }
+
+    for (uint32_t i = 0U; i < numNodes; ++i) {
+        const auto graphNode = GraphNode::fromHandle(phNodes[i]);
+        const auto &nodeCommand = (*this->nodeCommands)[graphNode->getIndex()];
+        auto mutableCommandList = static_cast<L0::MCL::MutableCommandList *>(nodeCommand.commandList->asMutable());
+        this->addUpdatedNodeCommandList(nodeCommand.commandList);
+        auto result = mutableCommandList->updateMutableCommandForGraphNode(nodeCommand.commandId, graphNode->getFlags(), ppUpdateDescs[i]);
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+auto ExecutableGraph::update(const Graph &sourceGraph) -> ze_result_t {
+    if (&sourceGraph != this->src) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+    if (this->implicitSyncMutation) {
+        const auto waitResult = this->waitForLastExecution();
+        if (ZE_RESULT_SUCCESS != waitResult) {
+            return waitResult;
+        }
+    }
+    for (const auto &graphNode : sourceGraph.getGraphNodes()) {
+        auto result = this->applyCurrentNodeState(*graphNode);
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+auto ExecutableGraph::applyCurrentNodeState(GraphNode &graphNode) -> ze_result_t {
+    const auto &nodeCommand = (*this->nodeCommands)[graphNode.getIndex()];
+    auto mutableCommandList = static_cast<L0::MCL::MutableCommandList *>(nodeCommand.commandList->asMutable());
+    const auto nodeFlags = graphNode.getEffectiveFlags();
+    this->addUpdatedNodeCommandList(nodeCommand.commandList);
+
+    if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT)) {
+        const auto &explicitArgs = graphNode.getKernel()->getKernelDescriptor().payloadMappings.explicitArgs;
+        const auto currentArguments = graphNode.getCurrentKernelArguments();
+        for (uint32_t argIndex = 0u; argIndex < static_cast<uint32_t>(explicitArgs.size()); ++argIndex) {
+            if (false == L0::MCL::isMutableKernelArgument(explicitArgs[argIndex])) {
+                continue;
+            }
+            auto result = mutableCommandList->applyGraphNodeMutation(L0::MCL::KernelArgumentMutationDescriptor{
+                .commandId = nodeCommand.commandId,
+                .argIndex = argIndex,
+                .argSize = currentArguments[argIndex].argSize,
+                .argValue = currentArguments[argIndex].argValue,
+            });
+            if (ZE_RESULT_SUCCESS != result) {
+                return result;
+            }
+        }
+    }
+    if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT)) {
+        auto result = mutableCommandList->applyGraphNodeMutation(L0::MCL::GroupCountMutationDescriptor{
+            .commandId = nodeCommand.commandId,
+            .groupCount = graphNode.getCurrentGroupCount(),
+        });
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE)) {
+        const auto groupSize = graphNode.getCurrentGroupSize();
+        auto result = mutableCommandList->applyGraphNodeMutation(L0::MCL::GroupSizeMutationDescriptor{
+            .commandId = nodeCommand.commandId,
+            .groupSize = {groupSize.groupSizeX, groupSize.groupSizeY, groupSize.groupSizeZ},
+        });
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    if (0u != (nodeFlags & ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET)) {
+        const auto globalOffset = graphNode.getCurrentGlobalOffset();
+        auto result = mutableCommandList->applyGraphNodeMutation(L0::MCL::GlobalOffsetMutationDescriptor{
+            .commandId = nodeCommand.commandId,
+            .globalOffset = {globalOffset[0], globalOffset[1], globalOffset[2]},
+        });
+        if (ZE_RESULT_SUCCESS != result) {
+            return result;
+        }
+    }
+    return ZE_RESULT_SUCCESS;
+}
+
+auto ExecutableGraph::addUpdatedNodeCommandList(L0::CommandList *commandList) -> void {
+    if (this->updatedNodeCommandLists.end() == std::find(this->updatedNodeCommandLists.begin(), this->updatedNodeCommandLists.end(), commandList)) {
+        this->updatedNodeCommandLists.push_back(commandList);
+    }
+}
+
+auto ExecutableGraph::commitUpdatedNodeCommandLists() -> void {
+    for (auto *updatedCommandList : this->updatedNodeCommandLists) {
+        updatedCommandList->close();
+    }
+    this->updatedNodeCommandLists.clear();
+}
+
 ze_result_t ExecutableGraph::execute(L0::CommandList *executionTarget, const void *pNext, ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents) {
     if (nullptr == executionTarget) {
         executionTarget = this->executionTarget;
     }
     UNRECOVERABLE_IF(nullptr == executionTarget);
+    const auto result = this->executeOnTarget(executionTarget, hSignalEvent, numWaitEvents, phWaitEvents);
+    if ((ZE_RESULT_SUCCESS == result) && this->implicitSyncMutation) {
+        this->lastExecutionCsr = executionTarget->getCsr(false);
+        this->lastExecutionTaskCount = executionTarget->getTaskCount(false);
+    }
+    return result;
+}
+
+auto ExecutableGraph::waitForLastExecution() -> ze_result_t {
+    if (nullptr == this->lastExecutionCsr) {
+        return ZE_RESULT_SUCCESS;
+    }
+    const auto waitStatus = this->lastExecutionCsr->waitForCompletionWithTimeout(NEO::WaitParams{false, false, false, NEO::TimeoutControls::maxTimeout}, this->lastExecutionTaskCount);
+    if (NEO::WaitStatus::gpuHang == waitStatus) {
+        return ZE_RESULT_ERROR_DEVICE_LOST;
+    }
+    if (NEO::WaitStatus::ready != waitStatus) {
+        return ZE_RESULT_NOT_READY;
+    }
+    this->lastExecutionCsr = nullptr;
+    return ZE_RESULT_SUCCESS;
+}
+
+auto ExecutableGraph::executeOnTarget(L0::CommandList *executionTarget, ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents) -> ze_result_t {
     if (this->empty()) {
         CmdListWaitEventParameters waitEventsParameters = {
             .outWaitCmds = nullptr,
@@ -1909,9 +2458,17 @@ ze_result_t ExecutableGraph::execute(L0::CommandList *executionTarget, const voi
     // first the driver needs to perform refresh of external wait events (mutate),
     // so when they income into a graph, mutation refreshes the outer state inside mcls
     if (this->externalCbEventStorage->externalCbWaitEventsPresent()) {
+        if (false == this->usePatchingPreamble) {
+            const auto waitResult = this->waitForLastExecution();
+            if (ZE_RESULT_SUCCESS != waitResult) {
+                return waitResult;
+            }
+        }
         this->externalCbEventStorage->refreshExternalCbWaitEvents();
         this->externalCbEventStorage->commitMclForExternalCbWaitEvents();
     }
+
+    this->commitUpdatedNodeCommandLists();
 
     // signal is an outgoing state, so attaching inside state of segments (executors/icl - patch preamble)/(commands/mcl - in order exec info) to show it to the outside world
     if (this->externalCbEventStorage->externalCbSignalEventsPresent()) {
@@ -2191,6 +2748,18 @@ bool isGraphInstantiationTarget(const L0::CommandList &srcCmdList) {
     return srcCmdList.getIsGraphInstantiationTarget();
 }
 
+const Graph *getCaptureSessionGraph(const Graph *captureTarget, std::span<ze_event_handle_t> waitEvents) {
+    if (nullptr != captureTarget) {
+        return captureTarget;
+    }
+    for (const auto &event : waitEvents) {
+        if (const auto *signalFromCmdList = L0::Event::fromHandle(event)->getRecordedSignalFrom()) {
+            return signalFromCmdList->getGraphCaptureTarget();
+        }
+    }
+    return nullptr;
+}
+
 bool usesForkEvents(std::span<ze_event_handle_t> events) {
     for (const auto &event : events) {
         if (L0::Event::fromHandle(event)->getRecordedSignalFrom()) {
@@ -2253,6 +2822,22 @@ bool getGraphExternalSignalEventFlagFromPNext(const void *pNext) {
     [[maybe_unused]] auto ret = L0::CommandList::obtainSignalEventParamsFromExtensions(static_cast<const ze_base_desc_t *>(pNext), signalEventParameters);
     DEBUG_BREAK_IF(ret != ZE_RESULT_SUCCESS);
     return signalEventParameters.apiRequestForGraphExternal;
+}
+
+bool isGraphNodeDescriptorPresent(const void *pNext) {
+    return nullptr != findGraphNodeDescriptor(pNext);
+}
+
+bool areGraphNodeDescriptorFlagsSupported(ze_command_list_handle_t hCommandList, const void *pNext) {
+    auto graphNodeDesc = findGraphNodeDescriptor(pNext);
+    if (nullptr == graphNodeDesc) {
+        return true;
+    }
+    const auto requestedFlags = resolveGraphNodeFlags(graphNodeDesc->flags);
+
+    auto &rootDeviceEnvironment = CommandList::fromHandle(hCommandList)->getDevice()->getNEODevice()->getRootDeviceEnvironment();
+    const auto supportedFlags = L0GfxCoreHelper::getMutableGraphCapabilities(rootDeviceEnvironment);
+    return 0u == (requestedFlags & ~supportedFlags);
 }
 
 struct VisitContext {
@@ -2351,38 +2936,38 @@ ze_result_t RecordedApiCommands::visit(CapturedCommandId id, VisitContext &visit
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
 
-    CbExternalEventInstantiateContext cbEventContext{};
+    ClosureInstantiateContext instantiateContext{};
 
     auto &cmdIt = this->commands[id];
     switch (static_cast<CaptureApi>(cmdIt.index())) {
-#define RR_CAPTURED_API(X)                                                                                                                                   \
-    case CaptureApi::X: {                                                                                                                                    \
-        auto &cmd = std::get<static_cast<size_t>(CaptureApi::X)>(cmdIt);                                                                                     \
-        const char *apiName = #X;                                                                                                                            \
-        if (visitContext.visitorCallbacks[static_cast<size_t>(CaptureApi::X)]) {                                                                             \
-            auto ret = cmd.invokeVisitor(visitContext.visitorCallbacks[static_cast<size_t>(CaptureApi::X)], visitContext.userData, externalStorage);         \
-            if (ZE_RESULT_SUCCESS != ret) {                                                                                                                  \
-                return ret;                                                                                                                                  \
-            }                                                                                                                                                \
-        } else {                                                                                                                                             \
-            auto signalEvent = getClosureSignalEvent<CaptureApi::X>(cmd.apiArgs);                                                                            \
-            auto waitEventsList = getClosureWaitEventsList<CaptureApi::X>(cmd.apiArgs, cmd.indirectArgs, externalStorage);                                   \
-            ze_event_handle_t *waitEvents = waitEventsList.empty() ? nullptr : waitEventsList.data();                                                        \
-            uint32_t numWaitEvents = static_cast<uint32_t>(waitEventsList.size());                                                                           \
-            if (visitContext.preAction) {                                                                                                                    \
-                visitContext.preAction(apiName, visitContext.userData, &numWaitEvents, &waitEvents, &signalEvent);                                           \
-            }                                                                                                                                                \
-            if (ZE_COMMAND_VISIT_EXT_DEFAULT_OP_REAPPEND == visitContext.defaultOp) {                                                                        \
-                EventParams events{.hSignalEvent = signalEvent, .numWaitEvents = numWaitEvents, .phWaitEvents = waitEvents};                                 \
-                auto ret = cmd.instantiateTo(L0::CommandList::fromHandle(visitContext.hReappendTargetCommandList), externalStorage, cbEventContext, events); \
-                if (ZE_RESULT_SUCCESS != ret) {                                                                                                              \
-                    return ret;                                                                                                                              \
-                }                                                                                                                                            \
-            }                                                                                                                                                \
-            if (visitContext.postAction) {                                                                                                                   \
-                visitContext.postAction(apiName, visitContext.userData, &numWaitEvents, &waitEvents, &signalEvent);                                          \
-            }                                                                                                                                                \
-        }                                                                                                                                                    \
+#define RR_CAPTURED_API(X)                                                                                                                                       \
+    case CaptureApi::X: {                                                                                                                                        \
+        auto &cmd = std::get<static_cast<size_t>(CaptureApi::X)>(cmdIt);                                                                                         \
+        const char *apiName = #X;                                                                                                                                \
+        if (visitContext.visitorCallbacks[static_cast<size_t>(CaptureApi::X)]) {                                                                                 \
+            auto ret = cmd.invokeVisitor(visitContext.visitorCallbacks[static_cast<size_t>(CaptureApi::X)], visitContext.userData, externalStorage);             \
+            if (ZE_RESULT_SUCCESS != ret) {                                                                                                                      \
+                return ret;                                                                                                                                      \
+            }                                                                                                                                                    \
+        } else {                                                                                                                                                 \
+            auto signalEvent = getClosureSignalEvent<CaptureApi::X>(cmd.apiArgs);                                                                                \
+            auto waitEventsList = getClosureWaitEventsList<CaptureApi::X>(cmd.apiArgs, cmd.indirectArgs, externalStorage);                                       \
+            ze_event_handle_t *waitEvents = waitEventsList.empty() ? nullptr : waitEventsList.data();                                                            \
+            uint32_t numWaitEvents = static_cast<uint32_t>(waitEventsList.size());                                                                               \
+            if (visitContext.preAction) {                                                                                                                        \
+                visitContext.preAction(apiName, visitContext.userData, &numWaitEvents, &waitEvents, &signalEvent);                                               \
+            }                                                                                                                                                    \
+            if (ZE_COMMAND_VISIT_EXT_DEFAULT_OP_REAPPEND == visitContext.defaultOp) {                                                                            \
+                EventParams events{.hSignalEvent = signalEvent, .numWaitEvents = numWaitEvents, .phWaitEvents = waitEvents};                                     \
+                auto ret = cmd.instantiateTo(L0::CommandList::fromHandle(visitContext.hReappendTargetCommandList), externalStorage, instantiateContext, events); \
+                if (ZE_RESULT_SUCCESS != ret) {                                                                                                                  \
+                    return ret;                                                                                                                                  \
+                }                                                                                                                                                \
+            }                                                                                                                                                    \
+            if (visitContext.postAction) {                                                                                                                       \
+                visitContext.postAction(apiName, visitContext.userData, &numWaitEvents, &waitEvents, &signalEvent);                                              \
+            }                                                                                                                                                    \
+        }                                                                                                                                                        \
     } break;
 
         RR_CAPTURED_APIS()

@@ -9,6 +9,7 @@
 #include "shared/source/compiler_interface/compiler_options.h"
 #include "shared/source/helpers/compiler_product_helper.h"
 #include "shared/source/helpers/file_io.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/source/helpers/timestamp_packet.h"
 #include "shared/source/utilities/wait_util.h"
 #include "shared/test/common/helpers/variable_backup.h"
@@ -872,11 +873,13 @@ HWTEST_F(UltCommandStreamReceiverTest, WhenFlushingAllCachesThenPipeControlIsAdd
     }
 
     EXPECT_TRUE(pipeControl->getDcFlushEnable());
-    EXPECT_TRUE(pipeControl->getRenderTargetCacheFlushEnable());
     EXPECT_TRUE(pipeControl->getInstructionCacheInvalidateEnable());
     EXPECT_TRUE(pipeControl->getTextureCacheInvalidationEnable());
-    EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
-    EXPECT_TRUE(pipeControl->getVfCacheInvalidationEnable());
+    if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+        EXPECT_TRUE(pipeControl->getRenderTargetCacheFlushEnable());
+        EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
+        EXPECT_TRUE(pipeControl->getVfCacheInvalidationEnable());
+    }
     EXPECT_TRUE(pipeControl->getConstantCacheInvalidationEnable());
     EXPECT_TRUE(pipeControl->getStateCacheInvalidationEnable());
     EXPECT_TRUE(pipeControl->getTlbInvalidate());
@@ -914,11 +917,13 @@ HWTEST_F(UltCommandStreamReceiverTest, givenDebugDisablingCacheFlushWhenAddingPi
     }
 
     EXPECT_FALSE(pipeControl->getDcFlushEnable());
-    EXPECT_FALSE(pipeControl->getRenderTargetCacheFlushEnable());
     EXPECT_FALSE(pipeControl->getInstructionCacheInvalidateEnable());
     EXPECT_FALSE(pipeControl->getTextureCacheInvalidationEnable());
-    EXPECT_FALSE(pipeControl->getPipeControlFlushEnable());
-    EXPECT_FALSE(pipeControl->getVfCacheInvalidationEnable());
+    if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+        EXPECT_FALSE(pipeControl->getRenderTargetCacheFlushEnable());
+        EXPECT_FALSE(pipeControl->getPipeControlFlushEnable());
+        EXPECT_FALSE(pipeControl->getVfCacheInvalidationEnable());
+    }
     EXPECT_FALSE(pipeControl->getConstantCacheInvalidationEnable());
     EXPECT_FALSE(pipeControl->getStateCacheInvalidationEnable());
 }

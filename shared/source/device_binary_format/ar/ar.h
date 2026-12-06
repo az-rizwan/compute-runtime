@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2020-2022 Intel Corporation
+ * Copyright (C) 2020-2026 Intel Corporation
  *
  * SPDX-License-Identifier: MIT
  *
@@ -30,6 +30,8 @@ namespace SpecialFileNames {
 inline constexpr ConstStringRef longFileNamesFile = "//";
 inline constexpr char longFileNamePrefix = '/';
 inline constexpr char fileNameTerminator = '/';
+inline constexpr ConstStringRef genericIr = "generic_ir";
+inline constexpr ConstStringRef igcaTargetTag = ".igca_";
 } // namespace SpecialFileNames
 
 } // namespace Ar

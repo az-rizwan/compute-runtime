@@ -25,6 +25,7 @@
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_io_functions.h"
 #include "shared/test/common/mocks/mock_os_context_win.h"
+#include "shared/test/common/mocks/windows/mock_wddm_allocation.h"
 #include "shared/test/common/os_interface/windows/wddm_fixture.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/unit_test/direct_submission/direct_submission_controller_mock.h"
@@ -213,6 +214,21 @@ HWTEST_F(WddmDirectSubmissionTest, givenWddmWhenSubmitingCmdBufferThenExpectPass
     EXPECT_EQ(osContext->getWddmContextHandle(), wddm->submitResult.submitArgs.contextHandle);
 }
 
+HWTEST_F(WddmDirectSubmissionTest, givenOsContextOnPeerPhysicalAdapterWhenSubmittingCmdBufferThenSubmissionTargetsThatPhysicalAdapter) {
+    MockWddmDirectSubmission<FamilyType, RenderDispatcher<FamilyType>> wddmDirectSubmission(*device->getDefaultEngine().commandStreamReceiver);
+    EXPECT_TRUE(wddmDirectSubmission.initialize(false));
+
+    volatile uint64_t peerPagingFence = 0u;
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues)(1);
+    wddm->peerPagingQueues[0].fenceAddress = &peerPagingFence;
+    osContext->setPhysicalAdapterIndex(1u);
+
+    EXPECT_TRUE(wddmDirectSubmission.submit(0xFF00FF000, 0xF0, nullptr));
+    EXPECT_EQ(1u, wddm->submitResult.submitArgs.physicalAdapterIndex);
+
+    wddm->peerPagingQueues = decltype(wddm->peerPagingQueues){};
+}
+
 HWTEST_F(WddmDirectSubmissionTest, givenWddmWhenAllocateOsResourcesThenExpectRingMonitorFenceCreatedAndAllocationsResident) {
     MockWddmDirectSubmission<FamilyType, RenderDispatcher<FamilyType>> wddmDirectSubmission(*device->getDefaultEngine().commandStreamReceiver);
 
@@ -257,7 +273,7 @@ HWTEST_F(WddmDirectSubmissionTest, givenWddmWhenAllocateOsResourcesThenRingBuffe
     wddmDirectSubmission.allocateResources();
     EXPECT_EQ(wddmDirectSubmission.ringBufferEndCompletionTagData.tagAddress, wddmDirectSubmission.completionFenceAllocation->getGpuAddress() + TagAllocationLayout::ringBufferCompletionOffset);
     EXPECT_EQ(wddmDirectSubmission.ringBufferEndCompletionTagData.tagValue, 0u);
-    auto expectedTagAddress = reinterpret_cast<volatile TagAddressType *>(reinterpret_cast<uint8_t *>(wddmDirectSubmission.completionFenceAllocation->getUnderlyingBuffer()) + TagAllocationLayout::ringBufferCompletionOffset);
+    auto expectedTagAddress = static_cast<volatile TagAddressType *>(ptrOffset(wddmDirectSubmission.completionFenceAllocation->getUnderlyingBuffer(), TagAllocationLayout::ringBufferCompletionOffset));
     EXPECT_EQ(wddmDirectSubmission.tagAddress, expectedTagAddress);
 }
 
@@ -1011,10 +1027,11 @@ HWTEST_F(WddmDirectSubmissionTest, givenResidencyControllerWhenUpdatingResidency
     MockWddmDirectSubmission<FamilyType, Dispatcher> wddmDirectSubmission(*device->getDefaultEngine().commandStreamReceiver);
     wddmDirectSubmission.osContextWin = mockOsContextWin.get();
     ResidencyContainer container;
-    NEO::MockGraphicsAllocation mockGa;
-    container.push_back(&mockGa);
+    MockWddmAllocation allocation(device->getGmmHelper(), 1u);
+    container.push_back(&allocation);
+    mockOsContextWin->getMonitoredFence().currentFenceValue = 0x1234u;
     wddmDirectSubmission.updateMonitorFenceValueForResidencyList(&container);
-    EXPECT_EQ(mockGa.updateCompletionDataForAllocationAndFragmentsCalledtimes, 1u);
+    EXPECT_EQ(0x1234u, allocation.getResidencyData().getFenceValueForContextId(mockOsContextWin->getContextId()));
 }
 
 HWTEST_F(WddmDirectSubmissionTest, givenDirectSubmissionWhenSwitchingRingBuffersAndResidencyContainerIsNullThenUpdateResidencyNotCalled) {

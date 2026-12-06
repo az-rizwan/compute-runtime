@@ -5,6 +5,8 @@
  *
  */
 
+#include "shared/test/common/helpers/default_hw_info.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 
 #include "level_zero/core/source/driver/driver.h"
@@ -12,10 +14,10 @@
 #include "level_zero/sysman/source/api/info_log/linux/sysman_os_info_log_imp.h"
 #include "level_zero/sysman/source/api/info_log/linux/sysman_os_info_log_instance_imp.h"
 #include "level_zero/sysman/source/api/info_log/sysman_info_log_imp.h"
+#include "level_zero/sysman/source/driver/sysman_driver_handle_imp.h"
 #include "level_zero/sysman/test/unit_tests/sources/info_log/linux/mock_cper_record.h"
 #include "level_zero/sysman/test/unit_tests/sources/info_log/linux/mock_sysman_info_log.h"
 #include "level_zero/sysman/test/unit_tests/sources/linux/mock_sysman_fixture.h"
-#include "level_zero/zes_intel_gpu_sysman.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1195,6 +1197,53 @@ TEST_F(SysmanInfoLogFixture, GivenPartialCperLineWhenNonBlockingReadReportsEagai
     EXPECT_EQ(0x50, buffer[descriptors[0].offset + 1]); // 'P'
     EXPECT_EQ(0x45, buffer[descriptors[0].offset + 2]); // 'E'
     EXPECT_EQ(0x52, buffer[descriptors[0].offset + 3]); // 'R'
+}
+
+TEST_F(SysmanInfoLogFixture, GivenPartialCperLineWhenTheDeadlineIsReachedThenTheLineIsStillReadToItsEndAndNeverFlaggedAsRetained) {
+    VariableBackup<decltype(LinuxInfoLogImp::createTraceFsApi)> createTraceFsApiBackup(&LinuxInfoLogImp::createTraceFsApi, []() -> std::unique_ptr<TraceFsApi> {
+        return std::make_unique<MockTraceFsApiWithData>(false, false, "# tracer: nop\n");
+    });
+    VariableBackup<decltype(NEO::SysCalls::sysCallsOpen)> mockOpenBackup(&NEO::SysCalls::sysCallsOpen, MockTraceFsApiWithData::mockSysCallsOpen);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsRead)> mockReadBackup(&NEO::SysCalls::sysCallsRead, MockTraceFsApiWithData::mockSysCallsRead);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsClose)> mockCloseBackup(&NEO::SysCalls::sysCallsClose, MockTraceFsApiWithData::mockSysCallsClose);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsDup)> mockDupBackup(&NEO::SysCalls::sysCallsDup, MockTraceFsApiWithData::mockSysCallsDup);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsFdopen)> mockFdopenBackup(&NEO::SysCalls::sysCallsFdopen, MockTraceFsApiWithData::mockSysCallsFdopen);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsFgets)> mockFgetsBackup(&NEO::SysCalls::sysCallsFgets, MockTraceFsApiWithData::mockSysCallsFgets);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsFclose)> mockFcloseBackup(&NEO::SysCalls::sysCallsFclose, MockTraceFsApiWithData::mockSysCallsFclose);
+    VariableBackup<decltype(NEO::SysCalls::sysCallsSetvbuf)> mockSetvbufBackup(&NEO::SysCalls::sysCallsSetvbuf, MockTraceFsApiWithData::mockSysCallsSetvbuf);
+
+    auto infoLogHandles = getInfoLogHandles(handleCount);
+    ASSERT_NE(nullptr, infoLogHandles[0]);
+    auto hInstance = createInfoLogInstance(infoLogHandles[0]);
+    auto *pLinuxSysmanDriverImp = getLinuxSysmanDriverImp();
+    ASSERT_NE(nullptr, pLinuxSysmanDriverImp);
+
+    const size_t splitBeforeCperLen = mockCperEvent1.find("cper_len=");
+    ASSERT_NE(std::string::npos, splitBeforeCperLen);
+    std::string pipeData = mockCperEvent1.substr(0, splitBeforeCperLen);
+
+    VariableBackup<decltype(MockTraceFsApiWithData::tracePipeDataPtr)> pipeDataBackup(&MockTraceFsApiWithData::tracePipeDataPtr, &pipeData);
+    VariableBackup<decltype(MockTraceFsApiWithData::tracePipeReadPos)> readPosBackup(&MockTraceFsApiWithData::tracePipeReadPos, 0u);
+    VariableBackup<decltype(MockTraceFsApiWithData::drainedErrno)> drainedErrnoBackup(&MockTraceFsApiWithData::drainedErrno, EAGAIN);
+
+    uint32_t size = mockCperLen;
+    uint32_t eventCount = 1;
+    std::vector<uint8_t> buffer(size);
+    std::vector<zes_info_log_metadata_ext_t> descriptors(eventCount);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceReadWithMetadataExt(hInstance, noTimeout, &size, buffer.data(), &eventCount, descriptors.data(), nullptr));
+    EXPECT_EQ(0u, eventCount);
+    EXPECT_FALSE(pLinuxSysmanDriverImp->hasCperRecordRetained());
+
+    pipeData += mockCperEvent1.substr(splitBeforeCperLen);
+    size = mockCperLen;
+    eventCount = 1;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceReadWithMetadataExt(hInstance, 0u, &size, buffer.data(), &eventCount, descriptors.data(), nullptr));
+    EXPECT_EQ(1u, eventCount);
+    EXPECT_EQ(mockCperLen, size);
+    EXPECT_FALSE(pLinuxSysmanDriverImp->hasCperRecordRetained());
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenPartialCperLineWhenTracePipeReadFailsThenErrnoIsReportedAndPartialLineIsDiscarded) {
@@ -2377,7 +2426,7 @@ TEST_F(SysmanInfoLogFixture, GivenSetBufferSizeFailsWhenCreatingNamedInstanceThe
     EXPECT_EQ(1u, PublicTraceFsApi::setBufferSizeCallCount);
 }
 
-TEST_F(SysmanInfoLogFixture, GivenBufferFullHoldsBackAnOversizedRecordWhenReadingAgainThenItIsReturnedAheadOfTheFollowingRecord) {
+TEST_F(SysmanInfoLogFixture, GivenReadHoldsBackARecordWhenQueryingPeekingAndReadingAgainThenTheHeldRecordIsAccountedFor) {
     VariableBackup<decltype(LinuxInfoLogImp::createTraceFsApi)> createTraceFsApiBackup(&LinuxInfoLogImp::createTraceFsApi, []() -> std::unique_ptr<TraceFsApi> {
         return std::make_unique<MockTraceFsApiWithBadCperData>(mockSmallCperTraceEvent, false, &mockLargerThenSmallCperTracePipeEvents);
     });
@@ -2389,21 +2438,54 @@ TEST_F(SysmanInfoLogFixture, GivenBufferFullHoldsBackAnOversizedRecordWhenReadin
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
     auto hInstance = createInfoLogInstance(infoLogHandles[0]);
+    auto *pLinuxSysmanDriverImp = getLinuxSysmanDriverImp();
+    ASSERT_NE(nullptr, pLinuxSysmanDriverImp);
+    EXPECT_FALSE(pLinuxSysmanDriverImp->hasCperRecordRetained());
 
     uint32_t size = 2u;
     std::vector<uint8_t> buffer(1024u);
     EXPECT_EQ(ZE_RESULT_SUCCESS, readInfoLogData(hInstance, &size, buffer.data()));
     EXPECT_EQ(0u, size);
+    EXPECT_TRUE(pLinuxSysmanDriverImp->hasCperRecordRetained());
 
-    size = 1024u;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, readInfoLogData(hInstance, &size, buffer.data()));
+    size = 0u;
+    uint32_t recordCount = 0u;
+    zes_info_log_read_status_ext_t readStatus = {ZES_STRUCTURE_TYPE_INFO_LOG_READ_STATUS_EXT};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceReadWithMetadataExt(hInstance, noTimeout, &size, nullptr, &recordCount, nullptr, &readStatus));
+    EXPECT_EQ(2u, recordCount);
+    EXPECT_EQ(6u, size);
+    EXPECT_TRUE(readStatus.hasDataToRead);
+
+    std::vector<zes_info_log_metadata_ext_t> descriptors(recordCount);
+    size = 2u;
+    readStatus = {ZES_STRUCTURE_TYPE_INFO_LOG_READ_STATUS_EXT};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstancePeekWithMetadataExt(hInstance, noTimeout, &size, buffer.data(), &recordCount, descriptors.data(), &readStatus));
+    EXPECT_EQ(0u, recordCount);
+    EXPECT_EQ(0u, size);
+    EXPECT_TRUE(readStatus.hasDataToRead);
+
+    size = 6u;
+    recordCount = 2u;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstancePeekWithMetadataExt(hInstance, noTimeout, &size, buffer.data(), &recordCount, descriptors.data(), nullptr));
+    EXPECT_EQ(2u, recordCount);
+    EXPECT_EQ(6u, size);
+    EXPECT_EQ(4u, descriptors[0].lengthOfData);
+    EXPECT_EQ(0xAB, buffer[0]);
+    EXPECT_EQ(0x01, buffer[3]);
+    EXPECT_TRUE(pLinuxSysmanDriverImp->hasCperRecordRetained());
+
+    size = 6u;
+    recordCount = 2u;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceReadWithMetadataExt(hInstance, noTimeout, &size, buffer.data(), &recordCount, descriptors.data(), nullptr));
+    EXPECT_EQ(2u, recordCount);
     EXPECT_EQ(6u, size);
     EXPECT_EQ(0xAB, buffer[0]);
-    EXPECT_EQ(0xCD, buffer[1]);
-    EXPECT_EQ(0xEF, buffer[2]);
     EXPECT_EQ(0x01, buffer[3]);
     EXPECT_EQ(0x12, buffer[4]);
     EXPECT_EQ(0x34, buffer[5]);
+    EXPECT_FALSE(pLinuxSysmanDriverImp->hasCperRecordRetained());
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenFirstTraceFsPathFailsWhenCreatingInstanceThenFallsBackToSecondPathAndReadSucceeds) {
@@ -3919,22 +4001,6 @@ TEST_F(SysmanInfoLogFixture, GivenInfoLogAndInstanceHandlesThenTheyCarryTheSysma
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
 }
 
-TEST_F(SysmanInfoLogFixture, GivenExperimentalInfoLogEntryPointsWhenCalledThenUnsupportedFeatureIsReturned) {
-    uint32_t count = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelDriverEnumInfoLogsExp(driverHandle->toHandle(), &count, nullptr));
-    EXPECT_EQ(0u, count);
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelInfoLogGetPropertiesExp(nullptr, nullptr));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelInfoLogCreateInstanceExp(nullptr, nullptr, nullptr, nullptr));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelInfoLogInstanceReadWithMetadataExp(nullptr, noTimeout, nullptr, nullptr, nullptr, nullptr, nullptr));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelInfoLogInstancePeekWithMetadataExp(nullptr, noTimeout, nullptr, nullptr, nullptr, nullptr, nullptr));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelInfoLogInstanceDeleteExp(nullptr));
-
-    decltype(&::zesIntelDriverEnumInfoLogsExp) pfnEnumInfoLogsExp = nullptr;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelDriverEnumInfoLogsExp", reinterpret_cast<void **>(&pfnEnumInfoLogsExp)));
-    ASSERT_NE(nullptr, pfnEnumInfoLogsExp);
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pfnEnumInfoLogsExp(driverHandle->toHandle(), &count, nullptr));
-}
-
 TEST_F(SysmanInfoLogFixture, GivenLinuxBackendWhenDecodingRecordsThenTheCperDecoderIsUsed) {
     VariableBackup<decltype(LinuxInfoLogImp::createTraceFsApi)> createTraceFsApiBackup(&LinuxInfoLogImp::createTraceFsApi, []() -> std::unique_ptr<TraceFsApi> {
         auto mockApi = std::make_unique<PublicTraceFsApi>();
@@ -3948,9 +4014,9 @@ TEST_F(SysmanInfoLogFixture, GivenLinuxBackendWhenDecodingRecordsThenTheCperDeco
     ASSERT_EQ(ZE_RESULT_SUCCESS, infoLogImp.getFieldInfo(&count, nullptr));
     ASSERT_EQ(2u, count);
 
-    std::vector<zes_intel_info_log_decodable_field_info_exp_t> fieldInfos(count);
+    std::vector<zes_info_log_decodable_field_info_ext_t> fieldInfos(count);
     for (auto &fieldInfo : fieldInfos) {
-        fieldInfo.stype = ZES_INTEL_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXP;
+        fieldInfo.stype = ZES_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXT;
     }
     ASSERT_EQ(ZE_RESULT_SUCCESS, infoLogImp.getFieldInfo(&count, fieldInfos.data()));
     ASSERT_EQ(2u, count);
@@ -4035,7 +4101,7 @@ TEST_F(SysmanInfoLogFixture, GivenLinuxBackendAndARecordWithoutAFruIdWhenReading
     EXPECT_EQ(0u, bytesCopied);
 }
 
-TEST_F(SysmanInfoLogFixture, GivenValidInfoLogHandleWhenCreatingAndDeletingADecoderContextThenSuccessIsReturnedAndTheHandleIsCleared) {
+TEST_F(SysmanInfoLogFixture, GivenValidInfoLogHandleWhenCreatingAndDeletingADecoderContextThenSuccessIsReturned) {
     VariableBackup<decltype(LinuxInfoLogImp::createTraceFsApi)> createTraceFsApiBackup(&LinuxInfoLogImp::createTraceFsApi, []() -> std::unique_ptr<TraceFsApi> {
         auto mockApi = std::make_unique<PublicTraceFsApi>();
         mockApi->loadEntryPointsFromBase();
@@ -4045,12 +4111,11 @@ TEST_F(SysmanInfoLogFixture, GivenValidInfoLogHandleWhenCreatingAndDeletingADeco
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
     ASSERT_NE(nullptr, hDecoderContext);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
-    EXPECT_EQ(nullptr, hDecoderContext);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenGettingFieldInfoThenTheSameFieldsAreReportedBeforeDuringAndAfterABatch) {
@@ -4063,17 +4128,17 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenGettingFieldInfoThenTheSame
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto readFieldNames = [hDecoderContext]() {
         uint32_t count = 0;
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &count, nullptr));
-        std::vector<zes_intel_info_log_decodable_field_info_exp_t> fieldInfos(count);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &count, nullptr));
+        std::vector<zes_info_log_decodable_field_info_ext_t> fieldInfos(count);
         for (auto &fieldInfo : fieldInfos) {
-            fieldInfo.stype = ZES_INTEL_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXP;
+            fieldInfo.stype = ZES_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXT;
         }
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &count, fieldInfos.data()));
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &count, fieldInfos.data()));
         std::vector<std::string> names;
         for (const auto &fieldInfo : fieldInfos) {
             names.push_back(fieldInfo.name);
@@ -4088,15 +4153,15 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenGettingFieldInfoThenTheSame
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
     auto duringBatch = readFieldNames();
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
     auto afterBatch = readFieldNames();
 
     EXPECT_EQ(beforeBatch, duringBatch);
     EXPECT_EQ(beforeBatch, afterBatch);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenRecordsReadWithMetadataWhenDecodingThenOneTriplePerRecordIsReturned) {
@@ -4131,31 +4196,31 @@ TEST_F(SysmanInfoLogFixture, GivenRecordsReadWithMetadataWhenDecodingThenOneTrip
     }
     ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceReadWithMetadataExt(hInstance, noTimeout, &size, buffer.data(), &recordCount, descriptors.data(), nullptr));
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     uint32_t fieldCount = 0;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &fieldCount, nullptr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &fieldCount, nullptr));
     ASSERT_EQ(2u, fieldCount);
-    std::vector<zes_intel_info_log_decodable_field_info_exp_t> fieldInfos(fieldCount);
+    std::vector<zes_info_log_decodable_field_info_ext_t> fieldInfos(fieldCount);
     for (auto &fieldInfo : fieldInfos) {
-        fieldInfo.stype = ZES_INTEL_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXP;
+        fieldInfo.stype = ZES_STRUCTURE_TYPE_INFO_LOG_DECODABLE_FIELD_INFO_EXT;
     }
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &fieldCount, fieldInfos.data()));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &fieldCount, fieldInfos.data()));
     ASSERT_STREQ("sig_id", fieldInfos[0].name);
     ASSERT_STREQ("uuid", fieldInfos[1].name);
 
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, size, buffer.data(), recordCount, descriptors.data()));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, size, buffer.data(), recordCount, descriptors.data()));
 
     for (uint32_t r = 0; r < recordCount; r++) {
         uint32_t sigId = 0;
         size_t bytesCopied = 0;
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, fieldInfos[0].fieldId, r, &sigId, sizeof(sigId), &bytesCopied)) << "record " << r;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, fieldInfos[0].fieldId, r, &sigId, sizeof(sigId), &bytesCopied)) << "record " << r;
         EXPECT_EQ(mockSampleCperLogSigIds[r], sigId) << "record " << r;
     }
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
 }
 
@@ -4169,29 +4234,29 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenTheRecordBufferIsLeftUnmodi
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
 
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     for (uint32_t attempt = 0; attempt < 3u; attempt++) {
         uint32_t sigId = 0;
         size_t bytesCopied = 0;
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied)) << "attempt " << attempt;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied)) << "attempt " << attempt;
         EXPECT_EQ(9u, sigId) << "attempt " << attempt;
 
         MockCperRecord::Guid uuid = {};
-        EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::uuidField, 0, uuid.data(), uuid.size(), &bytesCopied)) << "attempt " << attempt;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::uuidField, 0, uuid.data(), uuid.size(), &bytesCopied)) << "attempt " << attempt;
         EXPECT_EQ(MockCperRecord::sampleFruId, uuid) << "attempt " << attempt;
     }
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithNoActiveBatchWhenReadingAFieldOrStoppingThenUninitializedIsReturned) {
@@ -4204,25 +4269,25 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithNoActiveBatchWhenReadingAFi
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithAnActiveBatchWhenStartingAnotherThenHandleObjectInUseIsReturnedAndTheBatchIsKept) {
@@ -4235,25 +4300,25 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithAnActiveBatchWhenStartingAn
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     EXPECT_EQ(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE,
-              zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+              zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
     EXPECT_EQ(9u, sigId);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenStartingASecondBatchAfterEndingTheFirstThenTheSecondBatchIsDecoded) {
@@ -4266,8 +4331,8 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenStartingASecondBatchAfterEn
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     MockCperRecord secondBuilder;
     secondBuilder.addSection(MockCperRecord::acceleratorGuid, 64, 20, 31);
@@ -4281,18 +4346,18 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenStartingASecondBatchAfterEn
     size_t bytesCopied = 0;
 
     descriptor.lengthOfData = static_cast<uint32_t>(first.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(first.size()), first.data(), 1, &descriptor));
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(first.size()), first.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
     EXPECT_EQ(9u, sigId);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
 
     descriptor.lengthOfData = static_cast<uint32_t>(second.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(second.size()), second.data(), 1, &descriptor));
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(second.size()), second.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
     EXPECT_EQ(31u, sigId);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenTwoDecoderContextsOfOneInfoLogWhenEachDecodesABatchThenEachReadsBackItsOwnValues) {
@@ -4305,10 +4370,10 @@ TEST_F(SysmanInfoLogFixture, GivenTwoDecoderContextsOfOneInfoLogWhenEachDecodesA
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hFirstContext = nullptr;
-    zes_intel_info_log_decoder_context_handle_t hSecondContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hFirstContext));
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hSecondContext));
+    zes_info_log_decoder_context_handle_t hFirstContext = nullptr;
+    zes_info_log_decoder_context_handle_t hSecondContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hFirstContext));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hSecondContext));
     ASSERT_NE(hFirstContext, hSecondContext);
 
     MockCperRecord secondBuilder;
@@ -4323,20 +4388,20 @@ TEST_F(SysmanInfoLogFixture, GivenTwoDecoderContextsOfOneInfoLogWhenEachDecodesA
     secondDescriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     secondDescriptor.lengthOfData = static_cast<uint32_t>(second.size());
 
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hFirstContext, static_cast<uint32_t>(first.size()), first.data(), 1, &firstDescriptor));
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hSecondContext, static_cast<uint32_t>(second.size()), second.data(), 1, &secondDescriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hFirstContext, static_cast<uint32_t>(first.size()), first.data(), 1, &firstDescriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hSecondContext, static_cast<uint32_t>(second.size()), second.data(), 1, &secondDescriptor));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hFirstContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hFirstContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
     EXPECT_EQ(9u, sigId);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hSecondContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hSecondContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
     EXPECT_EQ(31u, sigId);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hFirstContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hSecondContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hFirstContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hSecondContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hFirstContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hSecondContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hFirstContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hSecondContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenInvalidDecodeStartArgumentsWhenStartingABatchThenTheArgumentIsRejectedAndNoBatchIsActive) {
@@ -4349,25 +4414,25 @@ TEST_F(SysmanInfoLogFixture, GivenInvalidDecodeStartArgumentsWhenStartingABatchT
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
 
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_POINTER, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), nullptr, 1, &descriptor));
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_POINTER, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, nullptr));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_POINTER, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), nullptr, 1, &descriptor));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_POINTER, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, nullptr));
 
     descriptor.lengthOfData = static_cast<uint32_t>(record.size()) + 1u;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenZeroRecordsWhenStartingABatchThenSuccessIsReturnedAndEveryReadIsRejected) {
@@ -4380,17 +4445,17 @@ TEST_F(SysmanInfoLogFixture, GivenZeroRecordsWhenStartingABatchThenSuccessIsRetu
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, 0, nullptr, 0, nullptr));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, 0, nullptr, 0, nullptr));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId), &bytesCopied));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenInvalidReadFieldArgumentsWhenReadingAFieldThenTheArgumentIsRejected) {
@@ -4403,23 +4468,23 @@ TEST_F(SysmanInfoLogFixture, GivenInvalidReadFieldArgumentsWhenReadingAFieldThen
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     uint32_t sigId = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 1, &sigId, sizeof(sigId), &bytesCopied));
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::fieldCount, 0, &sigId, sizeof(sigId), &bytesCopied));
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_SIZE, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId) - 1, &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 1, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::fieldCount, 0, &sigId, sizeof(sigId), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_SIZE, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, CperDecoder::sigIdField, 0, &sigId, sizeof(sigId) - 1, &bytesCopied));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithAnActiveBatchWhenDeletingItThenSuccessIsReturned) {
@@ -4432,17 +4497,16 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWithAnActiveBatchWhenDeletingIt
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
-    EXPECT_EQ(nullptr, hDecoderContext);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextOfAnotherInfoLogWhenDeletingItThenInvalidArgumentIsReturned) {
@@ -4455,16 +4519,14 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextOfAnotherInfoLogWhenDeletingItT
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     InfoLogImp otherInfoLog(ZES_INFO_LOG_FORMAT_EXT_CPER);
     otherInfoLog.init();
-    auto hNotOwned = hDecoderContext;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, otherInfoLog.infoLogDeleteDecoderContext(&hNotOwned));
-    EXPECT_EQ(hDecoderContext, hNotOwned);
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, otherInfoLog.infoLogDeleteDecoderContext(hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhichIsNotDeletedWhenTheInfoLogIsTornDownThenItIsDestroyed) {
@@ -4474,7 +4536,7 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhichIsNotDeletedWhenTheInfoLog
         return mockApi;
     });
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
     {
         InfoLogImp infoLog(ZES_INFO_LOG_FORMAT_EXT_CPER);
         infoLog.init();
@@ -4493,8 +4555,7 @@ TEST_F(SysmanInfoLogFixture, GivenANullDecoderContextHandleWhenDeletingADecoderC
     auto infoLogHandles = getInfoLogHandles(handleCount);
     ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    zes_intel_info_log_decoder_context_handle_t hNull = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_HANDLE, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hNull));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_NULL_HANDLE, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], nullptr));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenNonCperInfoLogFormatWhenCreatingADecoderContextThenUnsupportedFeatureIsReturned) {
@@ -4513,8 +4574,8 @@ TEST_F(SysmanInfoLogFixture, GivenNonCperInfoLogFormatWhenCreatingADecoderContex
     pInfoLogImp->pOsInfoLog = std::move(pMockOsInfoLog);
     pInfoLogImp->init();
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
     EXPECT_EQ(nullptr, hDecoderContext);
 }
 
@@ -4534,8 +4595,8 @@ TEST_F(SysmanInfoLogFixture, GivenInfoLogPropertiesNotCapturedWhenCreatingADecod
     pInfoLogImp->pOsInfoLog = std::move(pMockOsInfoLog);
     pInfoLogImp->init();
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
     EXPECT_EQ(nullptr, hDecoderContext);
 }
 
@@ -4555,27 +4616,27 @@ TEST_F(SysmanInfoLogFixture, GivenADecoderContextWhenCallingItsFunctionsThenTheB
     pInfoLogImp->pOsInfoLog = std::move(pMockOsInfoLog);
     pInfoLogImp->init();
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     uint32_t count = 0;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &count, nullptr));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &count, nullptr));
     EXPECT_EQ(1u, pRawMockOsInfoLog->getFieldInfoCallCount);
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
     EXPECT_EQ(1u, pRawMockOsInfoLog->validateRecordsCallCount);
 
     uint32_t value = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
     EXPECT_EQ(1u, pRawMockOsInfoLog->readFieldCallCount);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenABackendWhichFailsToDecodeWhenStartingABatchThenTheErrorIsReturnedAndNoBatchIsActive) {
@@ -4594,70 +4655,73 @@ TEST_F(SysmanInfoLogFixture, GivenABackendWhichFailsToDecodeWhenStartingABatchTh
     pInfoLogImp->pOsInfoLog = std::move(pMockOsInfoLog);
     pInfoLogImp->init();
 
-    zes_intel_info_log_decoder_context_handle_t hDecoderContext = nullptr;
-    ASSERT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogCreateDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
     auto record = MockCperRecord::sampleRecord();
     zes_info_log_metadata_ext_t descriptor = {};
     descriptor.stype = ZES_STRUCTURE_TYPE_INFO_LOG_METADATA_EXT;
     descriptor.lengthOfData = static_cast<uint32_t>(record.size());
-    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, static_cast<uint32_t>(record.size()), record.data(), 1, &descriptor));
 
     uint32_t value = 0;
     size_t bytesCopied = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesIntelInfoLogDeleteDecoderContextExp(infoLogHandles[0], &hDecoderContext));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 TEST_F(SysmanInfoLogFixture, GivenSysmanInitFromCoreOrNoInitWhenCallingTheDecoderEntryPointsThenErrorIsReturned) {
     auto hInfoLog = reinterpret_cast<zes_info_log_handle_t>(0x1);
-    auto hDecoderContext = reinterpret_cast<zes_intel_info_log_decoder_context_handle_t>(0x2);
-    zes_intel_info_log_decoder_context_handle_t hCreated = nullptr;
+    auto hDecoderContext = reinterpret_cast<zes_info_log_decoder_context_handle_t>(0x2);
+    zes_info_log_decoder_context_handle_t hCreated = nullptr;
     uint32_t count = 0;
     uint32_t value = 0;
     size_t bytesCopied = 0;
 
     {
         VariableBackup<bool> sysmanInitFromCoreBackup(&L0::sysmanInitFromCore, true);
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogCreateDecoderContextExp(hInfoLog, &hCreated));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &count, nullptr));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, 0, nullptr, 0, nullptr));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelInfoLogDeleteDecoderContextExp(hInfoLog, &hDecoderContext));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextCreateExt(hInfoLog, &hCreated));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &count, nullptr));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, 0, nullptr, 0, nullptr));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesInfoLogDecoderContextDeleteExt(hInfoLog, hDecoderContext));
     }
     {
         VariableBackup<bool> sysmanInitFromCoreBackup(&L0::sysmanInitFromCore, false);
         VariableBackup<bool> sysmanOnlyInitBackup(&L0::Sysman::sysmanOnlyInit, false);
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogCreateDecoderContextExp(hInfoLog, &hCreated));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderGetFieldInfoExp(hDecoderContext, &count, nullptr));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderDecodeStartExp(hDecoderContext, 0, nullptr, 0, nullptr));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderReadFieldExp(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDecoderDecodeStopExp(hDecoderContext));
-        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesIntelInfoLogDeleteDecoderContextExp(hInfoLog, &hDecoderContext));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextCreateExt(hInfoLog, &hCreated));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextGetFieldInfoExt(hDecoderContext, &count, nullptr));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextDecodeStartExt(hDecoderContext, 0, nullptr, 0, nullptr));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextReadFieldExt(hDecoderContext, 0, 0, &value, sizeof(value), &bytesCopied));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextDecodeStopExt(hDecoderContext));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, zesInfoLogDecoderContextDeleteExt(hInfoLog, hDecoderContext));
     }
 }
 
-TEST_F(SysmanInfoLogFixture, GivenDecoderEntryPointNamesWhenGettingExtensionFunctionAddressThenFunctionsAreReturned) {
-    void *funPtr = nullptr;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogCreateDecoderContextExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogCreateDecoderContextExp), funPtr);
+TEST_F(SysmanInfoLogFixture, GivenDecoderContextHandleWhenCheckingItsDdiTableThenSysmanDispatchIsPopulated) {
+    VariableBackup<decltype(LinuxInfoLogImp::createTraceFsApi)> createTraceFsApiBackup(&LinuxInfoLogImp::createTraceFsApi, []() -> std::unique_ptr<TraceFsApi> {
+        auto mockApi = std::make_unique<PublicTraceFsApi>();
+        mockApi->loadEntryPointsFromBase();
+        return mockApi;
+    });
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogDecoderGetFieldInfoExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogDecoderGetFieldInfoExp), funPtr);
+    auto infoLogHandles = getInfoLogHandles(handleCount);
+    ASSERT_NE(nullptr, infoLogHandles[0]);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogDecoderDecodeStartExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogDecoderDecodeStartExp), funPtr);
+    zes_info_log_decoder_context_handle_t hDecoderContext = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextCreateExt(infoLogHandles[0], &hDecoderContext));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogDecoderReadFieldExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogDecoderReadFieldExp), funPtr);
+    auto pDecoderContextDdi = reinterpret_cast<ze_handle_t *>(hDecoderContext);
+    EXPECT_EQ(&L0::globalDriverDispatch.sysman, pDecoderContextDdi->pSysman);
+    EXPECT_NE(nullptr, pDecoderContextDdi->pSysman->InfoLogDecoderContext->pfnGetFieldInfoExt);
+    EXPECT_NE(nullptr, pDecoderContextDdi->pSysman->InfoLogDecoderContext->pfnDecodeStartExt);
+    EXPECT_NE(nullptr, pDecoderContextDdi->pSysman->InfoLogDecoderContext->pfnReadFieldExt);
+    EXPECT_NE(nullptr, pDecoderContextDdi->pSysman->InfoLogDecoderContext->pfnDecodeStopExt);
+    EXPECT_NE(nullptr, pDecoderContextDdi->pSysman->InfoLogDecoderContext->pfnDeleteExt);
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogDecoderDecodeStopExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogDecoderDecodeStopExp), funPtr);
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelInfoLogDeleteDecoderContextExp", &funPtr));
-    EXPECT_EQ(reinterpret_cast<void *>(zesIntelInfoLogDeleteDecoderContextExp), funPtr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogDecoderContextDeleteExt(infoLogHandles[0], hDecoderContext));
 }
 
 } // namespace ult

@@ -9,6 +9,7 @@
 
 #include "shared/source/command_container/encode_surface_state.h"
 #include "shared/source/command_stream/stream_properties.h"
+#include "shared/source/gmm_helper/cache_settings_helper.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/helpers/state_base_address_helper.h"
 #include "shared/source/memory_manager/allocation_properties.h"
@@ -39,6 +40,20 @@ HWTEST2_F(SbaTest, WhenAppendStateBaseAddressParametersIsCalledThenSBACmdHasBind
     EXPECT_EQ(ssh.getMaxAvailableSpace() / 64 - 1, stateBaseAddress.getBindlessSurfaceStateSize());
     EXPECT_EQ(ssh.getHeapGpuBase(), stateBaseAddress.getBindlessSurfaceStateBaseAddress());
     EXPECT_TRUE(stateBaseAddress.getBindlessSurfaceStateBaseAddressModifyEnable());
+}
+
+HWTEST2_F(SbaTest, givenCachingForHeapsDisabledWhenAppendStateBaseAddressParametersIsCalledThenBindlessHeapsAreUncached, IsGen12LP) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.DisableCachingForHeaps.set(1);
+    auto stateBaseAddress = FamilyType::cmdInitStateBaseAddress;
+    auto gmmHelper = pDevice->getGmmHelper();
+    StateBaseAddressHelperArgs<FamilyType> args = createSbaHelperArgs<FamilyType>(&stateBaseAddress, gmmHelper, &ssh, nullptr, nullptr);
+
+    StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
+
+    EXPECT_NE(gmmHelper->getL3EnabledMOCS(), gmmHelper->getUncachedMOCS());
+    EXPECT_EQ(gmmHelper->getUncachedMOCS(), stateBaseAddress.getBindlessSurfaceStateMemoryObjectControlState());
+    EXPECT_EQ(gmmHelper->getUncachedMOCS(), stateBaseAddress.getBindlessSamplerStateMemoryObjectControlState());
 }
 
 HWTEST2_F(SbaTest, WhenProgramStateBaseAddressParametersIsCalledThenSBACmdHasBindingSurfaceStateProgrammed, IsSbaRequired) {
@@ -275,31 +290,31 @@ HWTEST2_F(SbaTest, givenStateBaseAddressAndDebugFlagSetWhenAppendExtraCacheSetti
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(2);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WB, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WB, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(3);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WT, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WT, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(4);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WS, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WS, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceAllResourcesUncached.set(true);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, stateBaseAddress.getL1CacheControl());
     }
     args.isDebuggerActive = true;
     {
@@ -307,31 +322,31 @@ HWTEST2_F(SbaTest, givenStateBaseAddressAndDebugFlagSetWhenAppendExtraCacheSetti
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WBP, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(2);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WB, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WB, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(3);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WT, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WT, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceStatelessL1CachingPolicy.set(4);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WS, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_WS, stateBaseAddress.getL1CacheControl());
 
         debugManager.flags.ForceAllResourcesUncached.set(true);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendExtraCacheSettings(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, stateBaseAddress.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, stateBaseAddress.getL1CacheControl());
     }
 }
 
@@ -359,13 +374,13 @@ HWTEST2_F(SbaTest, givenDebugFlagSetWhenAppendingSbaThenProgramCorrectL1CachePol
 
         StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
 
-        EXPECT_EQ(input.cachePolicy, sbaCmd.getL1CacheControlCachePolicy());
+        EXPECT_EQ(input.cachePolicy, sbaCmd.getL1CacheControl());
 
         debugManager.flags.ForceAllResourcesUncached.set(true);
         updateSbaHelperArgsL1CachePolicy<FamilyType>(args, productHelper);
 
         StateBaseAddressHelper<FamilyType>::appendStateBaseAddressParameters(args);
-        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, sbaCmd.getL1CacheControlCachePolicy());
+        EXPECT_EQ(FamilyType::STATE_BASE_ADDRESS::L1_CACHE_CONTROL_UC, sbaCmd.getL1CacheControl());
     }
 }
 
@@ -403,7 +418,7 @@ HWTEST2_F(SbaTest, givenDebugFlagSetWhenAppendingRssThenProgramCorrectL1CachePol
         DebugManagerStateRestore restore;
         debugManager.flags.OverrideL1CachePolicyInSurfaceStateAndStateless.set(input.option);
         EncodeSurfaceState<FamilyType>::encodeBuffer(args);
-        EXPECT_EQ(input.cachePolicy, rssCmd.getL1CacheControlCachePolicy());
+        EXPECT_EQ(input.cachePolicy, rssCmd.getL1CacheControl());
     }
     memoryManager->freeGraphicsMemory(allocation);
 }
@@ -459,6 +474,52 @@ SBA_HWTEST_F(SbaTest, givenNonZeroInternalHeapBaseAddressWhenProgrammingIsDisabl
     EXPECT_FALSE(sbaCmd.getInstructionBufferSizeModifyEnable());
     EXPECT_EQ(0u, sbaCmd.getInstructionBufferSize());
     EXPECT_EQ(0u, sbaCmd.getInstructionMemoryObjectControlState());
+}
+
+SBA_HWTEST_F(SbaTest, givenHeaplessModeAndInstructionBaseAddressNotSetWhenProgrammingSbaThenInstructionMocsIndexZeroIsProgrammed) {
+    typename FamilyType::STATE_BASE_ADDRESS sbaCmd;
+    StateBaseAddressHelperArgs<FamilyType> args = createSbaHelperArgs<FamilyType>(&sbaCmd, pDevice->getGmmHelper());
+    args.heaplessModeEnabled = true;
+
+    StateBaseAddressHelper<FamilyType>::programStateBaseAddress(args);
+
+    EXPECT_TRUE(sbaCmd.getInstructionBaseAddressModifyEnable());
+    EXPECT_EQ(0u, sbaCmd.getInstructionMemoryObjectControlState());
+    EXPECT_EQ(0ull, sbaCmd.getInstructionBaseAddress());
+    EXPECT_FALSE(sbaCmd.getInstructionBufferSizeModifyEnable());
+}
+
+SBA_HWTEST_F(SbaTest, givenHeaplessModeAndOverrideHeaplessInstructionMocsIndexWhenProgrammingSbaThenProvidedInstructionMocsIndexIsProgrammed) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.OverrideHeaplessInstructionMocsIndex.set(1);
+
+    typename FamilyType::STATE_BASE_ADDRESS sbaCmd;
+    StateBaseAddressHelperArgs<FamilyType> args = createSbaHelperArgs<FamilyType>(&sbaCmd, pDevice->getGmmHelper());
+    args.heaplessModeEnabled = true;
+
+    StateBaseAddressHelper<FamilyType>::programStateBaseAddress(args);
+
+    EXPECT_TRUE(sbaCmd.getInstructionBaseAddressModifyEnable());
+    EXPECT_EQ(1u << 1, sbaCmd.getInstructionMemoryObjectControlState());
+}
+
+SBA_HWTEST_F(SbaTest, givenHeaplessModeAndInstructionBaseAddressSetWhenProgrammingSbaThenInstructionMocsIsSameAsWithoutHeaplessMode) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.OverrideHeaplessInstructionMocsIndex.set(7);
+
+    typename FamilyType::STATE_BASE_ADDRESS heapfulSbaCmd;
+    StateBaseAddressHelperArgs<FamilyType> heapfulArgs = createSbaHelperArgs<FamilyType>(&heapfulSbaCmd, pDevice->getGmmHelper());
+    heapfulArgs.setInstructionStateBaseAddress = true;
+    StateBaseAddressHelper<FamilyType>::programStateBaseAddress(heapfulArgs);
+
+    typename FamilyType::STATE_BASE_ADDRESS heaplessSbaCmd;
+    StateBaseAddressHelperArgs<FamilyType> heaplessArgs = createSbaHelperArgs<FamilyType>(&heaplessSbaCmd, pDevice->getGmmHelper());
+    heaplessArgs.setInstructionStateBaseAddress = true;
+    heaplessArgs.heaplessModeEnabled = true;
+    StateBaseAddressHelper<FamilyType>::programStateBaseAddress(heaplessArgs);
+
+    EXPECT_TRUE(heaplessSbaCmd.getInstructionBaseAddressModifyEnable());
+    EXPECT_EQ(heapfulSbaCmd.getInstructionMemoryObjectControlState(), heaplessSbaCmd.getInstructionMemoryObjectControlState());
 }
 
 HWCMDTEST_F(IGFX_GEN12LP_CORE, SbaTest, givenSbaProgrammingWhenHeapsAreNotProvidedThenDontProgram) {
@@ -663,6 +724,18 @@ SBA_HWTEST_F(SbaTest, givenStateBaseAddressPropertiesWhenSettingDynamicStateSurf
     EXPECT_EQ((mocsIndex << 1), sbaCmd.getStatelessDataPortAccessMemoryObjectControlState());
 }
 
+HWTEST2_F(SbaTest, givenUnknownStatelessMocsWhenProgrammingStateBaseAddressThenUnknownStatelessMocsIndexIsProgrammed, IsSbaRequired) {
+    using STATE_BASE_ADDRESS = typename FamilyType::STATE_BASE_ADDRESS;
+
+    STATE_BASE_ADDRESS sbaCmd = FamilyType::cmdInitStateBaseAddress;
+    StateBaseAddressHelperArgs<FamilyType> args = createSbaHelperArgs<FamilyType>(&sbaCmd, pDevice->getGmmHelper(), &ssh, nullptr, nullptr);
+    args.statelessMocsIndex = CacheSettings::unknownMocs;
+
+    StateBaseAddressHelper<FamilyType>::programStateBaseAddress(args);
+
+    EXPECT_EQ(StateBaseAddressHelper<FamilyType>::unknownStatelessMocsIndex << 1, sbaCmd.getStatelessDataPortAccessMemoryObjectControlState());
+}
+
 using IndirectBaseAddressPlatforms = IsGen12LP;
 
 HWTEST2_F(SbaTest, givenStateBaseAddressPropertiesWhenSettingIndirectStatePropertyThenCommandDispatchedCorrectlyIndirectBaseAddress, IndirectBaseAddressPlatforms) {
@@ -735,7 +808,7 @@ HWTEST2_F(SbaTest, givenStateBaseAddressPropertiesWhenSettingBindlessSurfaceStat
     args.bindlessSurfaceStateBaseAddress = 0;
     StateBaseAddressHelper<FamilyType>::programStateBaseAddress(args);
 
-    EXPECT_EQ(surfaceHeapSize * MemoryConstants::pageSize / sizeof(RENDER_SURFACE_STATE), sbaCmd.getBindlessSurfaceStateSize());
+    EXPECT_EQ(surfaceHeapSize * MemoryConstants::pageSize / sizeof(RENDER_SURFACE_STATE) - 1, sbaCmd.getBindlessSurfaceStateSize());
     EXPECT_EQ(surfaceHeapBase, sbaCmd.getBindlessSurfaceStateBaseAddress());
     EXPECT_TRUE(sbaCmd.getBindlessSurfaceStateBaseAddressModifyEnable());
 }

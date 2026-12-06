@@ -19,7 +19,6 @@ endfunction()
 ADD_SUPPORTED_TEST_PRODUCT_FAMILIES_DEFINITION()
 
 add_executable(${TARGET_NAME}
-               ${NEO_SOURCE_DIR}/level_zero/core/source/dll/disallow_deferred_deleter.cpp
                ${NEO_SOURCE_DIR}/level_zero/tools/test/unit_tests/sources/debug/debug_session_helper.cpp
 )
 
@@ -31,7 +30,6 @@ target_sources(${TARGET_NAME} PRIVATE
                ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/mock_sip_listener.cpp
                ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/virtual_file_system_listener.cpp
                ${NEO_SHARED_TEST_DIRECTORY}/common/tests_configuration.h
-               ${NEO_SOURCE_DIR}/level_zero/core/test/common/test_modules/gen_kernel.cmake
                ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_specific_config_l0.cpp
                ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_config_listener_l0.cpp
                ${NEO_SOURCE_DIR}/level_zero/core/test/common/ult_config_listener_l0.h
@@ -79,13 +77,8 @@ target_sources(${TARGET_NAME} PRIVATE
                $<TARGET_OBJECTS:mock_gmm>
                $<TARGET_OBJECTS:${TARGET_NAME_L0}_fixtures>
                $<TARGET_OBJECTS:${TARGET_NAME_L0}_mocks>
-               $<TARGET_OBJECTS:${BUILTINS_BINARIES_LIB_NAME}>
+               $<TARGET_OBJECTS:${BUILTINS_SOURCES_LIB_NAME}>
 )
-if(TARGET ${BUILTINS_SPIRV_LIB_NAME})
-  target_sources(${TARGET_NAME} PRIVATE
-                 $<TARGET_OBJECTS:${BUILTINS_SPIRV_LIB_NAME}>
-  )
-endif()
 
 option(L0_ULT_VERBOSE "Use the default/verbose test output" OFF)
 if(NOT L0_ULT_VERBOSE)

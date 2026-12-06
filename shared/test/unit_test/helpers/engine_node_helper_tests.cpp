@@ -66,6 +66,49 @@ TEST(EngineNodeHelperTest, givenBcsWhenGettingBcsIndexThenReturnCorrectIndex) {
     EXPECT_EQ(8u, EngineHelpers::getBcsIndex(aub_stream::ENGINE_BCS8));
 }
 
+TEST(EngineNodeHelperTest, givenBcsVirtualEngineForAllCopyEnginesNotSupportedWhenCheckingBcsVirtualEngineEnabledThenReturnTrueOnlyForBcsAndBcs1) {
+    HardwareInfo hwInfo = *defaultHwInfo;
+    hwInfo.caps.bcsVirtualEngineForAllCopyEnginesSupported = false;
+
+    EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS, hwInfo));
+    EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS1, hwInfo));
+    for (auto engineType = static_cast<uint32_t>(aub_stream::ENGINE_BCS2); engineType <= static_cast<uint32_t>(aub_stream::ENGINE_BCS8); engineType++) {
+        EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(static_cast<aub_stream::EngineType>(engineType), hwInfo));
+    }
+    EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_CCS, hwInfo));
+}
+
+TEST(EngineNodeHelperTest, givenBcsVirtualEngineForAllCopyEnginesSupportedWhenCheckingBcsVirtualEngineEnabledThenReturnTrueForAllBcsEngines) {
+    HardwareInfo hwInfo = *defaultHwInfo;
+    hwInfo.caps.bcsVirtualEngineForAllCopyEnginesSupported = true;
+
+    EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS, hwInfo));
+    for (auto engineType = static_cast<uint32_t>(aub_stream::ENGINE_BCS1); engineType <= static_cast<uint32_t>(aub_stream::ENGINE_BCS8); engineType++) {
+        EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(static_cast<aub_stream::EngineType>(engineType), hwInfo));
+    }
+    EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_CCS, hwInfo));
+    EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_RCS, hwInfo));
+}
+
+TEST(EngineNodeHelperTest, givenUseDrmVirtualEnginesForBcsSetWhenCheckingBcsVirtualEngineEnabledThenDebugFlagIsReturned) {
+    DebugManagerStateRestore restore;
+    HardwareInfo hwInfo = *defaultHwInfo;
+
+    for (const bool allCopyEnginesSupported : {false, true}) {
+        hwInfo.caps.bcsVirtualEngineForAllCopyEnginesSupported = allCopyEnginesSupported;
+
+        debugManager.flags.UseDrmVirtualEnginesForBcs.set(0);
+        EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS, hwInfo));
+        EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS1, hwInfo));
+        EXPECT_FALSE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS2, hwInfo));
+
+        debugManager.flags.UseDrmVirtualEnginesForBcs.set(1);
+        EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS, hwInfo));
+        EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS1, hwInfo));
+        EXPECT_TRUE(EngineHelpers::isBcsVirtualEngineEnabled(aub_stream::ENGINE_BCS2, hwInfo));
+    }
+}
+
 TEST(EngineNodeHelperTest, givenCcsEngineWhenHelperIsUsedThenReturnTrue) {
     EXPECT_TRUE(EngineHelpers::isCcs(aub_stream::EngineType::ENGINE_CCS));
     EXPECT_TRUE(EngineHelpers::isCcs(aub_stream::EngineType::ENGINE_CCS1));

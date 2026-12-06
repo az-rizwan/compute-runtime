@@ -143,7 +143,7 @@ TEST(MemoryManagerTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevice
     memoryManager.freeGraphicsMemory(allocation);
 }
 
-TEST(MemoryManagerTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevicePoolIsAllocatedThenLocalMemoryAllocationHasCorrectStorageInfoAndFlushL3IsSet) {
+TEST(MemoryManagerTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevicePoolIsAllocatedThenLocalMemoryAllocationHasCorrectStorageInfo) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     MockMemoryManager memoryManager(false, true, executionEnvironment);
     MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Error;
@@ -154,7 +154,6 @@ TEST(MemoryManagerTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevice
     allocData.storageInfo.memoryBanks = 0x1;
     allocData.storageInfo.pageTablesVisibility = 0x2;
     allocData.storageInfo.cloningOfPageTables = false;
-    allocData.flags.flushL3 = true;
 
     auto allocation = memoryManager.allocateGraphicsMemoryInDevicePool(allocData, status);
     EXPECT_NE(nullptr, allocation);
@@ -162,7 +161,6 @@ TEST(MemoryManagerTest, givenNotSetUseSystemMemoryWhenGraphicsAllocationInDevice
     EXPECT_EQ(allocData.storageInfo.memoryBanks, allocation->storageInfo.memoryBanks);
     EXPECT_EQ(allocData.storageInfo.pageTablesVisibility, allocation->storageInfo.pageTablesVisibility);
     EXPECT_FALSE(allocation->storageInfo.cloningOfPageTables);
-    EXPECT_TRUE(allocation->isFlushL3Required());
 
     memoryManager.freeGraphicsMemory(allocation);
 }
@@ -347,7 +345,7 @@ TEST(BaseMemoryManagerTest, givenDebugVariableSetWhenCompressedBufferIsCreatedTh
     debugManager.flags.RenderCompressedBuffersEnabled.set(1);
     auto allocationBuffer = memoryManager.allocateGraphicsMemoryInPreferredPool(allocPropertiesBuffer, nullptr);
     auto allocationBufferCompressed = memoryManager.allocateGraphicsMemoryInPreferredPool(allocPropertiesBufferCompressed, nullptr);
-    EXPECT_EQ(nullptr, allocationBuffer->getDefaultGmm());
+    EXPECT_FALSE(allocationBuffer->getDefaultGmm()->isCompressionEnabled());
     EXPECT_NE(nullptr, allocationBufferCompressed->getDefaultGmm());
     EXPECT_TRUE(allocationBufferCompressed->getDefaultGmm()->isCompressionEnabled());
     memoryManager.freeGraphicsMemory(allocationBuffer);
@@ -356,8 +354,8 @@ TEST(BaseMemoryManagerTest, givenDebugVariableSetWhenCompressedBufferIsCreatedTh
     debugManager.flags.RenderCompressedBuffersEnabled.set(0);
     allocationBuffer = memoryManager.allocateGraphicsMemoryInPreferredPool(allocPropertiesBuffer, nullptr);
     allocationBufferCompressed = memoryManager.allocateGraphicsMemoryInPreferredPool(allocPropertiesBufferCompressed, nullptr);
-    EXPECT_EQ(nullptr, allocationBuffer->getDefaultGmm());
-    EXPECT_EQ(nullptr, allocationBufferCompressed->getDefaultGmm());
+    EXPECT_FALSE(allocationBuffer->getDefaultGmm()->isCompressionEnabled());
+    EXPECT_FALSE(allocationBufferCompressed->getDefaultGmm()->isCompressionEnabled());
     memoryManager.freeGraphicsMemory(allocationBuffer);
     memoryManager.freeGraphicsMemory(allocationBufferCompressed);
 }
@@ -494,7 +492,7 @@ TEST(BaseMemoryManagerTest, givenPhysicalMemoryWhenMappingAndUnmappingThenSepara
     EXPECT_EQ(gpuAddress, mappedAllocation->getGpuAddress());
     EXPECT_EQ(physicalGpuAddress, allocationBuffer->getGpuAddress());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr));
     EXPECT_EQ(nullptr, multiGraphicsAllocation.getGraphicsAllocation(allocationBuffer->getRootDeviceIndex()));
     EXPECT_EQ(physicalGpuAddress, allocationBuffer->getGpuAddress());
     memoryManager.freeGraphicsMemory(allocationBuffer);
@@ -512,7 +510,7 @@ TEST(BaseMemoryManagerTest, givenCalltoUnmapWithNoMappedAllocationThenFalseRetur
     ASSERT_NE(nullptr, allocationBuffer);
 
     MultiGraphicsAllocation multiGraphicsAllocation(allocationBuffer->getRootDeviceIndex());
-    EXPECT_FALSE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, 0x1234, 4096, nullptr, 0u));
+    EXPECT_FALSE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, 0x1234, 4096, nullptr));
 
     memoryManager.freeGraphicsMemory(allocationBuffer);
 }
@@ -550,8 +548,8 @@ TEST(BaseMemoryManagerTest, givenCalltoMapSamePhysicalAllocationTwiceThenEachMap
     EXPECT_EQ(firstGpuAddress, mappedAllocationA->getGpuAddress());
     EXPECT_EQ(secondGpuAddress, mappedAllocationB->getGpuAddress());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(firstMapping, allocationBuffer, firstGpuAddress, size, nullptr, 0u));
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(secondMapping, allocationBuffer, secondGpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(firstMapping, allocationBuffer, firstGpuAddress, size, nullptr));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(secondMapping, allocationBuffer, secondGpuAddress, size, nullptr));
 
     memoryManager.freeGraphicsMemory(allocationBuffer);
 }
@@ -579,7 +577,7 @@ TEST(BaseMemoryManagerTest, givenPhysicalDeviceMemoryWhenMappedThenMappingUsesPh
     EXPECT_EQ(allocationBuffer->getUnderlyingBuffer(), mappedAllocation->getUnderlyingBuffer());
     EXPECT_EQ(gpuAddress, mappedAllocation->getGpuAddress());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr));
     memoryManager.freeGraphicsMemory(allocationBuffer);
 }
 
@@ -608,7 +606,7 @@ TEST(BaseMemoryManagerTest, givenPhysicalDeviceMemoryWhenMappedThenMappingShares
     EXPECT_EQ(allocationBuffer->getDefaultGmm(), mappedAllocation->getDefaultGmm());
     EXPECT_EQ(allocationBuffer->storageInfo.memoryBanks, mappedAllocation->storageInfo.memoryBanks);
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr));
     memoryManager.freeGraphicsMemory(allocationBuffer);
 }
 
@@ -637,12 +635,12 @@ TEST(BaseMemoryManagerTest, givenMappedPhysicalDeviceMemoryWhenPhysicalAllocatio
     memoryManager.freeGraphicsMemory(allocationBuffer);
     EXPECT_FALSE(memoryManager.wasReleased(allocationBuffer));
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(firstMapping, allocationBuffer, firstGpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(firstMapping, allocationBuffer, firstGpuAddress, size, nullptr));
     EXPECT_FALSE(memoryManager.wasReleased(allocationBuffer));
     memset(secondMappedAllocation->getUnderlyingBuffer(), 0xAB, size);
     EXPECT_EQ(0xAB, *static_cast<uint8_t *>(secondMappedAllocation->getUnderlyingBuffer()));
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(secondMapping, allocationBuffer, secondGpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(secondMapping, allocationBuffer, secondGpuAddress, size, nullptr));
     EXPECT_TRUE(memoryManager.wasReleased(allocationBuffer));
 }
 
@@ -672,7 +670,7 @@ TEST(BaseMemoryManagerTest, givenMappedPhysicalDeviceMemoryMadeResidentWhenUnmap
     ASSERT_EQ(1u, memoryOperationsInterface->gfxAllocationsForMakeResident.size());
     EXPECT_EQ(mappedAllocation, memoryOperationsInterface->gfxAllocationsForMakeResident[0]);
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr));
     EXPECT_TRUE(memoryOperationsInterface->gfxAllocationsForMakeResident.empty());
 
     memoryManager.freeGraphicsMemory(allocationBuffer);
@@ -698,7 +696,7 @@ TEST(BaseMemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingWhenPhysicalAl
     EXPECT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
     auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(allocationBuffer->getRootDeviceIndex());
     ASSERT_NE(nullptr, mappedAllocation);
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocationBuffer, gpuAddress, size, nullptr));
     EXPECT_EQ(1u, allocationBuffer->getPhysicalMappingsInfo().parkedMappings.size());
 
     EXPECT_EQ(MemoryOperationsStatus::success, memoryOperationsInterface->makeResident(nullptr, ArrayRef<GraphicsAllocation *>(&mappedAllocation, 1), false, false));
@@ -766,10 +764,6 @@ TEST(BaseMemoryManagerTest, givenBaseMemoryManagerWhenCallingCreatePhysicalGraph
 TEST(BaseMemoryManagerTest, givenSvmGpuAllocationTypeWhenAllocateSystemMemoryFailsThenReturnNull) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
 
-    if (!executionEnvironment.rootDeviceEnvironments[0]->isFullRangeSvm()) {
-        return;
-    }
-
     MockMemoryManagerBaseImplementationOfDevicePool memoryManager(false, true, executionEnvironment);
     MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Error;
     AllocationData allocData;
@@ -789,10 +783,6 @@ TEST(BaseMemoryManagerTest, givenSvmGpuAllocationTypeWhenAllocateSystemMemoryFai
 
 TEST(BaseMemoryManagerTest, givenSvmGpuAllocationTypeWhenAllocationSucceedThenReturnGpuAddressAsHostPtrAndCpuAllocation) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-
-    if (!executionEnvironment.rootDeviceEnvironments[0]->isFullRangeSvm()) {
-        return;
-    }
 
     MockMemoryManagerBaseImplementationOfDevicePool memoryManager(false, true, executionEnvironment);
     MemoryManager::AllocationStatus status = MemoryManager::AllocationStatus::Error;
@@ -814,10 +804,6 @@ TEST(BaseMemoryManagerTest, givenSvmGpuAllocationTypeWhenAllocationSucceedThenRe
 
 TEST(BaseMemoryManagerTest, given2MBLocalMemAlignmentEnabledWhenAllocatingSvmGpuInDevicePoolThenSizeIsAlignedUpTo2MB) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-
-    if (!executionEnvironment.rootDeviceEnvironments[0]->isFullRangeSvm()) {
-        return;
-    }
 
     auto mockProductHelper = std::make_unique<MockProductHelper>();
     mockProductHelper->is2MBLocalMemAlignmentEnabledResult = true;
@@ -890,7 +876,7 @@ TEST(MemoryAllocationTest, givenAubDumpForceAllToLocalMemoryWhenMemoryAllocation
     debugManager.flags.AUBDumpForceAllToLocalMemory.set(true);
 
     MemoryAllocation allocation(mockRootDeviceIndex, 1u /*num gmms*/, AllocationType::unknown, nullptr, reinterpret_cast<void *>(0x1000), 0x1000,
-                                0x1000, 0, MemoryPool::system4KBPages, false, false, MemoryManager::maxOsContextCount);
+                                0x1000, 0, MemoryPool::system4KBPages, false, MemoryManager::maxOsContextCount);
     EXPECT_EQ(MemoryPool::localMemory, allocation.getMemoryPool());
 }
 
@@ -899,7 +885,7 @@ TEST(MemoryAllocationTest, givenAubDumpForceAllToLocalMemoryWhenMemoryAllocation
     debugManager.flags.AUBDumpForceAllToLocalMemory.set(true);
 
     MemoryAllocation allocation(mockRootDeviceIndex, 1u /*num gmms*/, AllocationType::unknown, nullptr, reinterpret_cast<void *>(0x1000), 0x1000,
-                                0x1000, 0, MemoryPool::system4KBPages, false, false, MemoryManager::maxOsContextCount);
+                                0x1000, 0, MemoryPool::system4KBPages, false, MemoryManager::maxOsContextCount);
     allocation.overrideMemoryPool(MemoryPool::system64KBPages);
     EXPECT_EQ(MemoryPool::localMemory, allocation.getMemoryPool());
 }

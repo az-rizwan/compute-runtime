@@ -5,6 +5,10 @@
  *
  */
 
+#include "shared/test/common/helpers/default_hw_info.h"
+#include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
+
 #include "level_zero/sysman/source/api/ras/linux/ras_util/sysman_ras_util.h"
 #include "level_zero/sysman/source/shared/linux/nl_api/sysman_drm_ras_types.h"
 #include "level_zero/sysman/source/shared/linux/product_helper/sysman_product_helper.h"
@@ -212,19 +216,24 @@ HWTEST2_F(SysmanProductHelperRasTest, GivenGscRasUtilWhenCallingGetSupportedErro
     EXPECT_EQ(ZES_RAS_ERROR_CATEGORY_EXP_MEMORY_ERRORS, categories[0]);
 }
 
-HWTEST2_F(SysmanProductHelperRasTest, GivenNetlinkRasUtilWhenCallingGetSupportedErrorCategoriesExpThenAllSixCategoriesAreReturned, IsCRI) {
+HWTEST2_F(SysmanProductHelperRasTest, GivenNetlinkRasUtilWhenCallingGetSupportedErrorCategoriesExpThenAllCategoriesExceptScaleErrorsAreReturned, IsCRI) {
     auto pRasUtil = std::make_unique<MockRasNetlinkUtil>(ZES_RAS_ERROR_TYPE_CORRECTABLE, pLinuxSysmanImp, 0u);
     MockRasNetlinkUtil::rasErrorList[pRasUtil->rasNodeId] = {
         {0, "core-compute", 10, 0}, {0, "device-memory", 20, 0}, {0, "fabric", 30, 0}, {0, "scale", 40, 0}, {0, "pcie", 50, 0}, {0, "soc-internal", 60, 0}};
     auto categories = pRasUtil->getSupportedErrorCategoriesExp();
-    EXPECT_EQ(6u, categories.size());
+    EXPECT_EQ(5u, categories.size());
     EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_COMPUTE_ERRORS));
     EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_MEMORY_ERRORS));
     EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_PCIE_ERRORS));
     EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_FABRIC_ERRORS));
-    EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_SCALE_ERRORS));
+    EXPECT_EQ(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_SCALE_ERRORS));
     EXPECT_NE(categories.end(), std::find(categories.begin(), categories.end(), ZES_RAS_ERROR_CATEGORY_EXP_SOC_INTERNAL_ERRORS));
     MockRasNetlinkUtil::rasErrorList.erase(pRasUtil->rasNodeId);
+}
+
+HWTEST2_F(SysmanProductHelperRasTest, GivenSysmanProductHelperWhenCallingGetRasNetlinkSupportedErrorCategoriesThenEmptySetIsReturned, IsNotCRI) {
+    auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(NEO::defaultHwInfo->platform.eProductFamily);
+    EXPECT_TRUE(pSysmanProductHelper->getRasNetlinkSupportedErrorCategories().empty());
 }
 
 HWTEST2_F(SysmanProductHelperRasTest, GivenLinuxRasImpWhenCallingOsRasGetSupportedCategoriesExpWithZeroCountThenCorrectCountIsReturned, IsGtRasSupportedProduct) {
@@ -839,6 +848,21 @@ HWTEST2_F(SysmanProductHelperRasTest, GivenValidRasHandleWhenCallingRasGetAndSet
     zes_ras_config_exp_t config = {};
     EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pRasImp->rasGetConfigExp(count, &config));
     EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pRasImp->rasSetConfigExp(count, &config));
+}
+
+HWTEST2_F(SysmanProductHelperRasTest, GivenProductWithoutCperOnQuerySupportWhenCallingGetAndSetRasCperOnQueryThenUnsupportedFeatureIsReturned, IsPVC) {
+    auto pSysmanProductHelper = L0::Sysman::SysmanProductHelper::create(NEO::defaultHwInfo->platform.eProductFamily);
+    auto pSysfsAccess = std::make_unique<MockRasSysfsAccess>();
+
+    ze_bool_t enabled = false;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pSysmanProductHelper->getRasCperOnQuery(pSysfsAccess.get(), &enabled));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pSysmanProductHelper->setRasCperOnQuery(pSysfsAccess.get(), true));
+}
+
+HWTEST2_F(SysmanProductHelperRasTest, GivenProductWithoutCperOnQuerySupportWhenCallingRasGetAndSetCperOnQueryExpThenUnsupportedFeatureIsReturned, IsPVC) {
+    ze_bool_t enabled = false;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, SysmanDevice::rasGetCperOnQueryExp(pSysmanDevice->toHandle(), &enabled));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, SysmanDevice::rasSetCperOnQueryExp(pSysmanDevice->toHandle(), true));
 }
 
 } // namespace ult

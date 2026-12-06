@@ -58,9 +58,7 @@ struct ModuleImmutableDataFixture : public DeviceFixture {
         MockImmutableData(uint32_t perHwThreadPrivateMemorySize);
         MockImmutableData(uint32_t perHwThreadPrivateMemorySize, uint32_t perThreadScratchSlot0Size, uint32_t perThreadScratchSlot1Size);
         MockImmutableData(uint32_t perHwThreadPrivateMemorySize, uint32_t perThreadScratchSlot0Size, uint32_t perThreadScratchSlot1Size, uint32_t isaSize, uintptr_t isaPtr);
-        void setDevice(L0::Device *inDevice) {
-            device = inDevice;
-        }
+        void setDevice(L0::Device *inDevice);
 
         ~MockImmutableData() override;
         void resizeExplicitArgs(size_t size);
@@ -122,6 +120,9 @@ struct ModuleImmutableDataFixture : public DeviceFixture {
     };
 
     void setUp();
+    virtual MockImmutableMemoryManager *createMemoryManager(NEO::ExecutionEnvironment &executionEnvironment) {
+        return new MockImmutableMemoryManager(executionEnvironment);
+    }
 
     void createModuleFromMockBinary(uint32_t perHwThreadPrivateMemorySize, bool isInternal, MockImmutableData *mockKernelImmData,
                                     std::initializer_list<ZebinTestData::AppendElfAdditionalSection> additionalSections = {});

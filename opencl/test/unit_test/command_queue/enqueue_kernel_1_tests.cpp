@@ -25,6 +25,7 @@
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/mocks/mock_submissions_aggregator.h"
@@ -963,9 +964,9 @@ HWTEST_F(EnqueueKernelTest, givenCommandStreamReceiverInBatchingModeWhenEnqueueK
     size_t gws[3] = {1, 0, 0};
     auto ret = pCmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
     EXPECT_EQ(CL_SUCCESS, ret);
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
 
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
 
     // Three more surfaces from preemptionAllocation, SipKernel and clearColorAllocation
     size_t csrSurfaceCount = (pDevice->getPreemptionMode() == PreemptionMode::MidThread) ? 2 : 0;
@@ -979,91 +980,6 @@ HWTEST_F(EnqueueKernelTest, givenCommandStreamReceiverInBatchingModeWhenEnqueueK
 
     EXPECT_EQ(0u, mockCsr->flushCalledCount);
     EXPECT_EQ(3u + csrSurfaceCount + dshSurfaceCount + timestampPacketSurfacesCount + fenceSurfaceCount + clearColorSize + commandBufferCount + rtSurface, cmdBuffer->surfaces.size());
-}
-
-HWTEST_F(EnqueueKernelTest, givenReducedAddressSpaceGraphicsAllocationForHostPtrWithL3FlushRequiredWhenEnqueueKernelIsCalledThenFlushIsCalledForReducedAddressSpacePlatforms) {
-    EnvironmentWithCsrWrapper environment;
-    environment.setCsrType<MockCsrHw2<FamilyType>>();
-    std::unique_ptr<MockClDevice> device;
-    std::unique_ptr<CommandQueue> cmdQ;
-    auto hwInfoToModify = *defaultHwInfo;
-    hwInfoToModify.capabilityTable.gpuAddressSpace = MemoryConstants::max36BitAddress;
-    device.reset(new MockClDevice{MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfoToModify)});
-    auto mockCsr = static_cast<MockCsrHw2<FamilyType> *>(&device->getGpgpuCommandStreamReceiver());
-    auto memoryManager = mockCsr->getMemoryManager();
-    uint32_t hostPtr[10]{};
-
-    AllocationProperties properties{device->getRootDeviceIndex(), false, 1, AllocationType::externalHostPtr, false, device->getDeviceBitfield()};
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = true;
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, hostPtr);
-    MockKernelWithInternals mockKernel(*context);
-    size_t gws[3] = {1, 0, 0};
-    mockCsr->makeResident(*allocation);
-    cmdQ.reset(createCommandQueue(device.get()));
-    auto ret = cmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
-    EXPECT_EQ(CL_SUCCESS, ret);
-    EXPECT_TRUE(mockCsr->passedDispatchFlags.dcFlush);
-    memoryManager->freeGraphicsMemory(allocation);
-}
-
-HWTEST_F(EnqueueKernelTest, givenReducedAddressSpaceGraphicsAllocationForHostPtrWithL3FlushUnrequiredWhenEnqueueKernelIsCalledThenFlushIsNotForcedByGraphicsAllocation) {
-    EnvironmentWithCsrWrapper environment;
-    environment.setCsrType<MockCsrHw2<FamilyType>>();
-    std::unique_ptr<MockClDevice> device;
-    std::unique_ptr<CommandQueue> cmdQ;
-    auto hwInfoToModify = *defaultHwInfo;
-    hwInfoToModify.capabilityTable.gpuAddressSpace = MemoryConstants::max36BitAddress;
-    device.reset(new MockClDevice{MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfoToModify)});
-    auto mockCsr = static_cast<MockCsrHw2<FamilyType> *>(&device->getGpgpuCommandStreamReceiver());
-    auto memoryManager = mockCsr->getMemoryManager();
-    uint32_t hostPtr[10]{};
-
-    AllocationProperties properties{device->getRootDeviceIndex(), false, 1, AllocationType::externalHostPtr, false, device->getDeviceBitfield()};
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = false;
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, hostPtr);
-    MockKernelWithInternals mockKernel(*context);
-    size_t gws[3] = {1, 0, 0};
-    mockCsr->makeResident(*allocation);
-    cmdQ.reset(createCommandQueue(device.get()));
-    auto ret = cmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
-    EXPECT_EQ(CL_SUCCESS, ret);
-    EXPECT_FALSE(mockCsr->passedDispatchFlags.dcFlush);
-    memoryManager->freeGraphicsMemory(allocation);
-}
-
-HWTEST_F(EnqueueKernelTest, givenFullAddressSpaceGraphicsAllocationWhenEnqueueKernelIsCalledThenFlushIsNotForcedByGraphicsAllocation) {
-    EnvironmentWithCsrWrapper environment;
-    environment.setCsrType<MockCsrHw2<FamilyType>>();
-    HardwareInfo hwInfoToModify;
-    std::unique_ptr<MockClDevice> device;
-    std::unique_ptr<CommandQueue> cmdQ;
-    hwInfoToModify = *defaultHwInfo;
-    hwInfoToModify.capabilityTable.gpuAddressSpace = MemoryConstants::max48BitAddress;
-    device.reset(new MockClDevice{MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfoToModify)});
-    auto mockCsr = static_cast<MockCsrHw2<FamilyType> *>(&device->getGpgpuCommandStreamReceiver());
-    auto memoryManager = mockCsr->getMemoryManager();
-    uint32_t hostPtr[10]{};
-
-    AllocationProperties properties{device->getRootDeviceIndex(), false, 1, AllocationType::externalHostPtr, false, device->getDeviceBitfield()};
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = false;
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, hostPtr);
-    MockKernelWithInternals mockKernel(*context);
-    size_t gws[3] = {1, 0, 0};
-    mockCsr->makeResident(*allocation);
-    cmdQ.reset(createCommandQueue(device.get()));
-    auto ret = cmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
-    EXPECT_EQ(CL_SUCCESS, ret);
-    EXPECT_FALSE(mockCsr->passedDispatchFlags.dcFlush);
-    memoryManager->freeGraphicsMemory(allocation);
-
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = false;
-    allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, hostPtr);
-    mockCsr->makeResident(*allocation);
-    cmdQ.reset(createCommandQueue(device.get()));
-    ret = cmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
-    EXPECT_EQ(CL_SUCCESS, ret);
-    EXPECT_FALSE(mockCsr->passedDispatchFlags.dcFlush);
-    memoryManager->freeGraphicsMemory(allocation);
 }
 
 HWTEST_F(EnqueueKernelTest, givenDefaultCommandStreamReceiverWhenClFlushIsCalledThenSuccessIsReturned) {
@@ -1087,12 +1003,12 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCommandStreamReceiverIn
     size_t gws[3] = {1, 0, 0};
     pCmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
 
     auto ret = clFlush(pCmdQ);
     EXPECT_EQ(CL_SUCCESS, ret);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsrmockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsrmockCsr->flushCalledCount);
 }
 
@@ -1112,7 +1028,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCommandStreamReceiverIn
     ret = clFlush(pCmdQ);
     EXPECT_EQ(CL_SUCCESS, ret);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsrmockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsrmockCsr->flushCalledCount);
 }
 
@@ -1134,13 +1050,13 @@ HWTEST_F(EnqueueKernelTest, givenCommandStreamReceiverInBatchingModeWhenKernelIs
     mockCsrmockCsr.mediaVfeStateDirty = true;
     pCmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     auto &cmdBufferList = mockedSubmissionsAggregator->peekCmdBufferList();
-    EXPECT_NE(nullptr, cmdBufferList.peekHead());
-    EXPECT_NE(cmdBufferList.peekTail(), cmdBufferList.peekHead());
+    EXPECT_NE(nullptr, cmdBufferList.front().get());
+    EXPECT_NE(cmdBufferList.back().get(), cmdBufferList.front().get());
 
-    auto cmdBuffer1 = cmdBufferList.peekHead();
-    auto cmdBuffer2 = cmdBufferList.peekTail();
+    auto cmdBuffer1 = cmdBufferList.front().get();
+    auto cmdBuffer2 = cmdBufferList.back().get();
 
     EXPECT_EQ(cmdBuffer1->surfaces.size(), cmdBuffer2->surfaces.size());
     EXPECT_EQ(cmdBuffer1->batchBuffer.commandBufferAllocation, cmdBuffer2->batchBuffer.commandBufferAllocation);
@@ -1162,7 +1078,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCommandStreamReceiverIn
     pCmdQ->enqueueKernel(mockKernel.mockKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
     pCmdQ->flush();
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsr->flushCalledCount);
 }
 
@@ -1208,7 +1124,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCsrInBatchingModeWhenFi
 
     pCmdQ->finish(false);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsr->flushCalledCount);
 }
 
@@ -1233,7 +1149,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCsrInBatchingModeWhenTh
 
     pCmdQ->finish(false);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsr->flushCalledCount);
 }
 
@@ -1257,7 +1173,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCsrInBatchingModeWhenWa
     auto status = clWaitForEvents(1, &event);
 
     EXPECT_EQ(CL_SUCCESS, status);
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsr->flushCalledCount);
 
     status = clReleaseEvent(event);
@@ -1400,7 +1316,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCsrInBatchingModeWhenWa
     auto status = clWaitForEvents(1, &event);
 
     EXPECT_EQ(CL_SUCCESS, status);
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
 
     auto expectedFlushCalledCount = mockCsr->heaplessPrologProgrammed ? 2u : 1u;
     if (mockCsr->isUpdateTagFromWaitEnabled()) {
@@ -1433,7 +1349,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenCsrInBatchingModeWhenFi
     auto status = clFinish(pCmdQ);
 
     EXPECT_EQ(CL_SUCCESS, status);
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
     EXPECT_EQ(mockCsr->heaplessPrologProgrammed ? 2u : 1u, mockCsr->flushCalledCount);
 
     status = clReleaseEvent(event);
@@ -1459,8 +1375,8 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenOutOfOrderCommandQueueW
     size_t gws[3] = {1, 0, 0};
     clEnqueueNDRangeKernel(ooq, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_NE(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
 
     clReleaseCommandQueue(ooq);
@@ -1484,8 +1400,8 @@ HWTEST_F(EnqueueKernelTest, givenInOrderCommandQueueWhenEnqueueKernelIsMadeThenP
     size_t gws[3] = {1, 0, 0};
     clEnqueueNDRangeKernel(inOrderQueue, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_NE(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
 
     clReleaseCommandQueue(inOrderQueue);
@@ -1510,8 +1426,8 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenInOrderCommandQueueWhen
     mockKernel.mockKernel->setUsingSharedArgs(true);
     clEnqueueNDRangeKernel(inOrderQueue, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_NE(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
     EXPECT_NE(nullptr, cmdBuffer->epiloguePipeControlLocation);
 
@@ -1549,8 +1465,8 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenInOrderCommandQueueWhen
 
     clEnqueueNDRangeKernel(inOrderQueue, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, &event);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_EQ(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
 
     if (mockCsr->isUpdateTagFromWaitEnabled()) {
@@ -1586,8 +1502,8 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenInOrderCommandQueueWhen
 
     clEnqueueNDRangeKernel(inOrderQueue, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, &event);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_NE(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
     EXPECT_NE(nullptr, cmdBuffer->epiloguePipeControlLocation);
 
@@ -1616,8 +1532,8 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenOutOfOrderCommandQueueW
 
     clEnqueueNDRangeKernel(inOrderQueue, mockKernel.mockMultiDeviceKernel, 1, nullptr, gws, nullptr, 0, nullptr, &event);
 
-    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
-    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().peekHead();
+    EXPECT_FALSE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
+    auto cmdBuffer = mockedSubmissionsAggregator->peekCmdBufferList().front().get();
     EXPECT_NE(nullptr, cmdBuffer->pipeControlThatMayBeErasedLocation);
     EXPECT_EQ(cmdBuffer->epiloguePipeControlLocation, cmdBuffer->pipeControlThatMayBeErasedLocation);
 
@@ -1662,7 +1578,7 @@ HWTEST_TEMPLATED_F(EnqueueKernelTestWithMockCsrHw2, givenKernelWhenItIsEnqueuedT
 
     auto csrTaskCount = mockCsr->peekTaskCount();
     auto &passedAllocationPack = mockCsr->copyOfAllocations;
-    auto &reusableAllocations = mockCsr->getInternalAllocationStorage()->getAllocationsForReuse();
+    auto &reusableAllocations = MockAllocationsList::whiteboxCast(mockCsr->getInternalAllocationStorage()->getAllocationsForReuse());
     for (auto &allocation : passedAllocationPack) {
         if (reusableAllocations.peekContains(*allocation)) {
             EXPECT_EQ(initialTaskCount, allocation->getTaskCount(mockCsr->getOsContext().getContextId()));
@@ -1744,6 +1660,14 @@ TEST_F(EnqueueKernelTest, givenEnqueueCommandWithWorkDimLargerThanAllowedWhenEnq
 
     testedWorkDim += 1;
     status = clEnqueueNDRangeKernel(pCmdQ, mockKernel.mockMultiDeviceKernel, testedWorkDim, nullptr, globalWorkSize, localWorkSize, 0, nullptr, nullptr);
+    EXPECT_EQ(CL_INVALID_WORK_DIMENSION, status);
+}
+
+TEST_F(EnqueueKernelTest, givenEnqueueCommandWithZeroWorkDimWhenEnqueueNDRangeKernelIsCalledThenClInvalidWorkDimensionIsReturned) {
+    size_t globalWorkSize[3] = {1, 1, 1};
+    size_t localWorkSize[3] = {1, 1, 1};
+    MockKernelWithInternals mockKernel(*context);
+    auto status = clEnqueueNDRangeKernel(pCmdQ, mockKernel.mockMultiDeviceKernel, 0, nullptr, globalWorkSize, localWorkSize, 0, nullptr, nullptr);
     EXPECT_EQ(CL_INVALID_WORK_DIMENSION, status);
 }
 
@@ -1922,7 +1846,7 @@ struct PauseOnGpuTests : public EnqueueKernelTest {
             (debugPauseStateAddress == NEO::UnitTestHelper<FamilyType>::getSemaphoreWaitAddress(semaphoreCmd))) {
 
             EXPECT_EQ(MI_SEMAPHORE_WAIT::COMPARE_OPERATION::COMPARE_OPERATION_SAD_EQUAL_SDD, semaphoreCmd->getCompareOperation());
-            EXPECT_EQ(MI_SEMAPHORE_WAIT::WAIT_MODE::WAIT_MODE_POLLING_MODE, semaphoreCmd->getWaitMode());
+            EXPECT_TRUE(NEO::UnitTestHelper<FamilyType>::isSemaphoreWaitPollingMode(semaphoreCmd));
 
             return true;
         }

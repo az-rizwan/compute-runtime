@@ -7,6 +7,7 @@
 
 #include "shared/source/helpers/string.h"
 #include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 
 #include "level_zero/include/level_zero/zes_intel_gpu_sysman.h"
 #include "level_zero/sysman/source/api/engine/linux/sysman_os_engine_imp.h"
@@ -140,7 +141,10 @@ TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceWhenGettingSysfsFileNameIfB
 TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceWhenGettingNodeFileNamesThenProperNamesAreReturned) {
     auto pSysmanKmdInterface = pLinuxSysmanImp->pSysmanKmdInterface.get();
     EXPECT_STREQ("xe_amc_alert_reason", pSysmanKmdInterface->getNodeFileName(NodeName::amcAlertReason).c_str());
-    EXPECT_STREQ("temp2_emergency", pSysmanKmdInterface->getNodeFileName(NodeName::temperatureEmergency).c_str());
+    EXPECT_STREQ("temp2_emergency", pSysmanKmdInterface->getNodeFileName(NodeName::packageTemperatureEmergency).c_str());
+    EXPECT_STREQ("temp2_crit", pSysmanKmdInterface->getNodeFileName(NodeName::packageTemperatureCritical).c_str());
+    EXPECT_STREQ("temp3_emergency", pSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperatureEmergency).c_str());
+    EXPECT_STREQ("temp3_crit", pSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperatureCritical).c_str());
     EXPECT_STREQ("temp3_input", pSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperature).c_str());
     EXPECT_STREQ("temp2_input", pSysmanKmdInterface->getNodeFileName(NodeName::gpuTemperature).c_str());
 }
@@ -149,7 +153,10 @@ TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceWhenGettingNodeFileNameForU
     auto pMockSysmanKmdInterface = std::make_unique<MockSysmanKmdInterfaceXe>(pLinuxSysmanImp->getSysmanProductHelper());
     pMockSysmanKmdInterface->nodeNameToFileMap.clear();
     EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::amcAlertReason).empty());
-    EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::temperatureEmergency).empty());
+    EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::packageTemperatureEmergency).empty());
+    EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::packageTemperatureCritical).empty());
+    EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperatureEmergency).empty());
+    EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperatureCritical).empty());
     EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperature).empty());
     EXPECT_TRUE(pMockSysmanKmdInterface->getNodeFileName(NodeName::gpuTemperature).empty());
 }
@@ -161,13 +168,13 @@ TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceInstanceWhenCallingGetPower
     EXPECT_STREQ("power1_cap_interval", pSysmanKmdInterface->getBurstPowerLimitFile(SysfsName::sysfsNameCardBurstPowerLimitInterval, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power1_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNameCardSustainedPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power1_max_interval", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNameCardSustainedPowerLimitInterval, 0, baseDirectoryExists).c_str());
-    EXPECT_STREQ("power1_rated_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNameCardDefaultPowerLimit, 0, baseDirectoryExists).c_str());
+    EXPECT_STREQ("power1_cap_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNameCardDefaultPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power1_crit", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNameCardCriticalPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power2_cap", pSysmanKmdInterface->getBurstPowerLimitFile(SysfsName::sysfsNamePackageBurstPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power2_cap_interval", pSysmanKmdInterface->getBurstPowerLimitFile(SysfsName::sysfsNamePackageBurstPowerLimitInterval, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power2_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNamePackageSustainedPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power2_max_interval", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNamePackageSustainedPowerLimitInterval, 0, baseDirectoryExists).c_str());
-    EXPECT_STREQ("power2_rated_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNamePackageDefaultPowerLimit, 0, baseDirectoryExists).c_str());
+    EXPECT_STREQ("power2_cap_max", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNamePackageDefaultPowerLimit, 0, baseDirectoryExists).c_str());
     EXPECT_STREQ("power2_crit", pSysmanKmdInterface->getSysfsFilePath(SysfsName::sysfsNamePackageCriticalPowerLimit, 0, baseDirectoryExists).c_str());
 }
 
@@ -209,6 +216,18 @@ TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceInstanceWhenCheckingAvailab
     auto pSysmanKmdInterface = pLinuxSysmanImp->pSysmanKmdInterface.get();
     EXPECT_FALSE(pSysmanKmdInterface->isDefaultFrequencyAvailable());
     EXPECT_FALSE(pSysmanKmdInterface->isBoostFrequencyAvailable());
+}
+
+TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceWhenCheckingSysfsNameAvailabilityThenOnlyMappedNamesAreAvailable) {
+    auto pSysmanKmdInterface = pLinuxSysmanImp->pSysmanKmdInterface.get();
+    EXPECT_TRUE(pSysmanKmdInterface->isSysfsNameAvailable(SysfsName::sysfsNameMemoryDomainMaxFrequency));
+    EXPECT_FALSE(pSysmanKmdInterface->isSysfsNameAvailable(SysfsName::sysfsNameMinDefaultFrequency));
+}
+
+TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceWhenGettingMaxFrequencyPathForMemoryDomainThenTilePathIsReturned) {
+    auto pSysmanKmdInterface = pLinuxSysmanImp->pSysmanKmdInterface.get();
+    EXPECT_STREQ("device/tile0/memory/max_freq", pSysmanKmdInterface->getSysfsPathForFreqDomain(SysfsName::sysfsNameMemoryDomainMaxFrequency, 0, true, ZES_FREQ_DOMAIN_MEMORY).c_str());
+    EXPECT_STREQ("device/tile1/memory/max_freq", pSysmanKmdInterface->getSysfsPathForFreqDomain(SysfsName::sysfsNameMemoryDomainMaxFrequency, 1, true, ZES_FREQ_DOMAIN_MEMORY).c_str());
 }
 
 TEST_F(SysmanFixtureDeviceXe, GivenSysmanKmdInterfaceInstanceWhenCallingGetNativeUnitWithProperSysfsNameThenValidValuesAreReturned) {

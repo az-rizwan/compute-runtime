@@ -7,10 +7,12 @@
 
 #include "shared/source/command_container/encode_surface_state.h"
 #include "shared/source/command_stream/csr_definitions.h"
+#include "shared/source/command_stream/transfer_direction.h"
 #include "shared/source/helpers/append_operations.h"
 #include "shared/source/helpers/definitions/engine_group_types.h"
 #include "shared/source/helpers/register_offsets.h"
 #include "shared/source/memory_manager/internal_allocation_storage.h"
+#include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/source/utilities/staging_buffer_manager.h"
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
@@ -80,16 +82,41 @@ struct MockCommandListRecordingCopyKernels : public MockCommandListCoreFamily<gf
     std::vector<RecordedCopyKernel> recordedCopyKernels;
 };
 
-HWTEST_F(AppendMemoryCopyTests, givenBuiltinBufferCopyWith8ByteAccessDisabledWhenAppendingAlignedMemoryCopyThenMiddleKernelWith16ByteElementsIsUsed) {
+struct AppendMemoryCopyWith8ByteAccessTests : public AppendMemoryCopyTests {
+    void SetUp() override {
+        debugManager.flags.EnableLocalMemory.set(1);
+        AppendMemoryCopyTests::SetUp();
+
+        ze_device_mem_alloc_desc_t deviceDesc = {};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &deviceDesc, bufferSize, MemoryConstants::pageSize, &deviceSrc));
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &deviceDesc, bufferSize, MemoryConstants::pageSize, &deviceDst));
+        ze_host_mem_alloc_desc_t hostDesc = {};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, bufferSize, MemoryConstants::pageSize, &hostBuffer));
+    }
+
+    void TearDown() override {
+        context->freeMem(hostBuffer);
+        context->freeMem(deviceDst);
+        context->freeMem(deviceSrc);
+        AppendMemoryCopyTests::TearDown();
+    }
+
+    static constexpr size_t minMiddleSize = 8 * MemoryConstants::cacheLineSize;
+    static constexpr size_t bufferSize = MemoryConstants::pageSize;
+    void *deviceSrc = nullptr;
+    void *deviceDst = nullptr;
+    void *hostBuffer = nullptr;
+    DebugManagerStateRestore restore;
+};
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenBuiltinBufferCopyWith8ByteAccessDisabledWhenAppendingAlignedMemoryCopyThenMiddleKernelWith16ByteElementsIsUsed) {
     MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
     commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
     commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = std::numeric_limits<size_t>::max();
 
     constexpr size_t size = 4 * MemoryConstants::cacheLineSize;
-    void *srcPtr = reinterpret_cast<void *>(0x10000);
-    void *dstPtr = reinterpret_cast<void *>(0x20000);
 
-    auto result = commandList.appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams);
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
     ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
@@ -98,17 +125,14 @@ HWTEST_F(AppendMemoryCopyTests, givenBuiltinBufferCopyWith8ByteAccessDisabledWhe
     EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
 }
 
-HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyBelowItThenMiddleKernelWith16ByteElementsIsUsed) {
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyBelowItThenMiddleKernelWith16ByteElementsIsUsed) {
     MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
     commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    constexpr size_t minMiddleSize = 8 * MemoryConstants::cacheLineSize;
     commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
 
     constexpr size_t size = minMiddleSize - MemoryConstants::cacheLineSize;
-    void *srcPtr = reinterpret_cast<void *>(0x10000);
-    void *dstPtr = reinterpret_cast<void *>(0x20000);
 
-    auto result = commandList.appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams);
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
     ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
@@ -117,17 +141,14 @@ HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteA
     EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
 }
 
-HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeThenMiddleKernelWith8ByteElementsIsUsed) {
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeThenMiddleKernelWith8ByteElementsIsUsed) {
     MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
     commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    constexpr size_t minMiddleSize = 8 * MemoryConstants::cacheLineSize;
     commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
 
     constexpr size_t size = minMiddleSize;
-    void *srcPtr = reinterpret_cast<void *>(0x10000);
-    void *dstPtr = reinterpret_cast<void *>(0x20000);
 
-    auto result = commandList.appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams);
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
     ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
@@ -136,17 +157,92 @@ HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteA
     EXPECT_EQ(8u, commandList.recordedCopyKernels[0].elementSize);
 }
 
-HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingUnalignedMemoryCopyThenSideKernelsUseByteElements) {
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeFromHostMemoryThenMiddleKernelWith16ByteElementsIsUsed) {
     MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
     commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    constexpr size_t minMiddleSize = 8 * MemoryConstants::cacheLineSize;
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+
+    constexpr size_t size = minMiddleSize;
+
+    auto result = commandList.appendMemoryCopy(deviceDst, hostBuffer, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
+    EXPECT_EQ(BufferBuiltIn::copyBufferToBufferMiddle, commandList.recordedCopyKernels[0].builtin);
+    EXPECT_EQ(size, commandList.recordedCopyKernels[0].size);
+    EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeToHostMemoryThenMiddleKernelWith16ByteElementsIsUsed) {
+    MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+
+    constexpr size_t size = minMiddleSize;
+
+    auto result = commandList.appendMemoryCopy(hostBuffer, deviceSrc, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
+    EXPECT_EQ(BufferBuiltIn::copyBufferToBufferMiddle, commandList.recordedCopyKernels[0].builtin);
+    EXPECT_EQ(size, commandList.recordedCopyKernels[0].size);
+    EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenSharedSystemUsmAndMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeFromNonUsmMemoryThenMiddleKernelWith16ByteElementsIsUsed) {
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
+    debugManager.flags.TreatNonUsmForTransfersAsSharedSystem.set(1);
+    auto &hwInfo = *device->getNEODevice()->getRootDeviceEnvironment().getMutableHardwareInfo();
+    VariableBackup<uint64_t> sharedSystemMemCapabilities{&hwInfo.capabilityTable.sharedSystemMemCapabilities, 0xf};
+
+    MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+
+    constexpr size_t size = minMiddleSize;
+    alignas(MemoryConstants::cacheLineSize) uint8_t nonUsmBuffer[size] = {};
+
+    auto result = commandList.appendMemoryCopy(deviceDst, nonUsmBuffer, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
+    EXPECT_EQ(BufferBuiltIn::copyBufferToBufferMiddle, commandList.recordedCopyKernels[0].builtin);
+    EXPECT_EQ(size, commandList.recordedCopyKernels[0].size);
+    EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenSharedSystemUsmAndMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingMemoryCopyOfThatSizeToNonUsmMemoryThenMiddleKernelWith16ByteElementsIsUsed) {
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
+    debugManager.flags.TreatNonUsmForTransfersAsSharedSystem.set(1);
+    auto &hwInfo = *device->getNEODevice()->getRootDeviceEnvironment().getMutableHardwareInfo();
+    VariableBackup<uint64_t> sharedSystemMemCapabilities{&hwInfo.capabilityTable.sharedSystemMemCapabilities, 0xf};
+
+    MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+
+    constexpr size_t size = minMiddleSize;
+    alignas(MemoryConstants::cacheLineSize) uint8_t nonUsmBuffer[size] = {};
+
+    auto result = commandList.appendMemoryCopy(nonUsmBuffer, deviceSrc, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_EQ(1u, commandList.recordedCopyKernels.size());
+    EXPECT_EQ(BufferBuiltIn::copyBufferToBufferMiddle, commandList.recordedCopyKernels[0].builtin);
+    EXPECT_EQ(size, commandList.recordedCopyKernels[0].size);
+    EXPECT_EQ(16u, commandList.recordedCopyKernels[0].elementSize);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteAccessWhenAppendingUnalignedMemoryCopyThenSideKernelsUseByteElements) {
+    MockCommandListRecordingCopyKernels<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
     commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
 
     constexpr size_t leftSize = 4;
     constexpr size_t middleSize = minMiddleSize;
     constexpr size_t rightSize = 12;
-    void *srcPtr = reinterpret_cast<void *>(0x10000 - leftSize);
-    void *dstPtr = reinterpret_cast<void *>(0x20000 - leftSize);
+    void *srcPtr = ptrOffset(deviceSrc, MemoryConstants::cacheLineSize - leftSize);
+    void *dstPtr = ptrOffset(deviceDst, MemoryConstants::cacheLineSize - leftSize);
 
     auto result = commandList.appendMemoryCopy(dstPtr, srcPtr, leftSize + middleSize + rightSize, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
@@ -161,6 +257,74 @@ HWTEST_F(AppendMemoryCopyTests, givenMinMiddleSizeForBuiltinBufferCopyWith8ByteA
     EXPECT_EQ(BufferBuiltIn::copyBufferToBufferSide, commandList.recordedCopyKernels[2].builtin);
     EXPECT_EQ(rightSize, commandList.recordedCopyKernels[2].size);
     EXPECT_EQ(1u, commandList.recordedCopyKernels[2].elementSize);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+struct MockCommandListRecordingCopyDispatch : public MockCommandListForAppendLaunchKernel<gfxCoreFamily> {
+    using BaseClass = MockCommandListForAppendLaunchKernel<gfxCoreFamily>;
+    using BaseClass::minMiddleSizeForBuiltinBufferCopyWith8ByteAccess;
+    using BaseClass::minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize;
+};
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMiddleKernelWith8ByteElementsAndMinMiddleSizeForMaxGroupSizeWhenAppendingMemoryCopyOfThatSizeThenMaxGroupSizeOfKernelIsDispatched) {
+    MockCommandListRecordingCopyDispatch<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+    commandList.minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize = bufferSize;
+
+    auto builtinKernel = device->getBuiltinFunctionsLib()->getFunction(BufferBuiltIn::copyBufferToBufferMiddle8Bytes, commandList.defaultBuiltInMode);
+    const auto &kernelDescriptor = builtinKernel->getImmutableData()->getDescriptor();
+    const uint32_t maxGroupSize = builtinKernel->getModule()->getMaxGroupSize(kernelDescriptor);
+    ASSERT_NE(kernelDescriptor.kernelAttributes.simdSize, maxGroupSize);
+
+    constexpr size_t size = bufferSize;
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_NE(nullptr, commandList.cmdListHelper.groupSize);
+    EXPECT_EQ(maxGroupSize, commandList.cmdListHelper.groupSize[0]);
+    EXPECT_EQ(1u, commandList.cmdListHelper.groupSize[1]);
+    EXPECT_EQ(1u, commandList.cmdListHelper.groupSize[2]);
+    const uint64_t bytesPerGroup = static_cast<uint64_t>(maxGroupSize) * sizeof(uint64_t);
+    EXPECT_EQ(static_cast<uint32_t>((size + bytesPerGroup - 1) / bytesPerGroup), commandList.cmdListHelper.threadGroupDimensions.groupCountX);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMiddleKernelWith8ByteElementsAndMinMiddleSizeForMaxGroupSizeWhenAppendingMemoryCopyBelowItThenSimdSizeIsDispatchedAsGroupSize) {
+    MockCommandListRecordingCopyDispatch<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = minMiddleSize;
+    commandList.minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize = bufferSize + 1;
+
+    auto builtinKernel = device->getBuiltinFunctionsLib()->getFunction(BufferBuiltIn::copyBufferToBufferMiddle8Bytes, commandList.defaultBuiltInMode);
+    const uint32_t simdSize = builtinKernel->getImmutableData()->getDescriptor().kernelAttributes.simdSize;
+
+    constexpr size_t size = bufferSize;
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_NE(nullptr, commandList.cmdListHelper.groupSize);
+    EXPECT_EQ(simdSize, commandList.cmdListHelper.groupSize[0]);
+    const uint64_t bytesPerGroup = static_cast<uint64_t>(simdSize) * sizeof(uint64_t);
+    EXPECT_EQ(static_cast<uint32_t>((size + bytesPerGroup - 1) / bytesPerGroup), commandList.cmdListHelper.threadGroupDimensions.groupCountX);
+}
+
+HWTEST_F(AppendMemoryCopyWith8ByteAccessTests, givenMiddleKernelWith16ByteElementsWhenAppendingMemoryCopyThenSimdSizeIsDispatchedAsGroupSize) {
+    MockCommandListRecordingCopyDispatch<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList.minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = std::numeric_limits<size_t>::max();
+    commandList.minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize = bufferSize;
+
+    auto builtinKernel = device->getBuiltinFunctionsLib()->getFunction(BufferBuiltIn::copyBufferToBufferMiddle, commandList.defaultBuiltInMode);
+    const uint32_t simdSize = builtinKernel->getImmutableData()->getDescriptor().kernelAttributes.simdSize;
+
+    constexpr size_t size = bufferSize;
+    auto result = commandList.appendMemoryCopy(deviceDst, deviceSrc, size, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_NE(nullptr, commandList.cmdListHelper.groupSize);
+    EXPECT_EQ(simdSize, commandList.cmdListHelper.groupSize[0]);
+    const uint64_t bytesPerGroup = static_cast<uint64_t>(simdSize) * 4 * sizeof(uint32_t);
+    EXPECT_EQ(static_cast<uint32_t>((size + bytesPerGroup - 1) / bytesPerGroup), commandList.cmdListHelper.threadGroupDimensions.groupCountX);
 }
 
 HWTEST_F(AppendMemoryCopyTests, givenCommandListAndHostPointersWhenMemoryCopyRegionCalledThenTwoNewAllocationAreAddedToHostMapPtr) {
@@ -1168,7 +1332,7 @@ HWTEST2_PRODUCT_F(AppendMemoryCopyTests, givenCopyCommandListImmediateWithDummyB
     cmdList.cmdQImmediate = queue.get();
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
 
-    constexpr size_t allocSize = 4096;
+    constexpr size_t allocSize = MemoryConstants::pageSize64k;
     void *buffer = nullptr;
     ze_host_mem_alloc_desc_t hostDesc = {};
     auto result = context->allocHostMem(&hostDesc, allocSize, allocSize, &buffer);
@@ -1227,7 +1391,7 @@ HWTEST2_PRODUCT_F(AppendMemoryCopyTests, givenCopyCommandListWithDummyBlitWaWhen
     MockCommandListCoreFamily<FamilyType::gfxCoreFamily> cmdList;
     cmdList.initialize(device, NEO::EngineGroupType::copy, 0u);
 
-    constexpr size_t allocSize = 4096;
+    constexpr size_t allocSize = MemoryConstants::pageSize64k;
     void *buffer = nullptr;
     ze_host_mem_alloc_desc_t hostDesc = {};
     auto result = context->allocHostMem(&hostDesc, allocSize, allocSize, &buffer);
@@ -1720,13 +1884,11 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithStagingAndNonUsmDstThen
     cmdList.cmdQImmediate = queue.get();
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
 
-    auto src = alignedMalloc(size, MemoryConstants::cacheLineSize);
-    auto dst = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    size_t src[size] = {};
+    size_t dst[size] = {};
     auto res = cmdList.appendMemoryCopy(&dst, &src, size, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_FALSE(cmdList.getCsr(false)->getInternalAllocationStorage()->getTemporaryAllocations().peekIsEmpty());
-    alignedFree(src);
-    alignedFree(dst);
 }
 
 HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithStagingThenDontImportAllocation) {
@@ -1751,6 +1913,38 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithStagingThenDontImportAl
     }
 }
 
+HWTEST_F(StagingBuffersFixture, givenMappedTimestampEventWhenAppendMemoryCopyWithStagingThenReferenceTimestampIsStored) {
+    ze_event_pool_desc_t eventPoolDesc = {};
+    eventPoolDesc.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | ZE_EVENT_POOL_FLAG_KERNEL_MAPPED_TIMESTAMP;
+    eventPoolDesc.count = 1;
+
+    ze_event_desc_t eventDesc = {};
+    eventDesc.index = 0;
+    eventDesc.signal = 0;
+    eventDesc.wait = 0;
+
+    ze_result_t result = ZE_RESULT_SUCCESS;
+    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
+    ASSERT_NE(nullptr, event);
+
+    auto referenceTs = event->peekReferenceTs();
+    referenceTs->cpuTimeinNS = 0;
+    referenceTs->gpuTimeStamp = 0;
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.callBaseExecute = true;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+
+    size_t src[size] = {};
+    auto res = cmdList.appendMemoryCopy(usmDevice, &src, size, event->toHandle(), 0, nullptr, copyParams);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, res);
+    EXPECT_EQ(1u, cmdList.appendStagingMemoryCopyCalledCount);
+    EXPECT_NE(0u, referenceTs->cpuTimeinNS);
+}
+
 HWTEST_F(StagingBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListWithPendingWorkWhenAppendMemoryCopyThenStagingUsed) {
     debugManager.flags.EnableSharedSystemUsmSupport.set(1);
     auto &hwInfo = *device->getNEODevice()->getRootDeviceEnvironment().getMutableHardwareInfo();
@@ -1762,7 +1956,7 @@ HWTEST_F(StagingBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListWithPen
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
     cmdList.enableInOrderExecution();
     cmdList.inOrderExecInfo->addCounterValue(1);
-    *cmdList.inOrderExecInfo->getBaseHostAddress() = 0;
+    *cmdList.inOrderExecInfo->getBaseHostAddress(0) = 0;
 
     size_t src[size] = {};
     auto res = cmdList.appendMemoryCopy(usmDevice, &src, size, nullptr, 0, nullptr, copyParams);
@@ -1854,7 +2048,7 @@ struct StagingBuffersExternalDependencyFixture : public StagingHostSignaledEvent
 
     template <typename CmdListT>
     void completeInOrderWork(CmdListT &cmdList) {
-        *cmdList.inOrderExecInfo->getBaseHostAddress() = cmdList.inOrderExecInfo->getCounterValue();
+        *cmdList.inOrderExecInfo->getBaseHostAddress(0) = cmdList.inOrderExecInfo->getCounterValue();
     }
 
     template <typename CmdListT>
@@ -2073,7 +2267,7 @@ HWTEST_F(StagingBuffersExternalDependencyFixture, givenRegularCmdListWithWaitOnE
 
     MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
     initializeCmdList(cmdList, false);
-    cmdList.cmdQImmediateCopyOffload = copyOffloadQueue.get();
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue.get();
     cmdList.copyOffloadMode = CopyOffloadModes::dualStream;
 
     auto regularCmdListHandle = regularCmdList->toHandle();
@@ -2094,7 +2288,7 @@ HWTEST_F(StagingBuffersExternalDependencyFixture, givenRegularCmdListWithWaitOnE
     EXPECT_EQ(1u, cmdList.appendStagingMemoryCopyCalledCount);
 
     alignedFree(srcNotImported);
-    cmdList.cmdQImmediateCopyOffload = nullptr;
+    cmdList.cmdQImmediateCopyOffload = {};
 }
 
 HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithDstNonUsmThenDontImportAllocation) {
@@ -2116,6 +2310,26 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithDstNonUsmThenDontImport
     } else {
         DispatchFlags &recordedDispatchFlags = ultCsr->recordedDispatchFlags;
         EXPECT_TRUE(recordedDispatchFlags.guardCommandBufferWithPipeControl);
+    }
+}
+
+HWTEST_F(StagingBuffersFixture, givenLowThrottleCmdListWhenAppendMemoryCopyWithStagingToNonUsmDstThenKmdNotifyFallbackWaitUsesCmdListThrottle) {
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.callBaseExecute = true;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+    cmdList.queueThrottle = NEO::QueueThrottle::LOW;
+
+    auto ultCsr = static_cast<NEO::UltCommandStreamReceiver<FamilyType> *>(cmdList.getCsr(false));
+    ultCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+
+    size_t dst[size] = {};
+    auto res = cmdList.appendMemoryCopy(&dst, usmDevice, size, nullptr, 0, nullptr, copyParams);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, res);
+    EXPECT_FALSE(ultCsr->waitForTaskCountCalled);
+    ASSERT_FALSE(ultCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
+    for (const auto &waitParams : ultCsr->waitForTaskCountWithKmdNotifyInputParams) {
+        EXPECT_EQ(NEO::QueueThrottle::LOW, waitParams.throttle);
     }
 }
 
@@ -2183,15 +2397,14 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithImportedDstAllocationTh
     cmdList.cmdQImmediate = queue.get();
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
 
-    auto dst = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto dst = reinterpret_cast<void *>(0x100000);
     EXPECT_EQ(ZE_RESULT_SUCCESS, driverHandle->importExternalPointer(dst, size));
     auto res = cmdList.appendMemoryCopy(dst, usmDevice, size, nullptr, 0, nullptr, copyParams);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, res);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendMemoryCopyKernelWithGACalledCount);
     EXPECT_TRUE(cmdList.getCsr(false)->getInternalAllocationStorage()->getTemporaryAllocations().peekIsEmpty());
 
     driverHandle->releaseImportedPointer(dst);
-    alignedFree(dst);
 }
 
 HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithImportedAllocationThenDontUseStaging) {
@@ -2202,7 +2415,7 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithImportedAllocationThenD
     size_t src[size] = {};
     EXPECT_EQ(ZE_RESULT_SUCCESS, driverHandle->importExternalPointer(&src, size));
     auto res = cmdList.appendMemoryCopy(usmDevice, &src, size, nullptr, 0, nullptr, copyParams);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, res);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_TRUE(cmdList.getCsr(false)->getInternalAllocationStorage()->getTemporaryAllocations().peekIsEmpty());
 
     driverHandle->releaseImportedPointer(src);
@@ -2287,7 +2500,7 @@ HWTEST_F(StagingBuffersFixture, givenAppendMemoryCopyWithStagingAndEventWithoutP
     for (auto &it : itorPipeControl) {
         auto pipeControl = genCmdCast<PIPE_CONTROL *>(*it);
         if (pipeControl->getPostSyncOperation() == PIPE_CONTROL::POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA) {
-            auto barrierNodeAddress = pipeControl->getAddress() | (static_cast<uint64_t>(pipeControl->getAddressHigh()) << 32);
+            auto barrierNodeAddress = pipeControl->getAddress();
             isEventSignaled |= (barrierNodeAddress == contextStartAddress);
         }
     }
@@ -2327,7 +2540,7 @@ HWTEST2_F(StagingBuffersFixture, givenSingleTransferStagingAndEventWithoutProfil
     for (auto &it : itorPipeControl) {
         auto pipeControl = genCmdCast<PIPE_CONTROL *>(*it);
         if (pipeControl->getPostSyncOperation() == PIPE_CONTROL::POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA) {
-            auto barrierNodeAddress = pipeControl->getAddress() | (static_cast<uint64_t>(pipeControl->getAddressHigh()) << 32);
+            auto barrierNodeAddress = pipeControl->getAddress();
             isEventSignaled |= (barrierNodeAddress == contextStartAddress);
         }
     }
@@ -2477,12 +2690,59 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryWithNonUsmPt
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
+}
 
-    alignedFree(hostBuf);
+HWTEST2_F(StagingImageBuffersFixture, givenSpaceCheckFailsForStagingChunkWhenAppendImageCopyFromMemoryThenErrorIsReturned, ImageStagingSupport) {
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+    cmdList.checkAvailableSpaceFailFromCall = 2u;
+
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.type = ZE_IMAGE_TYPE_3D;
+    imgDesc.width = 8;
+    imgDesc.height = 4;
+    imgDesc.depth = 1;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    imageHw->initialize(device, &imgDesc);
+
+    ze_image_region_t region = {0, 0, 0, 8, 4, 1};
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
+    auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, res);
+    EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
+    EXPECT_EQ(2u, cmdList.checkAvailableSpaceCalledCount);
+}
+
+HWTEST2_F(StagingImageBuffersFixture, givenSpaceCheckFailsForStagingChunkWhenAppendImageCopyToMemoryThenErrorIsReturned, ImageStagingSupport) {
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+    cmdList.checkAvailableSpaceFailFromCall = 2u;
+
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.type = ZE_IMAGE_TYPE_3D;
+    imgDesc.width = 8;
+    imgDesc.height = 4;
+    imgDesc.depth = 1;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    imageHw->initialize(device, &imgDesc);
+
+    ze_image_region_t region = {0, 0, 0, 8, 4, 1};
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
+    auto res = cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams);
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, res);
+    EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
+    EXPECT_EQ(2u, cmdList.checkAvailableSpaceCalledCount);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyToMemoryWithNonUsmPtrThenStagingUsed, ImageStagingSupport) {
@@ -2500,12 +2760,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyToMemoryWithNonUsmPtrT
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListWithPendingWorkWhenAppendImageCopyFromMemoryThenStagingNotUsed, ImageStagingSupport) {
@@ -2518,7 +2777,7 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListW
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
     cmdList.enableInOrderExecution();
     cmdList.inOrderExecInfo->addCounterValue(1);
-    *cmdList.inOrderExecInfo->getBaseHostAddress() = 0;
+    *cmdList.inOrderExecInfo->getBaseHostAddress(0) = 0;
 
     ze_image_desc_t imgDesc = {};
     imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
@@ -2530,12 +2789,10 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListW
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = reinterpret_cast<void *>(0x100000);
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(0u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 struct StagingImageBuffersExternalDependencyFixture : public StagingHostSignaledEventFixture<StagingImageBuffersFixture> {
@@ -2605,7 +2862,7 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemNotAllowedAndInOrderCmdLi
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
     cmdList.enableInOrderExecution();
     cmdList.inOrderExecInfo->addCounterValue(1);
-    *cmdList.inOrderExecInfo->getBaseHostAddress() = 0;
+    *cmdList.inOrderExecInfo->getBaseHostAddress(0) = 0;
 
     ze_image_desc_t imgDesc = {};
     imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
@@ -2617,12 +2874,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemNotAllowedAndInOrderCmdLi
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListWithCompletedWorkWhenAppendImageCopyFromMemoryThenStagingUsed, ImageStagingSupport) {
@@ -2635,7 +2891,7 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListW
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
     cmdList.enableInOrderExecution();
     cmdList.inOrderExecInfo->addCounterValue(1);
-    *cmdList.inOrderExecInfo->getBaseHostAddress() = cmdList.inOrderExecInfo->getCounterValue();
+    *cmdList.inOrderExecInfo->getBaseHostAddress(0) = cmdList.inOrderExecInfo->getCounterValue();
 
     ze_image_desc_t imgDesc = {};
     imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
@@ -2647,12 +2903,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndInOrderCmdListW
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndCmdListWithDependenciesPresentWhenAppendImageCopyFromMemoryThenStagingNotUsed, ImageStagingSupport) {
@@ -2675,12 +2930,10 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemAllowedAndCmdListWithDepe
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = reinterpret_cast<void *>(0x100000);
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(0u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemNotAllowedAndCmdListWithDependenciesPresentWhenAppendImageCopyFromMemoryThenStagingUsed, ImageStagingSupport) {
@@ -2703,12 +2956,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenSharedSystemNotAllowedAndCmdListWithD
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenStagingCopiesNotAllowedWhenAppendImageCopyFromMemoryThenStagingNotUsed, ImageStagingSupport) {
@@ -2727,12 +2979,10 @@ HWTEST2_F(StagingImageBuffersFixture, givenStagingCopiesNotAllowedWhenAppendImag
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = reinterpret_cast<void *>(0x100000);
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(0u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenStagingCopiesNotAllowedWhenAppendImageCopyToMemoryThenStagingNotUsed, ImageStagingSupport) {
@@ -2751,12 +3001,38 @@ HWTEST2_F(StagingImageBuffersFixture, givenStagingCopiesNotAllowedWhenAppendImag
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = reinterpret_cast<void *>(0x100000);
     auto res = cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(0u, cmdList.appendStagingImageTransferCalledCount);
+}
 
-    alignedFree(hostBuf);
+HWTEST2_F(StagingImageBuffersFixture, givenBufferImageOnUserMemoryAndRegionWithRowsBeyondImageWhenAppendImageCopyFromAndToMemoryWithNonUsmPtrThenInvalidArgumentReturnedWithoutStaging, ImageStagingSupport) {
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+
+    ze_image_pitched_exp_desc_t pitchedDesc = {ZE_STRUCTURE_TYPE_PITCHED_IMAGE_EXP_DESC};
+    pitchedDesc.ptr = usmDevice;
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.pNext = &pitchedDesc;
+    imgDesc.type = ZE_IMAGE_TYPE_BUFFER;
+    imgDesc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_32;
+    imgDesc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
+    imgDesc.width = size;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, imageHw->initialize(device, &imgDesc));
+
+    const ze_image_region_t region = {0, 0, 0, static_cast<uint32_t>(imgDesc.width / sizeof(uint32_t)), 2, 1};
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
+    const auto cmdStreamUsed = cmdList.getCmdContainer().getCommandStream()->getUsed();
+
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(0u, cmdList.appendStagingImageTransferCalledCount);
+    EXPECT_EQ(cmdStreamUsed, cmdList.getCmdContainer().getCommandStream()->getUsed());
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryExtWithNonUsmPtrThenStagingUsed, ImageStagingSupport) {
@@ -2774,12 +3050,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryExtWithNonUs
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemoryExt(imageHw->toHandle(), hostBuf, &region, 0, 0, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyToMemoryExtWithNonUsmPtrThenStagingUsed, ImageStagingSupport) {
@@ -2797,12 +3072,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyToMemoryExtWithNonUsmP
     imageHw->initialize(device, &imgDesc);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyToMemoryExt(hostBuf, imageHw->toHandle(), &region, 0, 0, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryWithNullRegionAndNonUsmPtrThenStagingUsed, ImageStagingSupport) {
@@ -2819,12 +3093,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryWithNullRegi
     auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
     imageHw->initialize(device, &imgDesc);
 
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, nullptr, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryWithoutStagingEnabledThenStagingNotUsed, ImageStagingSupport) {
@@ -2869,6 +3142,51 @@ HWTEST2_F(StagingImageBuffersFixture, givenAppendImageCopyFromMemoryWithUsmPtrTh
 
 using ImageStagingBaseSupport = IsNotAnyGfxCores<IGFX_GEN12LP_CORE, IGFX_XE_HPC_CORE>;
 
+HWTEST2_F(StagingImageBuffersFixture, givenMappedTimestampEventWhenMultiChunkStagingImageTransferThenReferenceTimestampIsStored, ImageStagingBaseSupport) {
+    ze_event_pool_desc_t eventPoolDesc = {};
+    eventPoolDesc.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | ZE_EVENT_POOL_FLAG_KERNEL_MAPPED_TIMESTAMP;
+    eventPoolDesc.count = 1;
+
+    ze_event_desc_t eventDesc = {};
+    eventDesc.index = 0;
+    eventDesc.signal = 0;
+    eventDesc.wait = 0;
+
+    ze_result_t result = ZE_RESULT_SUCCESS;
+    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
+    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
+    ASSERT_NE(nullptr, event);
+
+    auto referenceTs = event->peekReferenceTs();
+    referenceTs->cpuTimeinNS = 0;
+    referenceTs->gpuTimeStamp = 0;
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.callBaseExecute = true;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.type = ZE_IMAGE_TYPE_3D;
+    imgDesc.width = 256;
+    imgDesc.height = 16;
+    imgDesc.depth = 2;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    imageHw->initialize(device, &imgDesc);
+
+    ze_image_region_t region = {0, 0, 0, 256, 16, 2};
+    constexpr size_t hostBufSize = 256 * 16 * 2 * 4;
+    auto hostBufStorage = allocateAlignedMemory(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
+
+    auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, event->toHandle(), 0, nullptr, copyParams);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, res);
+    EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
+    EXPECT_NE(0u, referenceTs->cpuTimeinNS);
+}
+
 HWTEST2_F(StagingImageBuffersFixture, givenInterruptModeEventAndMultiChunkStagingImageTransferThenEncodeUserInterruptIsProgrammed, ImageStagingBaseSupport) {
     using MI_USER_INTERRUPT = typename FamilyType::MI_USER_INTERRUPT;
 
@@ -2907,7 +3225,8 @@ HWTEST2_F(StagingImageBuffersFixture, givenInterruptModeEventAndMultiChunkStagin
 
     ze_image_region_t region = {0, 0, 0, 256, 16, 2};
     constexpr size_t hostBufSize = 256 * 16 * 2 * 4;
-    auto hostBuf = alignedMalloc(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
 
     auto offset = cmdStream->getUsed();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, event->toHandle(), 0, nullptr, copyParams);
@@ -2918,8 +3237,6 @@ HWTEST2_F(StagingImageBuffersFixture, givenInterruptModeEventAndMultiChunkStagin
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(parsedCmdList, ptrOffset(cmdStream->getCpuBase(), offset), cmdStream->getUsed() - offset));
     auto userInterruptCmds = findAll<MI_USER_INTERRUPT *>(parsedCmdList.begin(), parsedCmdList.end());
     EXPECT_EQ(1u, userInterruptCmds.size());
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenSignalWithUserInterruptTimestampEventAndMultiChunkStagingImageTransferThenEncodeUserInterruptIsProgrammed, ImageStagingBaseSupport) {
@@ -2956,7 +3273,8 @@ HWTEST2_F(StagingImageBuffersFixture, givenSignalWithUserInterruptTimestampEvent
 
     ze_image_region_t region = {0, 0, 0, 256, 16, 2};
     constexpr size_t hostBufSize = 256 * 16 * 2 * 4;
-    auto hostBuf = alignedMalloc(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
 
     auto offset = cmdStream->getUsed();
     auto res = cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostBuf, &region, event->toHandle(), 0, nullptr, copyParams);
@@ -2967,8 +3285,6 @@ HWTEST2_F(StagingImageBuffersFixture, givenSignalWithUserInterruptTimestampEvent
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(parsedCmdList, ptrOffset(cmdStream->getCpuBase(), offset), cmdStream->getUsed() - offset));
     auto userInterruptCmds = findAll<MI_USER_INTERRUPT *>(parsedCmdList.begin(), parsedCmdList.end());
     EXPECT_EQ(1u, userInterruptCmds.size());
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenOOQCmdListAndCounterBasedEventWhenMultiChunkStagingImageTransferThenInvalidArgumentReturned, ImageStagingBaseSupport) {
@@ -3050,7 +3366,8 @@ HWTEST2_F(StagingImageBuffersFixture, givenAggregatedEventAndMultiChunkStagingIm
 
     ze_image_region_t region = {0, 0, 0, 256, 16, 2};
     constexpr size_t hostBufSize = 256 * 16 * 2 * 4;
-    auto hostBuf = alignedMalloc(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(hostBufSize, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
 
     auto cmdStream = cmdList.getCmdContainer().getCommandStream();
     auto offset = cmdStream->getUsed();
@@ -3062,8 +3379,6 @@ HWTEST2_F(StagingImageBuffersFixture, givenAggregatedEventAndMultiChunkStagingIm
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(parsedCmdList, ptrOffset(cmdStream->getCpuBase(), offset), cmdStream->getUsed() - offset));
     auto miAtomics = findAll<MI_ATOMIC *>(parsedCmdList.begin(), parsedCmdList.end());
     EXPECT_EQ(1u, miAtomics.size());
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenCustomSlicePitchWhenResolveImagePitchesAndBufferSizeCalledThenCustomSlicePitchIsReturned, ImageStagingSupport) {
@@ -3116,12 +3431,11 @@ HWTEST2_F(StagingImageBuffersFixture, givenNullSrcRegionWhenAppendImageCopyToMem
     auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
     imageHw->initialize(device, &imgDesc);
 
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyToMemoryExt(hostBuf, imageHw->toHandle(), nullptr, 0, 0, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenMimickedImageWhenAppendImageCopyToMemoryWithStagingThenHostMemoryOutsideOfRegionIsNotModified, ImageStagingSupport) {
@@ -3143,7 +3457,8 @@ HWTEST2_F(StagingImageBuffersFixture, givenMimickedImageWhenAppendImageCopyToMem
     constexpr size_t hostRegionSize = 8 * 4 * 3;
     constexpr size_t guardSize = 64;
     constexpr uint8_t guardPattern = 0xCD;
-    auto hostBuf = static_cast<uint8_t *>(alignedMalloc(hostRegionSize + guardSize, MemoryConstants::cacheLineSize));
+    auto hostBufStorage = allocateAlignedMemory(hostRegionSize + guardSize, MemoryConstants::cacheLineSize);
+    auto hostBuf = static_cast<uint8_t *>(hostBufStorage.get());
     memset(hostBuf + hostRegionSize, guardPattern, guardSize);
 
     ze_image_region_t region = {0, 0, 0, 8, 4, 1};
@@ -3154,8 +3469,6 @@ HWTEST2_F(StagingImageBuffersFixture, givenMimickedImageWhenAppendImageCopyToMem
     for (size_t i = 0; i < guardSize; i++) {
         EXPECT_EQ(guardPattern, hostBuf[hostRegionSize + i]);
     }
-
-    alignedFree(hostBuf);
 }
 
 HWTEST2_F(StagingImageBuffersFixture, givenMipMappedImageAndDualStreamCopyOffloadWhenAppendImageCopyToMemoryWithStagingThenStagingWaitsOnComputeCsr, ImageStagingSupport) {
@@ -3167,7 +3480,7 @@ HWTEST2_F(StagingImageBuffersFixture, givenMipMappedImageAndDualStreamCopyOffloa
     MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
     cmdList.cmdQImmediate = queue.get();
     cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
-    cmdList.cmdQImmediateCopyOffload = copyOffloadQueue.get();
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue.get();
     cmdList.copyOffloadMode = CopyOffloadModes::dualStream;
 
     ze_image_desc_t imgDesc = {};
@@ -3182,20 +3495,226 @@ HWTEST2_F(StagingImageBuffersFixture, givenMipMappedImageAndDualStreamCopyOffloa
 
     auto computeUltCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(queue->getCsr());
     auto copyOffloadUltCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(copyOffloadCsr);
-    computeUltCsr->waitForTaskCountCalled = false;
-    copyOffloadUltCsr->waitForTaskCountCalled = false;
+    computeUltCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+    copyOffloadUltCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
 
     ze_image_region_mip_level_exp_desc_t region = {{0, 0, 0, 8, 4, 1}, 0};
-    auto hostBuf = alignedMalloc(size, MemoryConstants::cacheLineSize);
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
     auto res = cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams);
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
     EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
     EXPECT_FALSE(copyParams.copyOffloadAllowed);
-    EXPECT_TRUE(computeUltCsr->waitForTaskCountCalled);
-    EXPECT_FALSE(copyOffloadUltCsr->waitForTaskCountCalled);
+    EXPECT_FALSE(computeUltCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
+    EXPECT_TRUE(copyOffloadUltCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
 
-    cmdList.cmdQImmediateCopyOffload = nullptr;
-    alignedFree(hostBuf);
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
+}
+
+struct RemoteReadDeniedCopyFixture : public AppendMemoryCopyFixture {
+    void setUp() {
+        NEO::debugManager.flags.EnableDeviceUsmAllocationPool.set(0);
+        NEO::debugManager.flags.EnableHostUsmAllocationPool.set(0);
+        AppendMemoryCopyFixture::setUp();
+
+        ze_device_mem_alloc_desc_t deviceDesc = {};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &deviceDesc, allocSize, 0u, &deniedBuffer));
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device->toHandle(), &deviceDesc, allocSize, 0u, &regularBuffer));
+        ze_host_mem_alloc_desc_t hostDesc = {};
+        ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, allocSize, 0u, &hostBuffer));
+
+        driverHandle->getSvmAllocsManager()->getSVMAlloc(static_cast<const void *>(deniedBuffer))->remoteReadDenied = true;
+    }
+
+    void tearDown() {
+        context->freeMem(hostBuffer);
+        context->freeMem(regularBuffer);
+        context->freeMem(deniedBuffer);
+        AppendMemoryCopyFixture::tearDown();
+    }
+
+    std::unique_ptr<L0::CommandList> createRegularCmdList(NEO::EngineGroupType engineGroupType) {
+        ze_result_t returnValue = ZE_RESULT_ERROR_UNINITIALIZED;
+        std::unique_ptr<L0::CommandList> cmdList(CommandList::create(device, engineGroupType, 0u, returnValue, false));
+        EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
+        return cmdList;
+    }
+
+    std::unique_ptr<L0::CommandList> createImmediateCmdList(NEO::EngineGroupType engineGroupType) {
+        ze_command_queue_desc_t queueDesc = {};
+        ze_result_t returnValue = ZE_RESULT_ERROR_UNINITIALIZED;
+        std::unique_ptr<L0::CommandList> cmdList(CommandList::createImmediate(device, &queueDesc, false, engineGroupType, returnValue));
+        EXPECT_EQ(ZE_RESULT_SUCCESS, returnValue);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->ensureImmediateResourcesInitialized());
+        return cmdList;
+    }
+
+    static size_t getUsedCmdBufferSize(L0::CommandList &cmdList) {
+        return cmdList.getCmdContainer().getCommandStream()->getUsed();
+    }
+
+    ze_result_t appendRegionCopy(L0::CommandList &cmdList, void *dstPtr, const void *srcPtr) {
+        const ze_copy_region_t region = {0, 0, 0, 8, 4, 1};
+        return cmdList.appendMemoryCopyRegion(dstPtr, &region, 8, 0, srcPtr, &region, 8, 0, nullptr, 0, nullptr, copyParams);
+    }
+
+    static constexpr size_t allocSize = MemoryConstants::pageSize;
+    static constexpr size_t copySize = 64u;
+    DebugManagerStateRestore restorer;
+    void *deniedBuffer = nullptr;
+    void *regularBuffer = nullptr;
+    void *hostBuffer = nullptr;
+};
+using RemoteReadDeniedCopyTest = Test<RemoteReadDeniedCopyFixture>;
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenRegularCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyThenErrorIsReturnedAndNothingIsProgrammed) {
+    for (auto engineGroupType : {NEO::EngineGroupType::compute, NEO::EngineGroupType::copy}) {
+        auto cmdList = createRegularCmdList(engineGroupType);
+        const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendMemoryCopy(regularBuffer, deniedBuffer, copySize, nullptr, 0, nullptr, copyParams));
+        EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+    }
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenRegularCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyRegionThenErrorIsReturnedAndNothingIsProgrammed) {
+    for (auto engineGroupType : {NEO::EngineGroupType::compute, NEO::EngineGroupType::copy}) {
+        auto cmdList = createRegularCmdList(engineGroupType);
+        const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, appendRegionCopy(*cmdList, regularBuffer, deniedBuffer));
+        EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+    }
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenRegularCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyFromContextThenErrorIsReturnedAndNothingIsProgrammed) {
+    auto cmdList = createRegularCmdList(NEO::EngineGroupType::compute);
+    const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendMemoryCopyFromContext(regularBuffer, context->toHandle(), deniedBuffer, copySize, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenImmediateCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyThenErrorIsReturnedAndNothingIsProgrammed) {
+    for (auto engineGroupType : {NEO::EngineGroupType::renderCompute, NEO::EngineGroupType::copy}) {
+        auto cmdList = createImmediateCmdList(engineGroupType);
+        const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendMemoryCopy(regularBuffer, deniedBuffer, copySize, nullptr, 0, nullptr, copyParams));
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendMemoryCopy(hostBuffer, deniedBuffer, copySize, nullptr, 0, nullptr, copyParams));
+        EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+    }
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenImmediateCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyRegionThenErrorIsReturnedAndNothingIsProgrammed) {
+    for (auto engineGroupType : {NEO::EngineGroupType::renderCompute, NEO::EngineGroupType::copy}) {
+        auto cmdList = createImmediateCmdList(engineGroupType);
+        const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, appendRegionCopy(*cmdList, regularBuffer, deniedBuffer));
+        EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+    }
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenImmediateCmdListAndRemoteReadDeniedSourceWhenAppendingMemoryCopyFromContextThenErrorIsReturnedAndNothingIsProgrammed) {
+    auto cmdList = createImmediateCmdList(NEO::EngineGroupType::renderCompute);
+    const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendMemoryCopyFromContext(regularBuffer, context->toHandle(), deniedBuffer, copySize, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+}
+
+HWTEST2_F(RemoteReadDeniedCopyTest, givenRemoteReadDeniedSourceWhenAppendingImageCopyFromMemoryThenErrorIsReturnedAndNothingIsProgrammed, ImageSupport) {
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.type = ZE_IMAGE_TYPE_2D;
+    imgDesc.width = 8;
+    imgDesc.height = 4;
+    imgDesc.depth = 1;
+    auto image = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, image->initialize(device, &imgDesc));
+    const ze_image_region_t region = {0, 0, 0, 8, 4, 1};
+
+    for (auto engineGroupType : {NEO::EngineGroupType::compute, NEO::EngineGroupType::copy}) {
+        std::unique_ptr<L0::CommandList> cmdLists[] = {createRegularCmdList(engineGroupType), createImmediateCmdList(engineGroupType)};
+        for (auto &cmdList : cmdLists) {
+            const auto usedBefore = getUsedCmdBufferSize(*cmdList);
+
+            EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, cmdList->appendImageCopyFromMemory(image->toHandle(), deniedBuffer, &region, nullptr, 0, nullptr, copyParams));
+            EXPECT_EQ(usedBefore, getUsedCmdBufferSize(*cmdList));
+        }
+    }
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenRegularCmdListAndRemoteReadDeniedDestinationWhenAppendingCopiesFromUnmarkedSourceThenSuccessIsReturned) {
+    auto cmdList = createRegularCmdList(NEO::EngineGroupType::compute);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(deniedBuffer, regularBuffer, copySize, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, appendRegionCopy(*cmdList, deniedBuffer, regularBuffer));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopyFromContext(deniedBuffer, context->toHandle(), regularBuffer, copySize, nullptr, 0, nullptr, copyParams));
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenImmediateCmdListAndRemoteReadDeniedDestinationWhenAppendingCopiesFromUnmarkedSourceThenSuccessIsReturned) {
+    auto cmdList = createImmediateCmdList(NEO::EngineGroupType::renderCompute);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopy(deniedBuffer, regularBuffer, copySize, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, appendRegionCopy(*cmdList, deniedBuffer, regularBuffer));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList->appendMemoryCopyFromContext(deniedBuffer, context->toHandle(), regularBuffer, copySize, nullptr, 0, nullptr, copyParams));
+}
+
+HWTEST_F(RemoteReadDeniedCopyTest, givenBcsSplitEnabledWhenSourceIsRemoteReadDeniedThenSplitIsNotNeededAndMarkedDestinationDoesNotChangeSplit) {
+    auto cmdList = std::make_unique<WhiteBox<L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList->initialize(device, NEO::EngineGroupType::copy, 0u));
+    cmdList->bcsSplitMode = BcsSplitParams::BcsSplitMode::recorded;
+    cmdList->minimalSizeForBcsSplit = copySize;
+
+    NEO::TransferDirection direction = NEO::TransferDirection::localToLocal;
+    EXPECT_FALSE(cmdList->isAppendSplitNeeded(hostBuffer, deniedBuffer, copySize, direction));
+    EXPECT_EQ(cmdList->isAppendSplitNeeded(regularBuffer, hostBuffer, copySize, direction), cmdList->isAppendSplitNeeded(deniedBuffer, hostBuffer, copySize, direction));
+
+    cmdList->bcsSplitMode = BcsSplitParams::BcsSplitMode::disabled;
+}
+
+HWTEST2_F(StagingImageBuffersFixture, givenImageCopyOffloadDisallowedAndPreferredDualStreamCopyOffloadWhenAppendImageCopyToMemoryWithStagingThenStagingWaitsOnComputeCsr, ImageStagingSupport) {
+    debugManager.flags.EnableBlitterForEnqueueOperations.set(1);
+
+    auto copyOffloadCsr = device->getNEODevice()->getInternalEngine().commandStreamReceiver;
+    ASSERT_NE(queue->getCsr(), copyOffloadCsr);
+    ze_command_queue_desc_t queueDesc = {};
+    auto copyOffloadQueue = std::make_unique<Mock<CommandQueue>>(device, copyOffloadCsr, &queueDesc);
+
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::compute, 0u);
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue.get();
+    cmdList.copyOffloadMode = CopyOffloadModes::dualStream;
+    cmdList.setImageCopyOffloadAllowed(false);
+
+    auto computeUltCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(queue->getCsr());
+    auto copyOffloadUltCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(copyOffloadCsr);
+    computeUltCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+    copyOffloadUltCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+
+    ze_image_desc_t imgDesc = {};
+    imgDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    imgDesc.type = ZE_IMAGE_TYPE_2D;
+    imgDesc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
+    imgDesc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
+    imgDesc.width = 8;
+    imgDesc.height = 4;
+    imgDesc.depth = 1;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, imageHw->initialize(device, &imgDesc));
+
+    auto hostBufStorage = allocateAlignedMemory(size, MemoryConstants::cacheLineSize);
+    auto hostBuf = hostBufStorage.get();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyToMemory(hostBuf, imageHw->toHandle(), nullptr, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(1u, cmdList.appendStagingImageTransferCalledCount);
+    EXPECT_FALSE(copyParams.copyOffloadAllowed);
+    EXPECT_FALSE(computeUltCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
+    EXPECT_TRUE(copyOffloadUltCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
+
+    cmdList.cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
 }
 
 } // namespace ult

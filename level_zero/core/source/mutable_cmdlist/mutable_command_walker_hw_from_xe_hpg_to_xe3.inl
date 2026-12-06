@@ -174,10 +174,10 @@ void MutableComputeWalkerHw<GfxFamily>::updateSpecificFields(const NEO::Device &
     auto cpuBufferWalker = reinterpret_cast<WalkerType *>(this->cpuBuffer);
     auto &idd = cpuBufferWalker->getInterfaceDescriptor();
 
-    if (args.updateGroupCount || args.updateGroupSize) {
+    if (args.updateGroupCount || args.updateGroupSize || args.updateSlm) {
         NEO::EncodeDispatchKernel<GfxFamily>::encodeThreadGroupDispatch(idd, device, device.getHardwareInfo(),
                                                                         args.threadGroupDimensions, args.threadGroupCount, args.requiredThreadGroupDispatchSize,
-                                                                        args.grfCount, args.threadsPerThreadGroup, *cpuBufferWalker);
+                                                                        args.grfCount, args.threadsPerThreadGroup, args.slmTotalSizePerThreadGroup > 0, *cpuBufferWalker);
         auto kernelExecutionType = args.cooperativeKernel ? NEO::KernelExecutionType::concurrent : NEO::KernelExecutionType::defaultType;
 
         NEO::EncodeWalkerArgs encodeWalkerArgs{
@@ -190,7 +190,7 @@ void MutableComputeWalkerHw<GfxFamily>::updateSpecificFields(const NEO::Device &
         NEO::EncodeDispatchKernel<GfxFamily>::encodeComputeDispatchAllWalker(*cpuBufferWalker, &idd, device.getRootDeviceEnvironment(), encodeWalkerArgs);
     }
 
-    if (args.isSlmKernel && (args.updateGroupSize || args.updateSlm)) {
+    if (args.isSlmKernel && (args.updateGroupCount || args.updateGroupSize || args.updateSlm)) {
         NEO::EncodeSlmSizePerSubSliceArgs slmArgs{
             .threadsPerThreadGroup = args.threadsPerThreadGroup,
             .workloadThreadGroupCount = args.threadGroupCount,

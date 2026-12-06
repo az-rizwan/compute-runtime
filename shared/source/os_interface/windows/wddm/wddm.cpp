@@ -16,12 +16,14 @@
 #include "shared/source/gmm_helper/client_context/gmm_handle_allocator.h"
 #include "shared/source/gmm_helper/client_context/map_gpu_va_gmm.h"
 #include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/gmm_callbacks.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/page_table_mngr.h"
 #include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/gmm_helper/windows/gmm_memory.h"
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/api_specific_config.h"
+#include "shared/source/helpers/basic_math.h"
 #include "shared/source/helpers/compiler_product_helper.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/heap_assigner.h"
@@ -56,6 +58,13 @@
 #include <algorithm>
 
 namespace NEO {
+void Wddm::initializePageTableManager(std::unique_ptr<GmmPageTableMngr> &manager, void *csrHandle) const {
+    GMM_TRANSLATIONTABLE_CALLBACKS callbacks = {};
+    callbacks.pfWriteL3Adr = writeL3AddressFuncFactory[this->rootDeviceEnvironment.getHardwareInfo()->platform.eRenderCoreFamily];
+    auto *aubCsrHandle = this->needsNotifyAubCaptureCallback() ? csrHandle : nullptr;
+    manager.reset(GmmPageTableMngr::create(this->rootDeviceEnvironment.getGmmClientContext(), TT_TYPE::AUXTT, &callbacks, aubCsrHandle));
+}
+
 extern Wddm::CreateDXGIFactoryFcn getCreateDxgiFactory();
 extern Wddm::DXCoreCreateAdapterFactoryFcn getDXCoreCreateAdapterFactory();
 extern Wddm::GetSystemInfoFcn getGetSystemInfo();
@@ -369,11 +378,40 @@ bool Wddm::createPagingQueue() {
         createPagingFenceLogger();
     }
 
-    return status == STATUS_SUCCESS;
+    if (status != STATUS_SUCCESS || numPhysicalAdapters <= 1u) {
+        return status == STATUS_SUCCESS;
+    }
+
+    peerPagingQueues = std::vector<PeerPagingQueue>(numPhysicalAdapters - 1u);
+    for (uint32_t peerIndex = 0u; peerIndex < peerPagingQueues.size(); peerIndex++) {
+        D3DKMT_CREATEPAGINGQUEUE createPeerPagingQueue = {};
+        createPeerPagingQueue.hDevice = device;
+        createPeerPagingQueue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+        createPeerPagingQueue.PhysicalAdapterIndex = peerIndex + 1u;
+
+        if (getGdi()->createPagingQueue(&createPeerPagingQueue) != STATUS_SUCCESS) {
+            return false;
+        }
+
+        auto &peerPagingQueue = peerPagingQueues[peerIndex];
+        peerPagingQueue.handle = createPeerPagingQueue.hPagingQueue;
+        peerPagingQueue.syncObject = createPeerPagingQueue.hSyncObject;
+        peerPagingQueue.fenceAddress = reinterpret_cast<UINT64 *>(createPeerPagingQueue.FenceValueCPUVirtualAddress);
+    }
+    return true;
 }
 
 bool Wddm::destroyPagingQueue() {
     D3DDDI_DESTROYPAGINGQUEUE destroyPagingQueue = {};
+    for (auto &peerPagingQueue : peerPagingQueues) {
+        if (peerPagingQueue.handle) {
+            D3DDDI_DESTROYPAGINGQUEUE destroyPeerPagingQueue = {};
+            destroyPeerPagingQueue.hPagingQueue = peerPagingQueue.handle;
+            [[maybe_unused]] NTSTATUS status = getGdi()->destroyPagingQueue(&destroyPeerPagingQueue);
+            DEBUG_BREAK_IF(status != STATUS_SUCCESS);
+        }
+    }
+    peerPagingQueues.clear();
     if (pagingQueue) {
         destroyPagingQueue.hPagingQueue = pagingQueue;
 
@@ -512,6 +550,10 @@ std::vector<std::unique_ptr<HwDeviceId>> Wddm::discoverDevices(ExecutionEnvironm
 }
 
 bool Wddm::evict(const D3DKMT_HANDLE *handleList, uint32_t numOfHandles, uint64_t &sizeToTrim, bool evictNeeded) {
+    return evictFromPagingQueues(handleList, numOfHandles, sizeToTrim, evictNeeded, 1u + peerPagingQueues.size());
+}
+
+bool Wddm::evictFromPagingQueues(const D3DKMT_HANDLE *handleList, uint32_t numOfHandles, uint64_t &sizeToTrim, bool evictNeeded, size_t pagingQueueCount) {
     if (numOfHandles == 0) {
         return true;
     }
@@ -523,7 +565,12 @@ bool Wddm::evict(const D3DKMT_HANDLE *handleList, uint32_t numOfHandles, uint64_
     evict.NumBytesToTrim = 0;
     evict.Flags.EvictOnlyIfNecessary = adjustEvictNeededParameter(evictNeeded) ? 0 : 1;
 
-    status = getGdi()->evict(&evict);
+    for (size_t pagingQueueIndex = 0u; pagingQueueIndex < pagingQueueCount; pagingQueueIndex++) {
+        auto evictStatus = getGdi()->evict(&evict);
+        if (evictStatus != STATUS_SUCCESS) {
+            status = evictStatus;
+        }
+    }
     DEBUG_BREAK_IF(status != STATUS_SUCCESS);
 
     sizeToTrim = evict.NumBytesToTrim;
@@ -564,6 +611,28 @@ bool Wddm::makeResident(const D3DKMT_HANDLE *handles, uint32_t count, bool cantT
         return false;
     }
 
+    for (size_t peerIndex = 0u; peerIndex < peerPagingQueues.size(); peerIndex++) {
+        auto &peerPagingQueue = peerPagingQueues[peerIndex];
+        D3DDDI_MAKERESIDENT makeResidentOnPeer = {};
+        makeResidentOnPeer.AllocationList = handles;
+        makeResidentOnPeer.hPagingQueue = peerPagingQueue.handle;
+        makeResidentOnPeer.NumAllocations = count;
+        makeResidentOnPeer.PriorityList = &priority;
+        makeResidentOnPeer.Flags = makeResident.Flags;
+
+        status = getGdi()->makeResident(&makeResidentOnPeer);
+        if (status == STATUS_PENDING) {
+            NEO::MultiThreadHelpers::interlockedMax(peerPagingQueue.currentFenceValue, makeResidentOnPeer.PagingFenceValue);
+        } else if (status != STATUS_SUCCESS) {
+            uint64_t sizeToTrim = 0u;
+            evictFromPagingQueues(handles, count, sizeToTrim, true, 1u + peerIndex);
+            if (numberOfBytesToTrim != nullptr) {
+                *numberOfBytesToTrim = makeResidentOnPeer.NumBytesToTrim;
+            }
+            return false;
+        }
+    }
+
     this->setNewResourceBoundToPageTable();
 
     return success;
@@ -571,10 +640,15 @@ bool Wddm::makeResident(const D3DKMT_HANDLE *handles, uint32_t count, bool cantT
 
 bool Wddm::mapGpuVirtualAddress(AllocationStorageData *allocationStorageData) {
     auto osHandle = static_cast<OsHandleWin *>(allocationStorageData->osHandleStorage);
-    return mapGpuVirtualAddress(osHandle->gmm,
-                                osHandle->handle,
-                                0u, MemoryConstants::maxSvmAddress, castToUint64(allocationStorageData->cpuPtr),
-                                osHandle->gpuPtr, AllocationType::externalHostPtr, nullptr, 0u);
+    const auto cpuAddress = castToUint64(allocationStorageData->cpuPtr);
+    if (!mapGpuVirtualAddress(osHandle->gmm,
+                              osHandle->handle,
+                              0u, MemoryConstants::maxSvmAddress, cpuAddress,
+                              osHandle->gpuPtr, AllocationType::externalHostPtr, nullptr, 0u)) {
+        return false;
+    }
+    UNRECOVERABLE_IF(this->rootDeviceEnvironment.getGmmHelper()->decanonize(osHandle->gpuPtr) != cpuAddress);
+    return true;
 }
 
 bool Wddm::mapGpuVirtualAddress(Gmm *gmm, D3DKMT_HANDLE handle, D3DGPU_VIRTUAL_ADDRESS minimumAddress, D3DGPU_VIRTUAL_ADDRESS maximumAddress, D3DGPU_VIRTUAL_ADDRESS preferredAddress, D3DGPU_VIRTUAL_ADDRESS &gpuPtr, AllocationType type, const MemoryFlags *flags, D3DGPU_SIZE_T offsetInPages) {
@@ -618,17 +692,69 @@ bool Wddm::mapGpuVirtualAddress(Gmm *gmm, D3DKMT_HANDLE handle, D3DGPU_VIRTUAL_A
         return false;
     }
 
-    bool ret = true;
-    auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
-    if (gmm->isCompressionEnabled() && productHelper.isPageTableManagerSupported(*rootDeviceEnvironment.getHardwareInfo())) {
-        this->forEachContextWithinWddm<false>([&](const EngineControl &engine) {
-            if (engine.commandStreamReceiver->pageTableManager.get()) {
-                ret &= engine.commandStreamReceiver->pageTableManager->updateAuxTable(gpuPtr, gmm, true);
-            }
-        });
+    if (!mapGpuVirtualAddressOnPeerAdapters(mapGPUVA, gmm)) {
+        if (preferredAddress == 0u) {
+            freeGmmGpuVirtualAddress(gmm, gpuPtr, size, false);
+            gpuPtr = 0;
+        }
+        return false;
     }
 
-    return ret;
+    auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
+    if (gmm->isCompressionEnabled() && productHelper.isPageTableManagerSupported(*rootDeviceEnvironment.getHardwareInfo())) {
+        bool auxTablesUpdated = true;
+        uint32_t updatedAuxTablesCount = 0u;
+        this->forEachContextWithinWddm<false>([&](const EngineControl &engine) {
+            if (!auxTablesUpdated) {
+                return;
+            }
+            auto pageTableManager = engine.commandStreamReceiver->pageTableManager.get();
+            UNRECOVERABLE_IF(pageTableManager == nullptr);
+            if (pageTableManager->updateAuxTable(gpuPtr, gmm, true)) {
+                updatedAuxTablesCount++;
+            } else {
+                auxTablesUpdated = false;
+            }
+        });
+        if (!auxTablesUpdated) {
+            this->forEachContextWithinWddm<false>([&](const EngineControl &engine) {
+                if (updatedAuxTablesCount == 0u) {
+                    return;
+                }
+                engine.commandStreamReceiver->pageTableManager->updateAuxTable(gpuPtr, gmm, false);
+                updatedAuxTablesCount--;
+            });
+            freeGmmGpuVirtualAddress(gmm, gpuPtr, size, false);
+            gpuPtr = 0;
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool Wddm::mapGpuVirtualAddressOnPeerAdapters(const D3DDDI_MAPGPUVIRTUALADDRESS &mapGPUVA, Gmm *gmm) {
+    for (auto &peerPagingQueue : peerPagingQueues) {
+        D3DDDI_MAPGPUVIRTUALADDRESS mapGPUVAOnPeer = mapGPUVA;
+        mapGPUVAOnPeer.hPagingQueue = peerPagingQueue.handle;
+        mapGPUVAOnPeer.BaseAddress = mapGPUVA.VirtualAddress;
+        mapGPUVAOnPeer.VirtualAddress = 0u;
+        mapGPUVAOnPeer.PagingFenceValue = 0u;
+
+        D3DGPU_VIRTUAL_ADDRESS gpuPtrOnPeer = 0u;
+        MapGpuVirtualAddressGmm gmmMapGpuVa = {&mapGPUVAOnPeer, gmm->gmmResourceInfo.get(), &gpuPtrOnPeer, getGdi()};
+        auto status = rootDeviceEnvironment.getGmmClientContext()->mapGpuVirtualAddress(&gmmMapGpuVa);
+
+        if (status == STATUS_PENDING) {
+            NEO::MultiThreadHelpers::interlockedMax(peerPagingQueue.currentFenceValue, mapGPUVAOnPeer.PagingFenceValue);
+            status = STATUS_SUCCESS;
+        }
+        if (status != STATUS_SUCCESS) {
+            return false;
+        }
+        UNRECOVERABLE_IF(mapGPUVAOnPeer.VirtualAddress != mapGPUVA.VirtualAddress);
+    }
+    return true;
 }
 
 NTSTATUS Wddm::reserveGpuVirtualAddress(D3DGPU_VIRTUAL_ADDRESS baseAddress,
@@ -644,25 +770,25 @@ NTSTATUS Wddm::reserveGpuVirtualAddress(D3DGPU_VIRTUAL_ADDRESS baseAddress,
     reserveGpuVirtualAddress.hPagingQueue = this->pagingQueue;
     reserveGpuVirtualAddress.Size = size;
 
-    NTSTATUS status = getGdi()->reserveGpuVirtualAddress(&reserveGpuVirtualAddress);
+    ReserveGpuVirtualAddressGmm reserveGpuVa = {&reserveGpuVirtualAddress, getGdi()};
+    const auto status = static_cast<NTSTATUS>(rootDeviceEnvironment.getGmmClientContext()->reserveGpuVirtualAddress(&reserveGpuVa));
+    UNRECOVERABLE_IF(status == STATUS_SUCCESS && baseAddress != 0u && reserveGpuVirtualAddress.VirtualAddress != baseAddress);
     *reservedAddress = reserveGpuVirtualAddress.VirtualAddress;
     return status;
 }
 
-uint64_t Wddm::freeGmmGpuVirtualAddress(Gmm *gmm, D3DGPU_VIRTUAL_ADDRESS &gpuPtr, uint64_t size) {
-    uint64_t status = STATUS_SUCCESS;
-    FreeGpuVirtualAddressGmm freeGpuva = {getAdapter(), rootDeviceEnvironment.getGmmHelper()->decanonize(gpuPtr), size, gmm->gmmResourceInfo.get(), getGdi()};
-    status = gmm->getGmmHelper()->getClientContext()->freeGpuVirtualAddress(&freeGpuva);
-    return status;
+uint64_t Wddm::freeGmmGpuVirtualAddress(Gmm *gmm, D3DGPU_VIRTUAL_ADDRESS gpuPtr, uint64_t size, bool explicitFreeRequired) {
+    FreeGpuVirtualAddressGmm freeGpuva = {getAdapter(), rootDeviceEnvironment.getGmmHelper()->decanonize(gpuPtr), size, gmm->gmmResourceInfo.get(), getGdi(), explicitFreeRequired};
+    return rootDeviceEnvironment.getGmmHelper()->getClientContext()->freeGpuVirtualAddress(&freeGpuva);
 }
 
 bool Wddm::freeGpuVirtualAddress(D3DGPU_VIRTUAL_ADDRESS &gpuPtr, uint64_t size) {
-    NTSTATUS status = STATUS_SUCCESS;
     D3DKMT_FREEGPUVIRTUALADDRESS freeGpuva = {};
     freeGpuva.hAdapter = getAdapter();
     freeGpuva.BaseAddress = rootDeviceEnvironment.getGmmHelper()->decanonize(gpuPtr);
     freeGpuva.Size = size;
-    status = getGdi()->freeGpuVirtualAddress(&freeGpuva);
+    FreeReservedGpuVirtualAddressGmm freeReservedGpuVa = {&freeGpuva, getGdi()};
+    const auto status = static_cast<NTSTATUS>(rootDeviceEnvironment.getGmmClientContext()->freeReservedGpuVirtualAddress(&freeReservedGpuVa));
     gpuPtr = static_cast<D3DGPU_VIRTUAL_ADDRESS>(0);
 
     return status == STATUS_SUCCESS;
@@ -923,7 +1049,7 @@ bool Wddm::openSharedHandle(const MemoryManager::OsHandleData &osHandleData, Wdd
 
     auto gmmHelper = rootDeviceEnvironment.getGmmHelper();
     auto gmmResourceInfo = std::unique_ptr<GmmResourceInfo>(gmmHelper->getClientContext()->createResInfoFromWddmPrivateData(allocationInfo[allocationInfoIndex].pPrivateDriverData, allocationInfo[allocationInfoIndex].PrivateDriverDataSize));
-    alloc->setDefaultGmm(new Gmm(gmmHelper, gmmResourceInfo.get()));
+    alloc->setDefaultGmm(std::make_unique<Gmm>(gmmHelper, gmmResourceInfo.get()));
 
     return true;
 }
@@ -972,7 +1098,7 @@ bool Wddm::openNTHandle(const MemoryManager::OsHandleData &osHandleData, WddmAll
     auto allocationInfoIndex = osHandleData.arrayIndex < queryResourceInfoFromNtHandle.NumAllocations ? osHandleData.arrayIndex : 0;
     auto gmmHelper = rootDeviceEnvironment.getGmmHelper();
     auto gmmResourceInfo = std::unique_ptr<GmmResourceInfo>(gmmHelper->getClientContext()->createResInfoFromWddmPrivateData(allocationInfo2[allocationInfoIndex].pPrivateDriverData, allocationInfo2[allocationInfoIndex].PrivateDriverDataSize));
-    alloc->setDefaultGmm(new Gmm(gmmHelper, gmmResourceInfo.get(), hwDeviceId->getUmKmDataTranslator()->enabled()));
+    alloc->setDefaultGmm(std::make_unique<Gmm>(gmmHelper, gmmResourceInfo.get(), hwDeviceId->getUmKmDataTranslator()->enabled()));
 
     alloc->setDefaultHandle(allocationInfo2[allocationInfoIndex].hAllocation);
     alloc->setResourceHandle(openResourceFromNtHandle.hResource);
@@ -982,9 +1108,8 @@ bool Wddm::openNTHandle(const MemoryManager::OsHandleData &osHandleData, WddmAll
 
 void *Wddm::lockResource(const D3DKMT_HANDLE &handle, bool applyMakeResidentPriorToLock, size_t size) {
 
-    if (applyMakeResidentPriorToLock) {
-        temporaryResources->makeResidentResource(handle, size);
-    }
+    const bool madeResident = applyMakeResidentPriorToLock &&
+                              temporaryResources->makeResidentResource(handle, size) == MemoryOperationsStatus::success;
 
     D3DKMT_LOCK2 lock2 = {};
 
@@ -993,6 +1118,9 @@ void *Wddm::lockResource(const D3DKMT_HANDLE &handle, bool applyMakeResidentPrio
 
     NTSTATUS status = getGdi()->lock2(&lock2);
     if (status != STATUS_SUCCESS) {
+        if (madeResident) {
+            temporaryResources->evictResource(handle);
+        }
         return nullptr;
     }
 
@@ -1033,7 +1161,9 @@ bool Wddm::setLowPriorityContextParam(D3DKMT_HANDLE contextHandle) {
 
 bool Wddm::createContext(OsContextWin &osContext) {
     if (osContext.isPartOfContextGroup() && osContext.getPrimaryContext() != nullptr && wddmInterface->hwQueuesSupported()) {
-        osContext.setWddmContextHandle(static_cast<const OsContextWin *>(osContext.getPrimaryContext())->getWddmContextHandle());
+        auto primaryContext = static_cast<const OsContextWin *>(osContext.getPrimaryContext());
+        osContext.setWddmContextHandle(primaryContext->getWddmContextHandle());
+        osContext.setPhysicalAdapterIndex(primaryContext->getPhysicalAdapterIndex());
         return true;
     }
 
@@ -1049,7 +1179,8 @@ bool Wddm::createContext(OsContextWin &osContext) {
 
     applyAdditionalContextFlags(privateData, osContext);
 
-    createContext.EngineAffinity = 0;
+    createContext.EngineAffinity = getPhysicalAdapterIndex(osContext.getDeviceBitfield());
+    osContext.setPhysicalAdapterIndex(createContext.EngineAffinity);
     createContext.Flags.NullRendering = static_cast<UINT>(debugManager.flags.EnableNullHardware.get());
     createContext.Flags.HwQueueSupported = wddmInterface->hwQueuesSupported();
 
@@ -1105,7 +1236,11 @@ bool Wddm::destroyContext(D3DKMT_HANDLE context) {
 
 bool Wddm::submit(uint64_t commandBuffer, size_t size, void *commandHeader, WddmSubmitArguments &submitArguments) {
     bool status = false;
-    if (currentPagingFenceValue > *pagingFenceAddress && !waitOnGPU(submitArguments.contextHandle)) {
+    if (submitArguments.physicalAdapterIndex == 0u) {
+        if (currentPagingFenceValue > *pagingFenceAddress && !waitOnGPU(submitArguments.contextHandle)) {
+            return false;
+        }
+    } else if (!waitOnPeerPagingFenceFromGpu(submitArguments.contextHandle, submitArguments.physicalAdapterIndex)) {
         return false;
     }
     DBG_LOG(ResidencyDebugEnable, "Residency:", NEO_FUNCTION_NAME, "currentFenceValue =", submitArguments.monitorFence->currentFenceValue);
@@ -1191,20 +1326,38 @@ unsigned int Wddm::getEnablePreemptionRegValue() {
 }
 
 bool Wddm::waitOnGPU(D3DKMT_HANDLE context) {
-    perfLogStartWaitTime(residencyLogger.get(), currentPagingFenceValue);
+    return waitOnPagingFenceFromGpu(context, this->pagingQueueSyncObject, this->currentPagingFenceValue, getPagingFenceAddress());
+}
+
+bool Wddm::waitOnPeerPagingFenceFromGpu(D3DKMT_HANDLE context, uint32_t physicalAdapterIndex) {
+    auto &peerPagingQueue = this->peerPagingQueues[physicalAdapterIndex - 1u];
+    const uint64_t peerPagingFenceValue = peerPagingQueue.currentFenceValue;
+    if (peerPagingFenceValue <= *getPeerPagingFenceAddress(peerPagingQueue)) {
+        return true;
+    }
+    return waitOnPagingFenceFromGpu(context, peerPagingQueue.syncObject, peerPagingFenceValue, getPeerPagingFenceAddress(peerPagingQueue));
+}
+
+bool Wddm::waitOnPagingFenceFromGpu(D3DKMT_HANDLE context, D3DKMT_HANDLE pagingFenceSyncObject, uint64_t pagingFenceValue, volatile uint64_t *pagingFenceCpuAddress) {
+    perfLogStartWaitTime(residencyLogger.get(), pagingFenceValue);
 
     D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU waitOnGpu = {};
-
     waitOnGpu.hContext = context;
     waitOnGpu.ObjectCount = 1;
-    waitOnGpu.ObjectHandleArray = &pagingQueueSyncObject;
-    uint64_t localPagingFenceValue = currentPagingFenceValue;
-
-    waitOnGpu.MonitoredFenceValueArray = &localPagingFenceValue;
+    waitOnGpu.ObjectHandleArray = &pagingFenceSyncObject;
+    waitOnGpu.MonitoredFenceValueArray = &pagingFenceValue;
     NTSTATUS status = getGdi()->waitForSynchronizationObjectFromGpu(&waitOnGpu);
 
-    perfLogResidencyWaitPagingeFenceLog(residencyLogger.get(), *getPagingFenceAddress(), true);
+    perfLogResidencyWaitPagingeFenceLog(residencyLogger.get(), *pagingFenceCpuAddress, true);
     return status == STATUS_SUCCESS;
+}
+
+uint32_t Wddm::getPhysicalAdapterIndex(const DeviceBitfield &deviceBitfield) const {
+    if (deviceBitfield.count() != 1u) {
+        return 0u;
+    }
+    auto physicalAdapterIndex = Math::log2(static_cast<uint32_t>(deviceBitfield.to_ulong()));
+    return physicalAdapterIndex <= peerPagingQueues.size() ? physicalAdapterIndex : 0u;
 }
 
 CommandStreamReceiver *Wddm::getCsrForMonitoredFence(const MonitoredFence &monitoredFence) {
@@ -1247,7 +1400,7 @@ bool Wddm::waitFromCpu(uint64_t lastFenceValue, const MonitoredFence &monitoredF
             if (csr != nullptr) {
                 // Flush monitor fence to emit KMD interrupt.
                 auto lock = csr->obtainUniqueOwnership();
-                csr->flushMonitorFence(isNativeFenceAvailable());
+                csr->flushMonitorFence(true);
             }
             const auto osContext = csr != nullptr ? static_cast<const OsContextWin *>(&csr->getOsContext()) : nullptr;
             const auto waitObjects = getMonitoredFenceWaitObjects(monitoredFence, osContext, lastFenceValue);
@@ -1310,7 +1463,7 @@ WaitStatus Wddm::waitFromCpu(uint64_t lastFenceValue, OsContextWin &osContext, u
             if (eventHandle != nullptr && this->resetMonitoredFenceKmdWaitEvent(eventHandle)) {
                 if (csr != nullptr) {
                     auto csrLock = csr->obtainUniqueOwnership();
-                    csr->flushMonitorFence(isNativeFenceAvailable());
+                    csr->flushMonitorFence(true);
                 }
                 const auto waitObjects = getMonitoredFenceWaitObjects(monitoredFence, &osContext, lastFenceValue);
                 D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU waitFromCpu = {};
@@ -1598,6 +1751,26 @@ void Wddm::waitOnPagingFenceFromCpu(uint64_t pagingFenceValueToWait, bool isKmdW
         }
         if (pagingFenceDelayTime > 0) {
             delayPagingFenceFromCpu(pagingFenceDelayTime);
+        }
+    }
+
+    for (auto &peerPagingQueue : peerPagingQueues) {
+        uint64_t peerPagingFenceValueToWait = peerPagingQueue.currentFenceValue.load();
+        if (peerPagingFenceValueToWait <= *getPeerPagingFenceAddress(peerPagingQueue)) {
+            continue;
+        }
+        if (isKmdWaitNeeded) {
+            D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU waitFromCpu = {};
+            waitFromCpu.ObjectCount = 1;
+            waitFromCpu.ObjectHandleArray = &peerPagingQueue.syncObject;
+            waitFromCpu.FenceValueArray = &peerPagingFenceValueToWait;
+            waitFromCpu.hDevice = device;
+            waitFromCpu.hAsyncEvent = NULL_HANDLE;
+            [[maybe_unused]] auto status = getGdi()->waitForSynchronizationObjectFromCpu(&waitFromCpu);
+            DEBUG_BREAK_IF(status != STATUS_SUCCESS);
+        } else {
+            while (peerPagingFenceValueToWait > *getPeerPagingFenceAddress(peerPagingQueue)) {
+            }
         }
     }
 

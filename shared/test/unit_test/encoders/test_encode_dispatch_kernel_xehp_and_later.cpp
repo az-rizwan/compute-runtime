@@ -356,7 +356,6 @@ struct SamplerSupportedMatcher {
 HWTEST2_F(CommandEncodeStatesTest, giveNumSamplersOneWhenDispatchKernelThensamplerStateWasCopied, SamplerSupportedMatcher) {
     using SAMPLER_STATE = typename FamilyType::SAMPLER_STATE;
     using DefaultWalkerType = typename FamilyType::DefaultWalkerType;
-    using SAMPLER_BORDER_COLOR_STATE = typename FamilyType::SAMPLER_BORDER_COLOR_STATE;
 
     if (!pDevice->getDeviceInfo().imageSupport) {
         GTEST_SKIP();
@@ -397,11 +396,10 @@ HWTEST2_F(CommandEncodeStatesTest, giveNumSamplersOneWhenDispatchKernelThensampl
     auto &idd = cmd->getInterfaceDescriptor();
 
     if (pDevice->getCompilerProductHelper().isHeaplessModeEnabled(*defaultHwInfo)) {
-        auto borderColor = reinterpret_cast<const SAMPLER_BORDER_COLOR_STATE *>(ptrOffset(dispatchInterface->getDynamicStateHeapData(), samplerTableBorderColorOffset));
-        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(samplerState, *borderColor);
+        auto borderColor = ptrOffset(dispatchInterface->getDynamicStateHeapData(), samplerTableBorderColorOffset);
+        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(&samplerState, borderColor);
     } else {
-        auto borderColorOffsetInDsh = usedBefore;
-        samplerState.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+        EncodeStates<FamilyType>::setSamplerStateBorderColorOffset(&samplerState, static_cast<uint32_t>(usedBefore));
     }
 
     if constexpr (requires { idd.getSamplerStatePointer(); }) {
@@ -486,14 +484,13 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandEncodeStatesTest, givenCleanHeapsWhenDispatc
 HWTEST2_F(CommandEncodeStatesTest, givenForceBtpPrefetchModeDebugFlagWhenDispatchingKernelThenCorrectValuesAreSetUp, CommandEncodeStatesTestBindingTableStateMatcher) {
     using INTERFACE_DESCRIPTOR_DATA = typename FamilyType::INTERFACE_DESCRIPTOR_DATA;
     using COMPUTE_WALKER = typename FamilyType::COMPUTE_WALKER;
-    using SAMPLER_STATE = typename FamilyType::SAMPLER_STATE;
     using BINDING_TABLE_STATE = typename FamilyType::BINDING_TABLE_STATE;
 
     DebugManagerStateRestore restorer;
     uint32_t dims[] = {2, 1, 1};
     uint32_t numBindingTable = 1;
     uint32_t numSamplers = 1;
-    SAMPLER_STATE samplerState{};
+    alignas(MemoryConstants::cacheLineSize) uint8_t dynamicStateHeapData[MemoryConstants::cacheLineSize] = {};
     BINDING_TABLE_STATE bindingTable{};
     std::unique_ptr<MockDispatchKernelEncoder> dispatchInterface(new MockDispatchKernelEncoder());
 
@@ -502,8 +499,7 @@ HWTEST2_F(CommandEncodeStatesTest, givenForceBtpPrefetchModeDebugFlagWhenDispatc
     dispatchInterface->kernelDescriptor.payloadMappings.samplerTable.numSamplers = numSamplers;
     dispatchInterface->kernelDescriptor.payloadMappings.samplerTable.tableOffset = 0;
     dispatchInterface->kernelDescriptor.payloadMappings.samplerTable.borderColor = 0;
-    unsigned char *samplerStateRaw = reinterpret_cast<unsigned char *>(&samplerState);
-    dispatchInterface->getDynamicStateHeapDataResult = samplerStateRaw;
+    dispatchInterface->getDynamicStateHeapDataResult = dynamicStateHeapData;
     unsigned char *bindingTableRaw = reinterpret_cast<unsigned char *>(&bindingTable);
     dispatchInterface->getSurfaceStateHeapDataResult = bindingTableRaw;
 
@@ -749,7 +745,7 @@ HWTEST2_F(CommandEncodeStatesTest, givenInterfaceDescriptorDataWhenForceThreadGr
     uint32_t threadsPerThreadGroup = 4;
     for (auto revision : revisions) {
         hwInfo.platform.usRevId = productHelper.getHwRevIdFromStepping(revision, hwInfo);
-        EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, *pDevice, hwInfo, threadGroups, threadGroupCount, 0, 0, threadsPerThreadGroup, walkerCmd);
+        EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, *pDevice, hwInfo, threadGroups, threadGroupCount, 0, 0, threadsPerThreadGroup, false, walkerCmd);
 
         if (productHelper.isDisableOverdispatchAvailable(hwInfo)) {
             EXPECT_EQ(INTERFACE_DESCRIPTOR_DATA::THREAD_GROUP_DISPATCH_SIZE_TG_SIZE_1, iddArg.getThreadGroupDispatchSize());
@@ -777,7 +773,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandEncodeStatesTest, givenInterfaceDescriptorDa
     DebugManagerStateRestore restorer;
     debugManager.flags.ForceThreadGroupDispatchSize.set(forceThreadGroupDispatchSize);
     uint32_t threadGroups[] = {walkerCmd.getThreadGroupIdXDimension(), walkerCmd.getThreadGroupIdYDimension(), walkerCmd.getThreadGroupIdZDimension()};
-    EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, *pDevice, pDevice->getHardwareInfo(), threadGroups, threadGroupCount, 0, 1, 1, walkerCmd);
+    EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(iddArg, *pDevice, pDevice->getHardwareInfo(), threadGroups, threadGroupCount, 0, 1, 1, false, walkerCmd);
 
     EXPECT_NE(defaultThreadGroupDispatchSize, iddArg.getThreadGroupDispatchSize());
     EXPECT_EQ(forceThreadGroupDispatchSize, iddArg.getThreadGroupDispatchSize());
@@ -1960,7 +1956,6 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, IOHCacheCommandEncodeStatesTest, givenIOHCacheEnabl
         .cpuPayloadBuffer = nullptr,
         .outImplicitArgsPtr = nullptr,
         .outImplicitArgsGpuVa = 0,
-        .additionalCommands = nullptr,
         .extendedArgs = nullptr,
         .postSyncArgs = {
             .eventPacketSize = 32,
@@ -1975,7 +1970,6 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, IOHCacheCommandEncodeStatesTest, givenIOHCacheEnabl
             .tsNode = nullptr,
             .dcFlushEnable = false,
             .interruptEvent = false,
-            .isCounterBasedEvent = false,
             .isFlushL3ForExternalAllocationRequired = false,
             .isFlushL3ForHostUsmRequired = false,
             .isHostScopeSignalEvent = false,
@@ -2038,7 +2032,6 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, IOHCacheCommandEncodeStatesTest, givenIOHCacheEnabl
         .cpuPayloadBuffer = nullptr,
         .outImplicitArgsPtr = nullptr,
         .outImplicitArgsGpuVa = 0,
-        .additionalCommands = nullptr,
         .extendedArgs = nullptr,
         .postSyncArgs = {
             .eventPacketSize = 32,
@@ -2053,7 +2046,6 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, IOHCacheCommandEncodeStatesTest, givenIOHCacheEnabl
             .tsNode = nullptr,
             .dcFlushEnable = false,
             .interruptEvent = false,
-            .isCounterBasedEvent = false,
             .isFlushL3ForExternalAllocationRequired = false,
             .isFlushL3ForHostUsmRequired = false,
             .isHostScopeSignalEvent = false,

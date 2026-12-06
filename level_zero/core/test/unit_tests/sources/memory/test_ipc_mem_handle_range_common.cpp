@@ -5,6 +5,7 @@
  *
  */
 
+#include "shared/source/helpers/ptr_math.h"
 #include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/source/unified_memory/unified_memory.h"
 #include "shared/test/common/mocks/mock_device.h"
@@ -18,6 +19,7 @@
 #include "level_zero/core/test/unit_tests/fixtures/memory_ipc_fixture.h"
 
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace L0 {
@@ -25,6 +27,9 @@ namespace ult {
 
 namespace {
 constexpr uint32_t commonChunkHandleBase = 300u;
+constexpr uint64_t cachedChunkHandleBase = 401u;
+constexpr uint64_t distinctTransportHandleBase = 500u;
+constexpr size_t distinctTransportSlotSize = 1024u;
 uint8_t gCommonTransportStorage[4096] = {};
 } // namespace
 
@@ -57,9 +62,17 @@ class CommonRangeSvmManager : public NEO::MockSVMAllocsManager {
     CommonRangeSvmManager(NEO::MemoryManager *memoryManager) : NEO::MockSVMAllocsManager(memoryManager) {}
 
     void *createHostUnifiedMemoryAllocation(size_t size, const NEO::UnifiedMemoryProperties &memoryProperties) override {
-        NEO::MockGraphicsAllocation *alloc = failTransportInternalHandle
-                                                 ? new FailingInternalHandleAllocation(0u, gCommonTransportStorage, size)
-                                                 : new NEO::MockGraphicsAllocation(0u, gCommonTransportStorage, size);
+        void *transportPtr = gCommonTransportStorage;
+        NEO::MockGraphicsAllocation *alloc = nullptr;
+        if (distinctTransports) {
+            transportPtr = gCommonTransportStorage + distinctTransportCount * distinctTransportSlotSize;
+            alloc = new FixedHandleAllocation(0u, transportPtr, size, distinctTransportHandleBase + distinctTransportCount);
+            ++distinctTransportCount;
+        } else if (failTransportInternalHandle) {
+            alloc = new FailingInternalHandleAllocation(0u, transportPtr, size);
+        } else {
+            alloc = new NEO::MockGraphicsAllocation(0u, transportPtr, size);
+        }
         NEO::SvmAllocationData allocData(0u);
         allocData.gpuAllocations.addAllocation(alloc);
         allocData.cpuAllocation = nullptr;
@@ -67,26 +80,25 @@ class CommonRangeSvmManager : public NEO::MockSVMAllocsManager {
         allocData.memoryType = InternalMemoryType::hostUnifiedMemory;
         allocData.device = nullptr;
         allocData.setAllocId(++this->allocationsCounter);
-        this->insertSVMAlloc(gCommonTransportStorage, allocData);
-        return gCommonTransportStorage;
+        this->insertSVMAlloc(transportPtr, allocData);
+        return transportPtr;
     }
 
     bool failTransportInternalHandle = false;
+    bool distinctTransports = false;
+    uint32_t distinctTransportCount = 0u;
 };
 
 class CommonRangeMemoryManager : public MemoryManagerOpenIpcMock {
   public:
     CommonRangeMemoryManager(NEO::ExecutionEnvironment &executionEnvironment) : MemoryManagerOpenIpcMock(executionEnvironment) {}
 
-    void *importFdHandles(NEO::Device *neoDevice, NEO::SVMAllocsManager *svmAllocsManager, const std::vector<NEO::osHandle> &handles, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory, bool uncachedBias, const std::vector<uint64_t> &physicalOffsets) override {
-        lastUncachedBias = uncachedBias;
-        if (pAlloc != nullptr) {
-            *pAlloc = nullptr;
-        }
+    NEO::GraphicsAllocation *createGraphicsAllocationFromMultipleSharedHandles(const std::vector<NEO::osHandle> &handles, NEO::AllocationProperties &properties, bool requireSpecificBitness, bool isHostIpcAllocation, bool reuseSharedAllocation, void *mapPointer) override {
+        lastUncachedBias = properties.flags.uncacheable;
         if (failImportFdHandles) {
             return nullptr;
         }
-        return &mergedBaseStorage;
+        return new NEO::MockGraphicsAllocation(properties.rootDeviceIndex, &mergedBaseStorage, sizeof(mergedBaseStorage));
     }
 
     NEO::GraphicsAllocation *createHostAllocationFromMultipleSharedHandles(const std::vector<NEO::osHandle> &handles, NEO::AllocationProperties &properties, const std::vector<uint64_t> &physicalOffsets, bool reuseSharedAllocation) override {
@@ -126,7 +138,7 @@ struct CommonRangeContext : public L0::Context {
         return openIpcRangeHandle(hDevice, ipcHandle, flags, pptr);
     }
     void callReleaseIpcRangeTransport(const void *transportPtr) { releaseIpcRangeTransport(transportPtr); }
-    bool callReleaseIpcRangeTransportForPtr(const void *ptr) { return releaseIpcRangeTransportForPtr(ptr); }
+    bool callReleaseIpcRangeTransportsInRange(const void *rangeBase, size_t rangeSize) { return releaseIpcRangeTransportsInRange(rangeBase, rangeSize); }
     bool callIsIpcRangeHandle(const ze_ipc_mem_handle_t &ipcHandle) const { return isIpcRangeHandle(ipcHandle); }
     uint32_t callRealMaxIpcRangeHandleCount() { return Context::getMaxIpcRangeHandleCount(); }
 
@@ -140,9 +152,8 @@ struct CommonRangeContext : public L0::Context {
         return Context::freeMem(ptr);
     }
 
-    std::pair<NEO::GraphicsAllocation *, void *> getMemHandlePtr(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset) override {
-        transportAllocation = std::make_unique<NEO::MockGraphicsAllocation>(0u, gCommonTransportStorage, sizeof(gCommonTransportStorage));
-        return {transportAllocation.get(), gCommonTransportStorage};
+    std::pair<NEO::GraphicsAllocation *, void *> importMemHandle(ze_device_handle_t hDevice, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, unsigned int processId, ze_ipc_memory_flags_t flags, void *reservedHandleData, bool compressedMemory, bool isOpaqueHandle, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData) override {
+        return {new NEO::MockGraphicsAllocation(0u, gCommonTransportStorage, sizeof(gCommonTransportStorage)), gCommonTransportStorage};
     }
 
     void getDataFromIpcHandle(ze_device_handle_t hDevice, const ze_ipc_mem_handle_t &ipcHandle, uint64_t &handle, uint8_t &type, unsigned int &processId, uint64_t &poolOffset, void *&reservedHandleData, bool &compressedMemory, bool &isOpaqueHandle) override {
@@ -168,7 +179,6 @@ struct CommonRangeContext : public L0::Context {
         }
     }
 
-    std::unique_ptr<NEO::MockGraphicsAllocation> transportAllocation;
     uint32_t maxIpcRangeHandleCount = 1024u;
     uint32_t freeMemCalls = 0u;
     uint32_t releaseImportedCalls = 0u;
@@ -217,7 +227,7 @@ struct IpcMemHandleRangeCommonTest : public MemoryOpenIpcHandleTest {
 
     void installReservation(void *basePtr, const std::vector<NEO::MemoryMappedRange *> &ranges) {
         reservation = std::make_unique<NEO::VirtualMemoryReservation>();
-        reservation->rootDeviceIndex = neoDevice->getRootDeviceIndex();
+        reservation->rootDeviceIndices.pushUnique(neoDevice->getRootDeviceIndex());
         for (auto *range : ranges) {
             reservation->mappedAllocations[const_cast<void *>(range->ptr)] = range;
         }
@@ -279,7 +289,7 @@ struct IpcMemHandleRangeCommonTest : public MemoryOpenIpcHandleTest {
         auto pool = new NEO::MockUsmMemAllocPool;
         pool->callBaseCleanup = false;
         pool->pool = poolBase;
-        pool->poolEnd = reinterpret_cast<uint8_t *>(poolBase) + poolSize;
+        pool->poolEnd = ptrOffset(poolBase, poolSize);
         pool->allocations.insert(ptr, NEO::MockUsmMemAllocPool::AllocationInfo{reinterpret_cast<uint64_t>(ptr), pooledSize, pooledSize});
         installedPoolFacade = &static_cast<NEO::MockUsmMemAllocPoolsFacade &>(neoDevice->getDeviceUsmMemAllocPoolFacade());
         installedPoolFacade->pool.reset(pool);
@@ -295,6 +305,53 @@ struct IpcMemHandleRangeCommonTest : public MemoryOpenIpcHandleTest {
         return desc;
     }
 
+    void installCachedRangeChunks() {
+        rangeSvmManager->distinctTransports = true;
+        for (uint32_t i = 0; i < 2u; i++) {
+            void *chunkPtr = ptrOffset(cachedRangeBase, i * MemoryConstants::pageSize);
+            cachedChunkAllocs[i] = std::make_unique<FixedHandleAllocation>(neoDevice->getRootDeviceIndex(), chunkPtr, MemoryConstants::pageSize, cachedChunkHandleBase + i);
+            cachedChunkRanges[i].ptr = chunkPtr;
+            cachedChunkRanges[i].size = MemoryConstants::pageSize;
+            cachedChunkRanges[i].mappedAllocation.allocation = cachedChunkAllocs[i].get();
+        }
+        installReservation(cachedRangeBase, {&cachedChunkRanges[0], &cachedChunkRanges[1]});
+        reservation->virtualAddressRange.address = castToUint64(cachedRangeBase);
+        reservation->virtualAddressRange.size = 2u * MemoryConstants::pageSize;
+    }
+
+    IpcHandleTracking *findIpcTracking(uint64_t handleKey) {
+        auto &ipcMap = driverHandle->getIPCHandleMap();
+        auto it = ipcMap.find(handleKey);
+        return it == ipcMap.end() ? nullptr : it->second;
+    }
+
+    void eraseIpcTracking(uint64_t handleKey) {
+        auto &ipcMap = driverHandle->getIPCHandleMap();
+        auto it = ipcMap.find(handleKey);
+        delete it->second;
+        ipcMap.erase(it);
+    }
+
+    void getTwoRangeHandles(const void *firstPtr, ze_ipc_phys_mem_handle_range_ext_desc_t *firstDesc,
+                            const void *secondPtr, ze_ipc_phys_mem_handle_range_ext_desc_t *secondDesc,
+                            const std::function<void()> &betweenGets) {
+        ASSERT_EQ(ZE_RESULT_SUCCESS, rangeContext->getIpcMemHandle(firstPtr, firstDesc, &firstRangeHandle));
+        betweenGets();
+        ASSERT_EQ(ZE_RESULT_SUCCESS, rangeContext->getIpcMemHandle(secondPtr, secondDesc, &secondRangeHandle));
+    }
+
+    void expectNewTransportCreatedAndReleasedOnPuts() {
+        EXPECT_NE(0, std::memcmp(firstRangeHandle.data, secondRangeHandle.data, sizeof(firstRangeHandle.data)));
+        EXPECT_EQ(2u, rangeSvmManager->distinctTransportCount);
+        EXPECT_EQ(2u, rangeContext->ipcRangeTransports.size());
+
+        EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->putIpcMemHandle(firstRangeHandle));
+        EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->putIpcMemHandle(secondRangeHandle));
+        EXPECT_TRUE(rangeContext->ipcRangeTransports.empty());
+        EXPECT_EQ(2u, rangeContext->freeMemCalls);
+        EXPECT_TRUE(driverHandle->getIPCHandleMap().empty());
+    }
+
     CommonRangeMemoryManager *rangeMemoryManager = nullptr;
     NEO::SVMAllocsManager *previousSvmManager = nullptr;
     std::unique_ptr<CommonRangeSvmManager> rangeSvmManager;
@@ -303,6 +360,11 @@ struct IpcMemHandleRangeCommonTest : public MemoryOpenIpcHandleTest {
     std::unique_ptr<NEO::MockGraphicsAllocation> svmBackingAllocation;
     void *installedReservationBase = nullptr;
     NEO::MockUsmMemAllocPoolsFacade *installedPoolFacade = nullptr;
+    void *cachedRangeBase = reinterpret_cast<void *>(0x2000000);
+    std::unique_ptr<FixedHandleAllocation> cachedChunkAllocs[2];
+    NEO::MemoryMappedRange cachedChunkRanges[2] = {};
+    ze_ipc_mem_handle_t firstRangeHandle = {};
+    ze_ipc_mem_handle_t secondRangeHandle = {};
 };
 
 TEST_F(IpcMemHandleRangeCommonTest, givenFdTypeRangeHandleWhenCheckingIsIpcRangeHandleThenTrueIsReturned) {
@@ -359,7 +421,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenZeroMaxHandleCountWhenGettingRangeHandl
 TEST_F(IpcMemHandleRangeCommonTest, givenContiguousDeviceMappingsWhenGettingRangeHandleThenRangeTransportIsCreated) {
     void *basePtr = reinterpret_cast<void *>(0x100000);
     const size_t mappingSize = MemoryConstants::pageSize;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -394,7 +456,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenContiguousDeviceMappingsWhenGettingRang
 TEST_F(IpcMemHandleRangeCommonTest, givenHostAndDeviceMappingsWhenGettingRangeHandleThenInvalidArgumentIsReturned) {
     void *basePtr = reinterpret_cast<void *>(0x200000);
     const size_t mappingSize = MemoryConstants::pageSize;
-    void *secondPtr = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(basePtr) + mappingSize);
+    void *secondPtr = ptrOffset(basePtr, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -427,8 +489,10 @@ TEST_F(IpcMemHandleRangeCommonTest, givenLeadingOffsetWhenOpeningRangeHandleThen
 
     void *ptr = nullptr;
     EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->callOpenIpcRangeHandle(device->toHandle(), ipcHandle, ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED, &ptr));
-    EXPECT_EQ(reinterpret_cast<uint8_t *>(&rangeMemoryManager->mergedBaseStorage) + leadingOffset, ptr);
+    EXPECT_EQ(ptrOffset(&rangeMemoryManager->mergedBaseStorage, leadingOffset), ptr);
     EXPECT_TRUE(rangeMemoryManager->lastUncachedBias);
+
+    rangeContext->freeMem(&rangeMemoryManager->mergedBaseStorage);
 }
 
 TEST_F(IpcMemHandleRangeCommonTest, givenNoLeadingOffsetWhenOpeningRangeHandleThenMergedBaseIsReturned) {
@@ -439,6 +503,8 @@ TEST_F(IpcMemHandleRangeCommonTest, givenNoLeadingOffsetWhenOpeningRangeHandleTh
     EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->callOpenIpcRangeHandle(device->toHandle(), ipcHandle, 0u, &ptr));
     EXPECT_EQ(&rangeMemoryManager->mergedBaseStorage, ptr);
     EXPECT_FALSE(rangeMemoryManager->lastUncachedBias);
+
+    rangeContext->freeMem(ptr);
 }
 
 TEST_F(IpcMemHandleRangeCommonTest, givenChunkTypeNotMatchingRangeClassWhenOpeningRangeHandleThenInvalidArgumentIsReturned) {
@@ -485,11 +551,11 @@ TEST_F(IpcMemHandleRangeCommonTest, givenNullTransportPtrWhenReleasingRangeTrans
     EXPECT_EQ(0u, rangeContext->freeMemCalls);
 }
 
-TEST_F(IpcMemHandleRangeCommonTest, givenNoTrackedTransportsWhenReleasingTransportForPtrThenFalseIsReturned) {
-    EXPECT_FALSE(rangeContext->callReleaseIpcRangeTransportForPtr(reinterpret_cast<void *>(0x300000)));
+TEST_F(IpcMemHandleRangeCommonTest, givenNoTrackedTransportsWhenReleasingTransportsInRangeThenFalseIsReturned) {
+    EXPECT_FALSE(rangeContext->callReleaseIpcRangeTransportsInRange(reinterpret_cast<void *>(0x300000), MemoryConstants::pageSize));
 }
 
-TEST_F(IpcMemHandleRangeCommonTest, givenTrackedTransportsWhenReleasingTransportForPtrThenOnlyMatchingEntryIsReleased) {
+TEST_F(IpcMemHandleRangeCommonTest, givenEntriesInsideAndAboveRangeWhenReleasingTransportsInRangeThenOnlyEntryInsideIsReleased) {
     void *matchingBase = reinterpret_cast<void *>(0x300000);
 
     CommonRangeContext::IpcRangeTransportEntry matching;
@@ -503,7 +569,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenTrackedTransportsWhenReleasingTransport
     rangeContext->ipcRangeTransports.push_back(std::move(other));
     rangeContext->ipcRangeTransportsPresent.store(true, std::memory_order_release);
 
-    EXPECT_TRUE(rangeContext->callReleaseIpcRangeTransportForPtr(matchingBase));
+    EXPECT_TRUE(rangeContext->callReleaseIpcRangeTransportsInRange(matchingBase, MemoryConstants::pageSize));
     EXPECT_EQ(1u, rangeContext->ipcRangeTransports.size());
     EXPECT_EQ(1u, rangeContext->freeMemCalls);
 }
@@ -627,7 +693,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenPooledAllocationWithRangeSizeFittingPoo
     void *poolBase = reinterpret_cast<void *>(0xA00000);
     const size_t poolSize = 8u * MemoryConstants::pageSize;
     const size_t pooledSize = 2u * MemoryConstants::pageSize;
-    void *ptr = reinterpret_cast<uint8_t *>(poolBase) + MemoryConstants::pageSize;
+    void *ptr = ptrOffset(poolBase, MemoryConstants::pageSize);
 
     auto pool = installPooledDeviceAllocation(poolBase, poolSize, ptr, pooledSize);
     ASSERT_EQ(pool, neoDevice->getDeviceUsmMemAllocPoolFacade().getPoolContainingAlloc(ptr).pool);
@@ -643,7 +709,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenPooledAllocationWithRangeSizeExceedingP
     void *poolBase = reinterpret_cast<void *>(0xB00000);
     const size_t poolSize = 8u * MemoryConstants::pageSize;
     const size_t pooledSize = 2u * MemoryConstants::pageSize;
-    void *ptr = reinterpret_cast<uint8_t *>(poolBase) + MemoryConstants::pageSize;
+    void *ptr = ptrOffset(poolBase, MemoryConstants::pageSize);
 
     auto pool = installPooledDeviceAllocation(poolBase, poolSize, ptr, pooledSize);
     ASSERT_EQ(pool, neoDevice->getDeviceUsmMemAllocPoolFacade().getPoolContainingAlloc(ptr).pool);
@@ -724,7 +790,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenHostRangeWithSucceedingHostMergeWhenOpe
 TEST_F(IpcMemHandleRangeCommonTest, givenHoleBetweenReservationMappingsWhenGettingRangeHandleThenAddressNotFoundIsReturned) {
     void *basePtr = reinterpret_cast<void *>(0xD00000);
     const size_t mappingSize = MemoryConstants::pageSize;
-    void *thirdPtr = reinterpret_cast<uint8_t *>(basePtr) + 2u * mappingSize;
+    void *thirdPtr = ptrOffset(basePtr, 2u * mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), basePtr, mappingSize);
     NEO::MockGraphicsAllocation alloc2(neoDevice->getRootDeviceIndex(), thirdPtr, mappingSize);
@@ -750,7 +816,7 @@ TEST_F(IpcMemHandleRangeCommonTest, givenHoleBetweenReservationMappingsWhenGetti
 TEST_F(IpcMemHandleRangeCommonTest, givenMappingEndingBeforeRangeStartWhenGettingRangeHandleThenEarlierMappingIsSkippedAndRangeIsExported) {
     void *reservationBase = reinterpret_cast<void *>(0xE00000);
     const size_t mappingSize = MemoryConstants::pageSize;
-    void *secondPtr = reinterpret_cast<uint8_t *>(reservationBase) + mappingSize;
+    void *secondPtr = ptrOffset(reservationBase, mappingSize);
 
     NEO::MockGraphicsAllocation alloc0(neoDevice->getRootDeviceIndex(), reservationBase, mappingSize);
     NEO::MockGraphicsAllocation alloc1(neoDevice->getRootDeviceIndex(), secondPtr, mappingSize);
@@ -816,6 +882,216 @@ TEST_F(IpcMemHandleRangeCommonTest, givenRangeExtendingPastLastMappingWhenGettin
     ze_ipc_mem_handle_t ipcHandle = {};
 
     EXPECT_EQ(ZE_RESULT_ERROR_ADDRESS_NOT_FOUND, rangeContext->getIpcMemHandle(basePtr, &desc, &ipcHandle));
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenSameRangeExportedTwiceWhenGettingRangeHandleThenCachedHandleIsReturnedAndReleasedOnLastPut) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [] {});
+
+    EXPECT_EQ(0, std::memcmp(firstRangeHandle.data, secondRangeHandle.data, sizeof(firstRangeHandle.data)));
+    EXPECT_EQ(1u, cachedChunkAllocs[0]->handleExportCount);
+    EXPECT_EQ(1u, cachedChunkAllocs[1]->handleExportCount);
+    EXPECT_EQ(1u, rangeSvmManager->distinctTransportCount);
+    ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+    EXPECT_EQ(2u, rangeContext->ipcRangeTransports[0].refCount);
+    ASSERT_EQ(3u, driverHandle->getIPCHandleMap().size());
+    for (const auto &entry : driverHandle->getIPCHandleMap()) {
+        EXPECT_EQ(2u, entry.second->refcnt);
+    }
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->putIpcMemHandle(firstRangeHandle));
+    ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+    EXPECT_EQ(1u, rangeContext->ipcRangeTransports[0].refCount);
+    EXPECT_EQ(0u, rangeContext->freeMemCalls);
+    ASSERT_EQ(3u, driverHandle->getIPCHandleMap().size());
+    for (const auto &entry : driverHandle->getIPCHandleMap()) {
+        EXPECT_EQ(1u, entry.second->refcnt);
+    }
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->putIpcMemHandle(secondRangeHandle));
+    EXPECT_TRUE(rangeContext->ipcRangeTransports.empty());
+    EXPECT_EQ(1u, rangeContext->freeMemCalls);
+    EXPECT_TRUE(driverHandle->getIPCHandleMap().empty());
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenGettingRangeHandleFromDifferentPtrThenNewTransportIsCreatedAndLaterMatchingEntryIsReused) {
+    installCachedRangeChunks();
+    auto fullDesc = buildRangeDesc(2u * MemoryConstants::pageSize);
+    auto tailDesc = buildRangeDesc(MemoryConstants::pageSize);
+    void *tailPtr = ptrOffset(cachedRangeBase, MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &fullDesc, tailPtr, &tailDesc, [] {});
+
+    ze_ipc_mem_handle_t reusedTailHandle = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, rangeContext->getIpcMemHandle(tailPtr, &tailDesc, &reusedTailHandle));
+    EXPECT_EQ(0, std::memcmp(secondRangeHandle.data, reusedTailHandle.data, sizeof(reusedTailHandle.data)));
+    ASSERT_EQ(2u, rangeContext->ipcRangeTransports.size());
+    EXPECT_EQ(1u, rangeContext->ipcRangeTransports[0].refCount);
+    EXPECT_EQ(2u, rangeContext->ipcRangeTransports[1].refCount);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->putIpcMemHandle(reusedTailHandle));
+
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenGettingRangeHandleWithDifferentSizeThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto fullDesc = buildRangeDesc(2u * MemoryConstants::pageSize);
+    auto headDesc = buildRangeDesc(MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &fullDesc, cachedRangeBase, &headDesc, [] {});
+
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenGettingRangeHandleWithDifferentFabricAccessThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto plainDesc = buildRangeDesc(2u * MemoryConstants::pageSize);
+    ze_ipc_mem_handle_type_ext_desc_t typeDesc = {};
+    typeDesc.stype = ZE_STRUCTURE_TYPE_IPC_MEM_HANDLE_TYPE_EXT_DESC;
+    typeDesc.typeFlags = ZE_IPC_MEM_HANDLE_TYPE_FLAG_FABRIC_ACCESSIBLE;
+    auto fabricDesc = buildRangeDesc(2u * MemoryConstants::pageSize);
+    fabricDesc.pNext = &typeDesc;
+
+    getTwoRangeHandles(cachedRangeBase, &plainDesc, cachedRangeBase, &fabricDesc, [] {});
+
+    ASSERT_EQ(2u, rangeContext->ipcRangeTransports.size());
+    EXPECT_FALSE(rangeContext->ipcRangeTransports[0].fabricAccessible);
+    EXPECT_TRUE(rangeContext->ipcRangeTransports[1].fabricAccessible);
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenChunkIsRemappedToDifferentAllocationThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+    FixedHandleAllocation remappedAlloc(neoDevice->getRootDeviceIndex(), ptrOffset(cachedRangeBase, MemoryConstants::pageSize), MemoryConstants::pageSize, cachedChunkHandleBase + 2u);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        cachedChunkRanges[1].mappedAllocation.allocation = &remappedAlloc;
+    });
+
+    EXPECT_EQ(1u, remappedAlloc.handleExportCount);
+    EXPECT_EQ(2u, cachedChunkAllocs[0]->handleExportCount);
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenChunkIpcHandlesOfAllocationAreReleasedThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        rangeContext->releaseIpcHandlesOfAllocation(cachedChunkAllocs[1].get());
+        ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+        EXPECT_EQ(1u, rangeContext->ipcRangeTransports[0].handleKeys.size());
+    });
+
+    EXPECT_EQ(2u, cachedChunkAllocs[1]->handleExportCount);
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenTransportIpcTrackingIsMissingThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        eraseIpcTracking(distinctTransportHandleBase);
+    });
+
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenTransportIpcTrackingPointsToDifferentPtrThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        auto transportTracking = findIpcTracking(distinctTransportHandleBase);
+        ASSERT_NE(nullptr, transportTracking);
+        transportTracking->ptr += MemoryConstants::pageSize;
+    });
+
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenChunkIpcTrackingIsMissingThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        eraseIpcTracking(cachedChunkHandleBase + 1u);
+    });
+
+    EXPECT_EQ(2u, cachedChunkAllocs[1]->handleExportCount);
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenCachedRangeWhenChunkIpcTrackingBelongsToDifferentAllocationThenNewTransportIsCreated) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [&] {
+        auto chunkTracking = findIpcTracking(cachedChunkHandleBase + 1u);
+        ASSERT_NE(nullptr, chunkTracking);
+        chunkTracking->alloc = cachedChunkAllocs[0].get();
+    });
+
+    expectNewTransportCreatedAndReleasedOnPuts();
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenRangeHandleGotTwiceWhenReleasingRangeTransportsInRangeThenAllChunkReferencesAndTransportAreReleased) {
+    installCachedRangeChunks();
+    auto desc = buildRangeDesc(2u * MemoryConstants::pageSize);
+
+    getTwoRangeHandles(cachedRangeBase, &desc, cachedRangeBase, &desc, [] {});
+    ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+    EXPECT_EQ(2u, rangeContext->ipcRangeTransports[0].refCount);
+
+    EXPECT_TRUE(rangeContext->callReleaseIpcRangeTransportsInRange(cachedRangeBase, 2u * MemoryConstants::pageSize));
+    EXPECT_TRUE(rangeContext->ipcRangeTransports.empty());
+    EXPECT_EQ(1u, rangeContext->freeMemCalls);
+    EXPECT_TRUE(driverHandle->getIPCHandleMap().empty());
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenRangeExportedFromInteriorPtrWhenFreeingReservedVirtualMemoryThenRangeExportIsReleased) {
+    installCachedRangeChunks();
+    reservation->reservationSize = 2u * MemoryConstants::pageSize;
+    reservation->isSvmReservation = true;
+    auto desc = buildRangeDesc(MemoryConstants::pageSize);
+    void *interiorPtr = ptrOffset(cachedRangeBase, MemoryConstants::pageSize);
+
+    getTwoRangeHandles(interiorPtr, &desc, interiorPtr, &desc, [] {});
+    ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+    EXPECT_EQ(2u, rangeContext->ipcRangeTransports[0].refCount);
+
+    reservation->mappedAllocations.clear();
+    EXPECT_NE(nullptr, reservation.release());
+    EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->freeVirtualMem(cachedRangeBase, 2u * MemoryConstants::pageSize));
+    installedReservationBase = nullptr;
+
+    EXPECT_TRUE(rangeContext->ipcRangeTransports.empty());
+    EXPECT_EQ(1u, rangeContext->freeMemCalls);
+    EXPECT_TRUE(driverHandle->getIPCHandleMap().empty());
+}
+
+TEST_F(IpcMemHandleRangeCommonTest, givenReservationAlignedBeyondRequestedSizeWhenFreeingItThenRangeExportedPastRequestedSizeIsReleased) {
+    installCachedRangeChunks();
+    reservation->reservationSize = MemoryConstants::pageSize;
+    reservation->isSvmReservation = false;
+    auto desc = buildRangeDesc(MemoryConstants::pageSize);
+    void *pastRequestedSizePtr = ptrOffset(cachedRangeBase, MemoryConstants::pageSize);
+
+    getTwoRangeHandles(pastRequestedSizePtr, &desc, pastRequestedSizePtr, &desc, [] {});
+    ASSERT_EQ(1u, rangeContext->ipcRangeTransports.size());
+
+    reservation->mappedAllocations.clear();
+    EXPECT_NE(nullptr, reservation.release());
+    EXPECT_EQ(ZE_RESULT_SUCCESS, rangeContext->freeVirtualMem(cachedRangeBase, MemoryConstants::pageSize));
+    installedReservationBase = nullptr;
+
+    EXPECT_TRUE(rangeContext->ipcRangeTransports.empty());
+    EXPECT_EQ(1u, rangeContext->freeMemCalls);
+    EXPECT_TRUE(driverHandle->getIPCHandleMap().empty());
 }
 
 } // namespace ult

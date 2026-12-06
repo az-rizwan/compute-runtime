@@ -13,6 +13,7 @@
 #include "shared/test/common/helpers/test_traits.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
@@ -90,6 +91,72 @@ HWTEST_F(CommandListCreate, whenContainsCooperativeKernelsIsCalledThenCorrectVal
         commandList.reset();
         EXPECT_FALSE(commandList.containsCooperativeKernels());
     }
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+struct FailingCounterSignalCommandList : public WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>> {
+    using BaseClass = WhiteBox<::L0::CommandListCoreFamily<gfxCoreFamily>>;
+    using BaseClass::handleInOrderImplicitDependencies;
+    ze_result_t flushInOrderCounterSignal() override { return ZE_RESULT_ERROR_DEVICE_LOST; }
+    bool isRelaxedOrderingDispatchAllowed(uint32_t numWaitEvents, bool copyOffload) override { return this->relaxedOrderingAllowed; }
+    bool relaxedOrderingAllowed = false;
+};
+
+HWTEST_F(CommandListCreate, givenInOrderCounterSignalFlushFailureWhenHandlingImplicitDependenciesThenErrorIsReturnedAndNoDependencyIsReportedAsSent) {
+    FailingCounterSignalCommandList<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::compute, 0u);
+
+    bool inOrderDependenciesSent = true;
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.handleInOrderImplicitDependencies(true, false, inOrderDependenciesSent));
+    EXPECT_FALSE(inOrderDependenciesSent);
+
+    inOrderDependenciesSent = true;
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.handleInOrderImplicitDependencies(false, true, inOrderDependenciesSent));
+    EXPECT_FALSE(inOrderDependenciesSent);
+}
+
+HWTEST_F(CommandListCreate, givenInOrderCounterSignalFlushFailureWhenAddingEventsToCmdListThenErrorIsReturned) {
+    FailingCounterSignalCommandList<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::compute, ZE_COMMAND_LIST_FLAG_IN_ORDER);
+
+    CmdListWaitEventParameters waitEventsParameters{};
+    waitEventsParameters.relaxedOrderingAllowed = true;
+    waitEventsParameters.waitForImplicitInOrderDependency = true;
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.addEventsToCmdList(0, nullptr, waitEventsParameters));
+}
+
+HWTEST_F(CommandListCreate, givenInOrderCounterSignalFlushFailureWhenAppendingWaitOnEventsThenErrorIsReturned) {
+    FailingCounterSignalCommandList<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::compute, ZE_COMMAND_LIST_FLAG_IN_ORDER);
+    commandList.copyOffloadMode = CopyOffloadModes::dualStream;
+
+    CmdListWaitEventParameters waitEventsParameters{};
+    waitEventsParameters.apiRequest = true;
+    waitEventsParameters.dualStreamCopyOffloadOperation = true;
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.appendWaitOnEvents(0, nullptr, waitEventsParameters));
+}
+
+HWTEST_F(CommandListCreate, givenInOrderCounterSignalFlushFailureWhenAppendingSignalOrResetOfEventThenErrorIsReturned) {
+    ze_event_pool_desc_t eventPoolDesc = {};
+    eventPoolDesc.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    eventPoolDesc.count = 1;
+    ze_event_desc_t eventDesc = {};
+
+    ze_result_t returnValue;
+    std::unique_ptr<L0::EventPool> eventPool(EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, returnValue));
+    std::unique_ptr<L0::Event> event(Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, returnValue));
+
+    FailingCounterSignalCommandList<FamilyType::gfxCoreFamily> commandList;
+    commandList.initialize(device, NEO::EngineGroupType::compute, ZE_COMMAND_LIST_FLAG_IN_ORDER);
+    commandList.relaxedOrderingAllowed = true;
+
+    CmdListSignalEventParameters signalEventParameters{};
+    signalEventParameters.relaxedOrderingDispatch = true;
+
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.appendSignalEvent(event->toHandle(), signalEventParameters));
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandList.appendEventReset(event->toHandle()));
 }
 
 HWTEST_F(CommandListCreate, GivenSingleTileDeviceWhenCommandListIsResetThenPartitionCountIsReversedToOne) {
@@ -436,7 +503,7 @@ HWTEST_F(CommandListAppendLaunchKernel, givenSignalEventWhenAppendLaunchMultiple
 HWTEST_F(CommandListAppendLaunchKernel, givenSignalEventWhenAppendLaunchIndirectKernelIsCalledThenSuccessIsReturned) {
     std::unique_ptr<L0::ult::Module> mockModule = std::make_unique<L0::ult::Module>(device, nullptr, ModuleType::builtin);
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.module = mockModule.get();
     kernel.privateState.groupSize[0] = 2;
     kernel.descriptor.payloadMappings.dispatchTraits.numWorkGroups[0] = 2;
@@ -475,7 +542,7 @@ HWTEST2_F(CommandListAppendLaunchKernel, GivenComputeModePropertiesWhenUpdateStr
     DebugManagerStateRestore restorer;
     auto &productHelper = device->getProductHelper();
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     auto pMockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
     kernel.module = pMockModule.get();
 
@@ -514,7 +581,7 @@ HWTEST2_F(CommandListAppendLaunchKernel,
     DebugManagerStateRestore restorer;
     auto &productHelper = device->getProductHelper();
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
     kernel.module = mockModule.get();
 
@@ -546,7 +613,7 @@ HWTEST2_F(CommandListAppendLaunchKernel, GivenComputeModePropertiesWhenPropertes
     DebugManagerStateRestore restorer;
     auto &productHelper = device->getProductHelper();
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     auto pMockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
     kernel.module = pMockModule.get();
 
@@ -900,6 +967,74 @@ HWTEST2_F(CmdlistAppendLaunchKernelTests,
 
     memoryManager->validateAllocateProperties = [](const NEO::AllocationProperties &) -> void {};
     memoryManager->forceFailureInPrimaryAllocation = false;
+}
+
+HWTEST2_F(CmdlistAppendLaunchKernelTests,
+          givenScratchSpaceReservedForKernelWhenReservingScratchSpaceAgainThenCsrIsLockedOnlyForLargerScratchOrChangedCsr, IsAtLeastXeCore) {
+    constexpr uint32_t scratchPerThreadSize = 0x200;
+
+    std::unique_ptr<MockImmutableData> mockKernelImmData = std::make_unique<MockImmutableData>(0u);
+    auto kernelDescriptor = mockKernelImmData->kernelDescriptor;
+    kernelDescriptor->kernelAttributes.flags.requiresImplicitArgs = false;
+    kernelDescriptor->kernelAttributes.perThreadScratchSize[0] = scratchPerThreadSize;
+    createModuleFromMockBinary(0u, false, mockKernelImmData.get());
+
+    auto kernel = std::make_unique<MockKernel>(module.get());
+    ze_kernel_desc_t kernelDesc{ZE_STRUCTURE_TYPE_KERNEL_DESC};
+    kernel->initialize(&kernelDesc);
+
+    auto commandList = std::make_unique<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>>>();
+    commandList->device = device;
+    commandList->cmdListType = CommandList::CommandListType::typeImmediate;
+    ze_result_t ret = ZE_RESULT_SUCCESS;
+    ze_command_queue_desc_t desc = {};
+    desc.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
+    auto csr = device->getNEODevice()->getDefaultEngine().commandStreamReceiver;
+    commandList->cmdQImmediate = CommandQueue::create(device, csr, &desc, false, false, false, ret);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u));
+    commandList->getCmdContainer().setImmediateCmdListCsr(csr);
+    auto &ultCsr = static_cast<UltCommandStreamReceiver<FamilyType> &>(*csr);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 0u, 0u));
+    EXPECT_EQ(csr, commandList->scratchReservationCsr);
+    EXPECT_EQ(scratchPerThreadSize, commandList->reservedPerThreadScratchSize[0]);
+    EXPECT_EQ(0u, commandList->reservedPerThreadScratchSize[1]);
+    const auto lockCountAfterFirstReservation = ultCsr.recursiveLockCounter.load();
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 0u, 0u));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), scratchPerThreadSize, 0u));
+    EXPECT_EQ(lockCountAfterFirstReservation, ultCsr.recursiveLockCounter.load());
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 0u, scratchPerThreadSize));
+    EXPECT_EQ(lockCountAfterFirstReservation + 1, ultCsr.recursiveLockCounter.load());
+    EXPECT_EQ(scratchPerThreadSize, commandList->reservedPerThreadScratchSize[1]);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 2 * scratchPerThreadSize, 0u));
+    EXPECT_EQ(lockCountAfterFirstReservation + 2, ultCsr.recursiveLockCounter.load());
+    EXPECT_EQ(2 * scratchPerThreadSize, commandList->reservedPerThreadScratchSize[0]);
+    EXPECT_EQ(scratchPerThreadSize, commandList->reservedPerThreadScratchSize[1]);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 2 * scratchPerThreadSize, scratchPerThreadSize));
+    EXPECT_EQ(lockCountAfterFirstReservation + 2, ultCsr.recursiveLockCounter.load());
+
+    auto memoryManager = static_cast<NEO::MockMemoryManager *>(device->getNEODevice()->getMemoryManager());
+    memoryManager->isMockHostMemoryManager = true;
+    memoryManager->validateAllocateProperties = [memoryManager](const NEO::AllocationProperties &properties) {
+        memoryManager->forceFailureInPrimaryAllocation = (properties.allocationType == NEO::AllocationType::scratchSurface);
+    };
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 4 * scratchPerThreadSize, 0u));
+    EXPECT_EQ(2 * scratchPerThreadSize, commandList->reservedPerThreadScratchSize[0]);
+    EXPECT_EQ(scratchPerThreadSize, commandList->reservedPerThreadScratchSize[1]);
+    memoryManager->validateAllocateProperties = [](const NEO::AllocationProperties &) -> void {};
+    memoryManager->forceFailureInPrimaryAllocation = false;
+
+    commandList->scratchReservationCsr = nullptr;
+    const auto lockCountBeforeCsrChange = ultCsr.recursiveLockCounter.load();
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->reserveScratchSpaceForKernel(kernel->toHandle(), 0u, 0u));
+    EXPECT_EQ(lockCountBeforeCsrChange + 1, ultCsr.recursiveLockCounter.load());
+    EXPECT_EQ(csr, commandList->scratchReservationCsr);
+    EXPECT_EQ(scratchPerThreadSize, commandList->reservedPerThreadScratchSize[0]);
+    EXPECT_EQ(0u, commandList->reservedPerThreadScratchSize[1]);
 }
 
 HWTEST2_F(CmdlistAppendLaunchKernelTests,
@@ -2325,7 +2460,7 @@ TEST_F(CommandListCsrReuseTests, givenDynamicQueueReassignmentDebugKeyWhenCreati
         EXPECT_EQ(heaplessModeEnabled, commandListOwningQueue->csrReassignmentAllowed);
 
         auto lowPriorityCommandList = createImmediateCommandList(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW);
-        EXPECT_FALSE(lowPriorityCommandList->csrReassignmentAllowed);
+        EXPECT_EQ(heaplessModeEnabled && neoDevice->getProductHelper().isLowPriorityContextGroupSupported(), lowPriorityCommandList->csrReassignmentAllowed);
 
         lowPriorityCommandList->destroy();
         commandListOwningQueue->destroy();
@@ -2365,7 +2500,7 @@ struct CommandListCsrReassignmentTests : public CommandListCsrReuseTests {
 
     static void setInOrderCounterMemory(CommandList *commandList, uint64_t counterValue) {
         auto &inOrderExecInfo = commandList->inOrderExecInfo;
-        *ptrOffset(inOrderExecInfo->getBaseHostAddress(), inOrderExecInfo->getAllocationOffset()) = counterValue;
+        *ptrOffset(inOrderExecInfo->getBaseHostAddress(0), inOrderExecInfo->getAllocationOffset()) = counterValue;
     }
 
     static void markCsrIdle(NEO::CommandStreamReceiver *csr) {
@@ -2538,7 +2673,9 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedBefor
     immediateCommandList->releasePreviousCsrCompletionTarget();
     EXPECT_EQ(initialCsr, immediateCommandList->csrBeforeReassignment);
 
-    EXPECT_TRUE(immediateCommandList->handleInOrderImplicitDependencies(false, false));
+    bool inOrderDependenciesSent = false;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent));
+    EXPECT_TRUE(inOrderDependenciesSent);
     ASSERT_FALSE(immediateCommandList->implicitDependencyOnPreviousCsrPending);
 
     const auto previousCsrWaitsBefore = initialUltCsr->waitForCompletionWithTimeoutTaskCountCalled.load();
@@ -2818,7 +2955,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenCommandListReassignedWhenSwitchin
 }
 
 HWTEST_F(CommandListCsrReassignmentTests, givenTemporaryAllocationsOnPreviousCsrWhenSwitchingCsrThenAllocationsOfCompletedWorkAreReleasedOnlyForNonInOrderCommandList) {
-    auto &temporaryAllocations = neoDevice->getMemoryManager()->getTemporaryAllocationsList();
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(neoDevice->getMemoryManager()->getTemporaryAllocationsList());
     for (const bool inOrder : {false, true}) {
         ze_command_queue_desc_t desc = {};
         desc.flags = inOrder ? static_cast<ze_command_queue_flags_t>(ZE_COMMAND_QUEUE_FLAG_IN_ORDER) : 0u;
@@ -2857,7 +2994,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenTemporaryAllocationsOnPreviousCsr
 HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWithTemporaryAllocationsOnPreviousCsrWhenHostSynchronizeSucceedsThenAllocationsOfCompletedWorkOnPreviousCsrAreReleased) {
     auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
     memoryManager->callBaseAllocInUse = true;
-    auto &temporaryAllocations = memoryManager->getTemporaryAllocationsList();
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(memoryManager->getTemporaryAllocationsList());
     ze_command_queue_desc_t desc = {};
     desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
     auto commandList = createInitializedImmediateCommandList(desc);
@@ -2890,8 +3027,8 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWithT
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->hostSynchronize(std::numeric_limits<uint64_t>::max()));
     EXPECT_TRUE(immediateCommandList->previousCsrsAwaitingCompletion.empty());
-    EXPECT_EQ(pendingAllocation, temporaryAllocations.peekHead());
-    EXPECT_EQ(nullptr, pendingAllocation->next);
+    EXPECT_EQ(pendingAllocation, temporaryAllocations.peekFront());
+    EXPECT_EQ(1u, temporaryAllocations.peekSize());
     EXPECT_FALSE(temporaryAllocations.peekContains(*completedAllocation));
 
     initialUltCsr->callBaseWaitForCompletionWithTimeout = true;
@@ -2903,7 +3040,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWithT
 }
 
 HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWithTemporaryAllocationsOnPreviousCsrWhenHostSynchronizeDetectsHangThenAllocationsOnPreviousCsrAreKept) {
-    auto &temporaryAllocations = neoDevice->getMemoryManager()->getTemporaryAllocationsList();
+    auto &temporaryAllocations = MockAllocationsList::whiteboxCast(neoDevice->getMemoryManager()->getTemporaryAllocationsList());
     ze_command_queue_desc_t desc = {};
     desc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
     auto commandList = createInitializedImmediateCommandList(desc);
@@ -2952,7 +3089,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenBarrierWithCopyOffloadSynchroniza
     ze_command_queue_handle_t copyOffloadQueueHandle = nullptr;
     ASSERT_EQ(ZE_RESULT_SUCCESS, device->createCommandQueue(&desc, &copyOffloadQueueHandle));
     auto copyOffloadQueue = static_cast<WhiteBox<::L0::CommandQueue> *>(L0::CommandQueue::fromHandle(copyOffloadQueueHandle));
-    commandList->cmdQImmediateCopyOffload = copyOffloadQueue;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue;
     immediateCommandList->copyOffloadMode = CopyOffloadModes::dualStream;
 
     initialCsr->retainQueueOwnership();
@@ -2970,7 +3107,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenBarrierWithCopyOffloadSynchroniza
     initialUltCsr->onFlushImmediateTask = nullptr;
     initialUltCsr->isTagReachedReturnValue.reset();
     immediateCommandList->copyOffloadMode = CopyOffloadModes::disabled;
-    commandList->cmdQImmediateCopyOffload = nullptr;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
     copyOffloadQueue->destroy();
     initialCsr->releaseQueueOwnership();
     markCsrIdle(initialCsr);
@@ -3127,14 +3264,14 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWhenF
     ASSERT_EQ(initialCsr, immediateCommandList->csrBeforeReassignment);
     immediateCommandList->implicitDependencyOnPreviousCsrPending = false;
 
-    commandList->cmdQImmediateCopyOffload = copyOffloadQueue;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue;
     EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->executeCommandListImmediateWithFlushTaskImpl(false, false, false, NEO::AppendOperations::nonKernel, false, copyOffloadQueue, nullptr, nullptr));
     EXPECT_EQ(initialCsr, immediateCommandList->csrBeforeReassignment);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->executeCommandListImmediateWithFlushTaskImpl(false, false, false, NEO::AppendOperations::nonKernel, false, commandList->cmdQImmediate, nullptr, nullptr));
     EXPECT_EQ(nullptr, immediateCommandList->csrBeforeReassignment);
 
-    commandList->cmdQImmediateCopyOffload = nullptr;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
     copyOffloadQueue->destroy();
     setInOrderCounterMemory(commandList, inOrderExecInfo->getCounterValue());
     initialCsr->releaseQueueOwnership();
@@ -3492,7 +3629,9 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListWithPendingWork
 
     auto cmdStream = commandList->commandContainer.getCommandStream();
     const auto offset = cmdStream->getUsed();
-    EXPECT_TRUE(immediateCommandList->handleInOrderImplicitDependencies(false, false));
+    bool inOrderDependenciesSent = false;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent));
+    EXPECT_TRUE(inOrderDependenciesSent);
 
     GenCmdList cmdList;
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(cmdList, ptrOffset(cmdStream->getCpuBase(), offset), cmdStream->getUsed() - offset));
@@ -3526,7 +3665,9 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWithA
     inOrderExecInfo->setLastWaitedCounterValue(inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset());
     auto cmdStream = commandList->commandContainer.getCommandStream();
     const auto usedBefore = cmdStream->getUsed();
-    EXPECT_FALSE(immediateCommandList->handleInOrderImplicitDependencies(false, false));
+    bool inOrderDependenciesSent = true;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent));
+    EXPECT_FALSE(inOrderDependenciesSent);
     EXPECT_EQ(usedBefore, cmdStream->getUsed());
     EXPECT_FALSE(immediateCommandList->implicitDependencyOnPreviousCsrPending);
 
@@ -3553,7 +3694,9 @@ HWTEST_F(CommandListCsrReassignmentTests, givenInOrderCommandListReassignedWitho
     EXPECT_NE(initialCsr, commandList->getCsr(false));
     ASSERT_TRUE(immediateCommandList->implicitDependencyOnPreviousCsrPending);
 
-    EXPECT_FALSE(immediateCommandList->handleInOrderImplicitDependencies(false, false));
+    bool inOrderDependenciesSent = true;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, immediateCommandList->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent));
+    EXPECT_FALSE(inOrderDependenciesSent);
     EXPECT_FALSE(immediateCommandList->implicitDependencyOnPreviousCsrPending);
 
     ultCsr->isTagReachedReturnValue.reset();
@@ -3635,7 +3778,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenCopyOffloadQueueWithIncompleteWor
     ASSERT_EQ(ZE_RESULT_SUCCESS, device->createCommandQueue(&desc, &copyOffloadQueueHandle));
     auto copyOffloadQueue = static_cast<WhiteBox<::L0::CommandQueue> *>(L0::CommandQueue::fromHandle(copyOffloadQueueHandle));
     copyOffloadQueue->taskCount = std::numeric_limits<TagAddressType>::max();
-    commandList->cmdQImmediateCopyOffload = copyOffloadQueue;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = copyOffloadQueue;
 
     initialCsr->retainQueueOwnership();
     setCsrProgress<FamilyType>(initialCsr, loadedCsrSubmittedTaskCount, 0u);
@@ -3647,7 +3790,7 @@ HWTEST_F(CommandListCsrReassignmentTests, givenCopyOffloadQueueWithIncompleteWor
     EXPECT_EQ(ZE_RESULT_SUCCESS, appendBarrier(commandList));
     EXPECT_NE(initialCsr, commandList->getCsr(false));
 
-    commandList->cmdQImmediateCopyOffload = nullptr;
+    commandList->cmdQImmediateCopyOffload[DualStreamCopyOffload::copyOffloadReadIndex] = nullptr;
     copyOffloadQueue->destroy();
     initialCsr->releaseQueueOwnership();
     markCsrIdle(initialCsr);
@@ -3685,11 +3828,15 @@ HWTEST_F(CommandListCsrReassignmentTests, givenCsrSelectionNotTakingOwnershipWhe
     setCsrProgress<FamilyType>(initialCsr, loadedCsrSubmittedTaskCount, 0u);
     const auto requestedPriority = queue->desc.priority;
     queue->desc.priority = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW;
+    auto lowPriorityOsContext = neoDevice->tryGetEngine(aub_stream::ENGINE_CCS, NEO::EngineUsage::lowPriority)->osContext;
+    const auto lowPriorityContextGroupCount = lowPriorityOsContext->getContextGroupCount();
+    lowPriorityOsContext->setContextGroupCount(0);
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, appendBarrier(commandList));
     EXPECT_EQ(initialCsr, commandList->getCsr(false));
     EXPECT_EQ(2u, initialCsr->getOwningQueueCount());
 
+    lowPriorityOsContext->setContextGroupCount(lowPriorityContextGroupCount);
     queue->desc.priority = requestedPriority;
     initialCsr->releaseQueueOwnership();
     markCsrIdle(initialCsr);
@@ -3891,6 +4038,7 @@ TEST(CommandList, givenCopyContextGroupEnabledWhenCreatingImmediateCommandListTh
     DebugManagerStateRestore dbgRestorer;
     debugManager.flags.ContextGroupSize.set(5);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
+    debugManager.flags.SkipHpBcsInitialization.set(0);
 
     hwInfo.featureTable.ftrBcsInfo = 0b111;
     hwInfo.capabilityTable.blitterOperationsSupported = true;

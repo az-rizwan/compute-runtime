@@ -1,10 +1,11 @@
 /*
- * Copyright (C) 2018-2023 Intel Corporation
+ * Copyright (C) 2018-2026 Intel Corporation
  *
  * SPDX-License-Identifier: MIT
  *
  */
 
+#include "shared/source/command_container/command_encoder.h"
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/populate_factory.h"
 #include "shared/source/os_interface/product_helper.h"
@@ -18,6 +19,9 @@ template <typename GfxFamily>
 void SamplerHw<GfxFamily>::setArg(void *memory, const RootDeviceEnvironment &rootDeviceEnvironment) {
     using SAMPLER_STATE = typename GfxFamily::SAMPLER_STATE;
     auto samplerState = reinterpret_cast<SAMPLER_STATE *>(memory);
+    const auto borderColorOffset = EncodeStates<GfxFamily>::getSamplerStateBorderColorOffset(samplerState);
+    *samplerState = GfxFamily::cmdInitSamplerState;
+    EncodeStates<GfxFamily>::setSamplerStateBorderColorOffset(samplerState, borderColorOffset);
     samplerState->setNonNormalizedCoordinateEnable(!this->normalizedCoordinates);
 
     samplerState->setLodPreclampMode(SAMPLER_STATE::LOD_PRECLAMP_MODE::LOD_PRECLAMP_MODE_OGL);
@@ -90,6 +94,8 @@ void SamplerHw<GfxFamily>::setArg(void *memory, const RootDeviceEnvironment &roo
     FixedU4D8 maxLodValue = FixedU4D8(std::min(getGenSamplerMaxLod(), this->lodMax));
     samplerState->setMinLod(minLodValue.getRawAccess());
     samplerState->setMaxLod(maxLodValue.getRawAccess());
+
+    appendSamplerStateParams(samplerState);
 
     auto &helper = rootDeviceEnvironment.getHelper<ProductHelper>();
     auto &hwInfo = *rootDeviceEnvironment.getHardwareInfo();

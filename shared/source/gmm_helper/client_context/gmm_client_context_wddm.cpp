@@ -27,9 +27,18 @@ uint64_t GmmClientContext::freeGpuVirtualAddress(FreeGpuVirtualAddressGmm *pFree
     if (gmmResource->IsResourceMappedCompressible()) {
         GMM_FREEGPUVIRTUALADDRESS gmmFreeAddress = {pFreeGpuVa->hAdapter, pFreeGpuVa->baseAddress, pFreeGpuVa->size, 1, &gmmResource};
         return clientContext->FreeGpuVirtualAddress(&gmmFreeAddress);
-    } else {
-        return 0;
     }
+    if (!pFreeGpuVa->explicitFreeRequired) {
+        return STATUS_SUCCESS;
+    }
+    D3DKMT_FREEGPUVIRTUALADDRESS freeGpuVirtualAddress = {pFreeGpuVa->hAdapter, pFreeGpuVa->baseAddress, pFreeGpuVa->size};
+    return pFreeGpuVa->gdi->freeGpuVirtualAddress(&freeGpuVirtualAddress);
+}
+uint64_t GmmClientContext::reserveGpuVirtualAddress(ReserveGpuVirtualAddressGmm *pReserveGpuVa) {
+    return pReserveGpuVa->gdi->reserveGpuVirtualAddress(pReserveGpuVa->reserveGpuVirtualAddressParams);
+}
+uint64_t GmmClientContext::freeReservedGpuVirtualAddress(FreeReservedGpuVirtualAddressGmm *pFreeReservedGpuVa) {
+    return pFreeReservedGpuVa->gdi->freeGpuVirtualAddress(pFreeReservedGpuVa->freeGpuVirtualAddressParams);
 }
 long GmmClientContext::deallocate2(DeallocateGmm *deallocateGmm) {
     GMM_DESTROYALLOCATION2 gmmDestroyAllocation2{};

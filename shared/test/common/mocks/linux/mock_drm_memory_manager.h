@@ -12,7 +12,7 @@
 #include "shared/source/os_interface/linux/drm_gem_close_worker.h"
 #include "shared/source/os_interface/linux/drm_memory_manager.h"
 #include "shared/source/os_interface/linux/sys_calls.h"
-#include "shared/test/common/mocks/linux/mock_drm_allocation.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/test_macros/mock_method_macros.h"
 
@@ -65,7 +65,6 @@ class TestedDrmMemoryManager : public MemoryManagerCreate<DrmMemoryManager> {
     using DrmMemoryManager::eraseSharedBufferObject;
     using DrmMemoryManager::getBOTypeFromPatIndex;
     using DrmMemoryManager::getDefaultDrmContextId;
-    using DrmMemoryManager::getDefaultOsContext;
     using DrmMemoryManager::getDrm;
     using DrmMemoryManager::getImportHandleFromReservedHandleData;
     using DrmMemoryManager::getLocalOnlyRequired;
@@ -123,13 +122,24 @@ class TestedDrmMemoryManager : public MemoryManagerCreate<DrmMemoryManager> {
         if (emitPinningRequestForBoContainerCallBase) {
             return BaseClass::emitPinningRequestForBoContainer(bo, boCount, rootDeviceIndex);
         }
-        return SubmissionStatus::success;
+        return emitPinningRequestForBoContainerResult;
     }
+    SubmissionStatus emitPinningRequestForBoContainerResult = SubmissionStatus::success;
     bool emitPinningRequestForBoContainerCallBase = true;
     mutable uint32_t emitPinningRequestForBoContainerCalled = 0u;
+    bool unbindBufferObjectFromDefaultOsContext(BufferObject *bo, uint32_t rootDeviceIndex) override {
+        unbindBufferObjectFromDefaultOsContextCalled++;
+        if (unbindBufferObjectFromDefaultOsContextCallBase) {
+            return BaseClass::unbindBufferObjectFromDefaultOsContext(bo, rootDeviceIndex);
+        }
+        return unbindBufferObjectFromDefaultOsContextResult;
+    }
+    bool unbindBufferObjectFromDefaultOsContextResult = true;
+    bool unbindBufferObjectFromDefaultOsContextCallBase = true;
+    uint32_t unbindBufferObjectFromDefaultOsContextCalled = 0u;
 
     DrmGemCloseWorker *getgemCloseWorker();
-    void forceLimitedRangeAllocator(uint64_t range);
+    void reinitGfxPartition(uint64_t gpuAddressSpace);
     void overrideGfxPartition(GfxPartition *newGfxPartition);
 
     BufferObject *findAndReferenceSharedBufferObject(int boHandle, uint32_t rootDeviceIndex) override;
@@ -188,12 +198,16 @@ class TestedDrmMemoryManager : public MemoryManagerCreate<DrmMemoryManager> {
 
     bool mockObtainReservedHandleData = false;
     int mockObtainReservedHandleDataResult = 0;
+    int obtainReservedHandleDataLastFd = -1;
+    uint32_t obtainReservedHandleDataLastBoHandle = 0;
 
-    int obtainReservedHandleData(int fd, uint32_t rootDeviceIndex, void *reservedHandleData) override {
+    int obtainReservedHandleData(int fd, uint32_t boHandle, uint32_t rootDeviceIndex, void *reservedHandleData) override {
+        obtainReservedHandleDataLastFd = fd;
+        obtainReservedHandleDataLastBoHandle = boHandle;
         if (mockObtainReservedHandleData) {
             return mockObtainReservedHandleDataResult;
         }
-        return DrmMemoryManager::obtainReservedHandleData(fd, rootDeviceIndex, reservedHandleData);
+        return DrmMemoryManager::obtainReservedHandleData(fd, boHandle, rootDeviceIndex, reservedHandleData);
     }
     uint64_t acquireGpuRange(size_t &size, uint32_t rootDeviceIndex, HeapIndex heapIndex) override {
         acquireGpuRangeCalledTimes++;
@@ -207,7 +221,6 @@ class TestedDrmMemoryManager : public MemoryManagerCreate<DrmMemoryManager> {
         acquireGpuRangeLastHeapIndex = heapIndex;
         return DrmMemoryManager::acquireGpuRangeWithCustomAlignment(size, rootDeviceIndex, heapIndex, alignment);
     }
-    ADDMETHOD(isLimitedRange, bool, true, false, (uint32_t rootDeviceIndex), (rootDeviceIndex));
     ADDMETHOD(isKmdMigrationAvailable, bool, true, false, (uint32_t rootDeviceIndex), (rootDeviceIndex));
 
     DeviceBitfield computeStorageInfoMemoryBanks(const AllocationProperties &properties, DeviceBitfield preferredBank, DeviceBitfield allBanks) override {

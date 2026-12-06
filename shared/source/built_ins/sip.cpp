@@ -33,12 +33,11 @@ namespace NEO {
 
 SipClassType SipKernel::classType = SipClassType::init;
 
-std::vector<char> readFile(const std::string &fileName, size_t &retSize) {
+std::vector<char> readFile(const std::string &fileName) {
     std::vector<char> retBuf;
     FILE *fileDescriptor = nullptr;
     long int size = 0;
     size_t bytesRead = 0u;
-    retSize = 0;
 
     fileDescriptor = IoFunctions::fopenPtr(fileName.c_str(), "rb");
     if (fileDescriptor == NULL) {
@@ -57,8 +56,6 @@ std::vector<char> readFile(const std::string &fileName, size_t &retSize) {
 
     if (static_cast<long int>(bytesRead) != size || bytesRead == 0u) {
         retBuf.clear();
-    } else {
-        retSize = bytesRead;
     }
 
     return retBuf;
@@ -155,18 +152,26 @@ bool SipKernel::initBuiltinsSipKernel(SipKernelType type, Device &device, OsCont
     return true;
 }
 
+size_t SipKernel::updateRequiredPreemptionSurfaceSize(Device &device) const {
+    auto preemptionSurfaceSize = this->getStateSaveAreaSize(&device);
+    if (preemptionSurfaceSize != 0) {
+        device.getRootDeviceEnvironmentRef().getMutableHardwareInfo()->capabilityTable.requiredPreemptionSurfaceSize = preemptionSurfaceSize;
+    }
+    return preemptionSurfaceSize;
+}
+
 bool SipKernel::initRawBinaryFromFileKernel(SipKernelType type, Device &device, const std::string &fileName) {
-    uint32_t sipIndex = static_cast<uint32_t>(type);
     uint32_t rootDeviceIndex = device.getRootDeviceIndex();
 
-    auto &rootDeviceEnvironment = device.getRootDeviceEnvironment();
+    auto &rootDeviceEnvironment = device.getRootDeviceEnvironmentRef();
+    auto &sipKernel = rootDeviceEnvironment.sipKernels[static_cast<uint32_t>(type)];
 
-    if (rootDeviceEnvironment.sipKernels[sipIndex].get() != nullptr) {
+    if (sipKernel != nullptr) {
         return true;
     }
 
-    size_t bytesRead = 0u;
-    auto fileData = readFile(fileName, bytesRead);
+    auto fileData = readFile(fileName);
+    const size_t bytesRead = fileData.size();
 
     if (bytesRead) {
         void *alignedBuffer = alignedMalloc(bytesRead, MemoryConstants::pageSize);
@@ -190,42 +195,43 @@ bool SipKernel::initRawBinaryFromFileKernel(SipKernelType type, Device &device, 
 
         alignedFree(alignedBuffer);
 
-        std::vector<char> stateSaveAreaHeader = readStateSaveAreaHeaderFromFile(addSuffixBeforeExtension(fileName, "_header"));
+        std::vector<char> stateSaveAreaHeader = readFile(addSuffixBeforeExtension(fileName, "_header"));
 
-        device.getExecutionEnvironment()->rootDeviceEnvironments[rootDeviceIndex]->sipKernels[sipIndex] =
-            std::make_unique<SipKernel>(type, sipAllocation, std::move(stateSaveAreaHeader));
+        sipKernel = std::make_unique<SipKernel>(type, sipAllocation, std::move(stateSaveAreaHeader));
+
+        if (type == SipKernelType::csr) {
+            sipKernel->updateRequiredPreemptionSurfaceSize(device);
+        }
         return true;
     }
     return false;
 }
 
-std::vector<char> SipKernel::readStateSaveAreaHeaderFromFile(const std::string &fileName) {
-    std::vector<char> data;
-    size_t bytesRead = 0u;
-    data = readFile(fileName, bytesRead);
-    return data;
-}
-
 bool SipKernel::initSipKernelFromExternalLib(SipKernelType type, Device &device) {
-    uint32_t sipIndex = static_cast<uint32_t>(type);
-    uint32_t rootDeviceIndex = device.getRootDeviceIndex();
-    auto sipKenel = device.getExecutionEnvironment()->rootDeviceEnvironments[rootDeviceIndex]->sipKernels[sipIndex].get();
-    if (sipKenel != nullptr) {
+    auto &rootDeviceEnvironment = device.getRootDeviceEnvironmentRef();
+    auto &sipKernel = rootDeviceEnvironment.sipKernels[static_cast<uint32_t>(type)];
+    if (sipKernel != nullptr) {
         return true;
     }
 
     std::vector<char> sipBinary;
     std::vector<char> stateSaveAreaHeader;
-    auto &rootDeviceEnvironment = device.getRootDeviceEnvironment();
 
     SipExternalLib *sipLib = device.getSipExternalLibInterface();
-    UNRECOVERABLE_IF(!sipLib);
+    if (sipLib == nullptr) {
+        PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "SIP external library is required but not available.\n");
+        return false;
+    }
     auto ret = sipLib->getSipKernelBinary(device, type, sipBinary, stateSaveAreaHeader);
     if (ret != 0) {
         return false;
     }
-    if (sipBinary.empty()) {
-        UNRECOVERABLE_IF(true);
+    UNRECOVERABLE_IF(sipBinary.empty());
+    if (const auto &binaryFileName = debugManager.flags.LoadBinarySipFromFile.getRef(); binaryFileName != "unk") {
+        sipBinary = readFile(binaryFileName);
+        if (sipBinary.empty()) {
+            return false;
+        }
     }
     if (!sipLib->createRegisterDescriptorMap()) {
         PRINT_DEBUGGER_ERROR_LOG("SIP external library failed to create register descriptor map\n", "");
@@ -245,11 +251,10 @@ bool SipKernel::initSipKernelFromExternalLib(SipKernelType type, Device &device)
                                                      device, sipAllocation, 0, sipBinary.data(),
                                                      sipBinary.size());
 
-    device.getExecutionEnvironment()->rootDeviceEnvironments[rootDeviceIndex]->sipKernels[sipIndex] =
-        std::make_unique<SipKernel>(type, sipAllocation, std::move(stateSaveAreaHeader), std::move(sipBinary));
+    sipKernel = std::make_unique<SipKernel>(type, sipAllocation, std::move(stateSaveAreaHeader), std::move(sipBinary));
 
     if (type == SipKernelType::csr) {
-        rootDeviceEnvironment.getMutableHardwareInfo()->capabilityTable.requiredPreemptionSurfaceSize = device.getBuiltIns()->getSipKernel(type, device).getStateSaveAreaSize(&device);
+        UNRECOVERABLE_IF(sipKernel->updateRequiredPreemptionSurfaceSize(device) == 0);
     }
     return true;
 }
@@ -259,11 +264,11 @@ bool SipKernel::isExternalLibRequired(const GfxCoreHelper &gfxCoreHelper) {
 }
 
 SipClassType SipKernel::selectSipClassType(const GfxCoreHelper &gfxCoreHelper) {
-    if (debugManager.flags.LoadBinarySipFromFile.get() != "unk") {
-        return SipClassType::rawBinaryFromFile;
-    }
     if (isExternalLibRequired(gfxCoreHelper)) {
         return SipClassType::externalLib;
+    }
+    if (debugManager.flags.LoadBinarySipFromFile.getRef() != "unk") {
+        return SipClassType::rawBinaryFromFile;
     }
     return SipClassType::builtins;
 }
@@ -273,7 +278,7 @@ bool SipKernel::initSipKernelImpl(SipKernelType type, Device &device, OsContext 
 
     switch (SipKernel::classType) {
     case SipClassType::rawBinaryFromFile:
-        return SipKernel::initRawBinaryFromFileKernel(type, device, debugManager.flags.LoadBinarySipFromFile.get());
+        return SipKernel::initRawBinaryFromFileKernel(type, device, debugManager.flags.LoadBinarySipFromFile.getRef());
     case SipClassType::externalLib:
         return SipKernel::initSipKernelFromExternalLib(type, device);
     default:

@@ -33,14 +33,14 @@ const std::string xeCardBurstLimitNode("power1_cap");
 const std::string xeCardBurstLimitIntervalNode("power1_cap_interval");
 const std::string xeCardSustainedLimitNode("power1_max");
 const std::string xeCardSustainedLimitIntervalNode("power1_max_interval");
-const std::string xeCardDefaultLimitNode("power1_rated_max");
+const std::string xeCardDefaultLimitNode("power1_cap_max");
 const std::string xeCardCriticalLimitNode("power1_crit");
 const std::string xePackageEnergyCounterNode("energy2_input");
 const std::string xePackageBurstLimitNode("power2_cap");
 const std::string xePackageBurstLimitIntervalNode("power2_cap_interval");
 const std::string xePackageSustainedLimitNode("power2_max");
 const std::string xePackageSustainedLimitIntervalNode("power2_max_interval");
-const std::string xePackageDefaultLimitNode("power2_rated_max");
+const std::string xePackageDefaultLimitNode("power2_cap_max");
 const std::string xePackageCriticalLimitNode("power2_crit");
 const std::string xeTelem1TelemFileName("/sys/class/intel_pmt/telem1/telem");
 const std::string xeTelem2TelemFileName("/sys/class/intel_pmt/telem2/telem");
@@ -88,6 +88,7 @@ struct MockXePowerFsAccess : public L0::Sysman::FsAccessInterface {
     bool isPackageCriticalPowerLimitFilePresent = true;
     bool isTelemetryDataFilePresent = true;
 
+    ze_result_t energyCounterReadResult = ZE_RESULT_SUCCESS;
     ze_result_t defaultReadResult = ZE_RESULT_SUCCESS;
     ze_result_t sustainedReadResult = ZE_RESULT_SUCCESS;
     ze_result_t sustainedIntervalReadResult = ZE_RESULT_SUCCESS;
@@ -136,6 +137,9 @@ struct MockXePowerFsAccess : public L0::Sysman::FsAccessInterface {
     ze_result_t read(const std::string file, uint64_t &val) override {
         ze_result_t result = ZE_RESULT_SUCCESS;
         if ((file.compare(xeHwmonDir + "/" + xeCardEnergyCounterNode) == 0 || file.compare(xeHwmonDir + "/" + xePackageEnergyCounterNode) == 0)) {
+            if (energyCounterReadResult != ZE_RESULT_SUCCESS) {
+                return energyCounterReadResult;
+            }
             val = xeMockEnergyCounter;
         } else if ((file.compare(xeHwmonDir + "/" + xeCardDefaultLimitNode) == 0 || file.compare(xeHwmonDir + "/" + xePackageDefaultLimitNode) == 0) && defaultReadResult == ZE_RESULT_SUCCESS) {
             val = xeMockDefaultPowerLimitVal;

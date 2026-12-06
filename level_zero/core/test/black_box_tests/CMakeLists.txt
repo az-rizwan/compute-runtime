@@ -57,8 +57,6 @@ set(TEST_TARGETS
     zello_fill
     zello_function_pointers_cl
     zello_global_bindless_kernel
-    zello_graph
-    zello_graph_gemm_submit
     zello_overcommit
     zello_visit
     zello_host_function
@@ -81,6 +79,7 @@ set(TEST_TARGETS
     zello_stress_commandlist
     zello_timestamp
     zello_usablemem_properties
+    zello_vmm_remap
     zello_world_global_work_offset
     zello_world_gpu
     zello_world_jitc_ocloc

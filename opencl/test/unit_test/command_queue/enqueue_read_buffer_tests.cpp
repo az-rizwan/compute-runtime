@@ -16,6 +16,7 @@
 #include "shared/test/common/utilities/base_object_utils.h"
 
 #include "opencl/source/built_ins/builtins_dispatch_builder.h"
+#include "opencl/source/command_queue/csr_selection_args.h"
 #include "opencl/source/helpers/dispatch_info.h"
 #include "opencl/test/unit_test/command_queue/enqueue_fixture.h"
 #include "opencl/test/unit_test/command_queue/enqueue_read_buffer_fixture.h"
@@ -63,6 +64,9 @@ HWTEST_F(EnqueueReadBufferTypeTest, GivenNullUserPointerWhenReadingBufferThenInv
 
 HWTEST2_F(EnqueueReadBufferTypeTest, WhenReadingBufferThenGpgpuWalkerIsProgrammedCorrectly, IsGen12LP) {
     typedef typename FamilyType::GPGPU_WALKER GPGPU_WALKER;
+    auto mockCmdQ = std::make_unique<MockCommandQueueHw<FamilyType>>(context, pClDevice, nullptr);
+    VariableBackup<CommandQueue *> cmdQBackup(&pCmdQ, mockCmdQ.get());
+    mockCmdQ->storeMultiDispatchInfo = true;
 
     srcBuffer->forceDisallowCPUCopy = true;
     enqueueReadBuffer<FamilyType>();
@@ -76,7 +80,8 @@ HWTEST2_F(EnqueueReadBufferTypeTest, WhenReadingBufferThenGpgpuWalkerIsProgramme
     EXPECT_NE(0u, cmd->getThreadGroupIdZDimension());
     EXPECT_NE(0u, cmd->getRightExecutionMask());
     EXPECT_NE(0u, cmd->getBottomExecutionMask());
-    EXPECT_EQ(GPGPU_WALKER::SIMD_SIZE_SIMD32, cmd->getSimdSize());
+    auto kernel = mockCmdQ->storedMultiDispatchInfo.begin()->getKernel();
+    EXPECT_EQ(getSimdConfig<GPGPU_WALKER>(kernel->getKernelInfo().getMaxSimdSize()), cmd->getSimdSize());
     EXPECT_NE(0u, cmd->getIndirectDataLength());
     EXPECT_FALSE(cmd->getIndirectParameterEnable());
 
@@ -288,7 +293,7 @@ HWTEST2_F(EnqueueReadBufferTypeTest, WhenReadingBufferThenPipelineSelectIsProgra
 HWTEST2_F(EnqueueReadBufferTypeTest, WhenReadingBufferThenMediaVfeStateIsCorrect, IsGen12LP) {
     srcBuffer->forceDisallowCPUCopy = true;
     enqueueReadBuffer<FamilyType>();
-    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState);
+    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState, pDevice->getUltCommandStreamReceiver<FamilyType>().requiredScratchSlot0Size);
 }
 
 HWTEST2_F(EnqueueReadBufferTypeTest, GivenBlockingWhenReadingBufferThenPipeControlAfterWalkerWithDcFlushSetIsAdded, IsGen12LP) {
@@ -887,6 +892,22 @@ HWTEST_F(ReadBufferStagingBufferTest, whenEnqueueStagingReadBufferCalledThenRetu
     EXPECT_EQ(1ul, mockCommandQueueHw.enqueueReadBufferCounter);
     auto &csr = device->getUltCommandStreamReceiver<FamilyType>();
     EXPECT_EQ(0u, csr.createAllocationForHostSurfaceCalled);
+}
+
+HWTEST_F(ReadBufferStagingBufferTest, givenLowThrottleQueueWhenEnqueueStagingReadBufferThenKmdNotifyFallbackWaitUsesQueueThrottle) {
+    MockCommandQueueHw<FamilyType> mockCommandQueueHw(context.get(), device, &props);
+    mockCommandQueueHw.throttle = QueueThrottle::LOW;
+    size_t size = buffer.getSize();
+    CsrSelectionArgs csrSelectionArgs{CL_COMMAND_READ_BUFFER, static_cast<Buffer *>(&buffer), static_cast<Buffer *>(nullptr), device->getRootDeviceIndex(), &size};
+    auto ultCsr = static_cast<UltCommandStreamReceiver<FamilyType> *>(&mockCommandQueueHw.selectCsrForBuiltinOperation(csrSelectionArgs));
+    ultCsr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+
+    auto res = mockCommandQueueHw.enqueueStagingBufferTransfer(CL_COMMAND_READ_BUFFER, &buffer, false, 0, size, ptr, nullptr);
+
+    EXPECT_EQ(CL_SUCCESS, res);
+    EXPECT_FALSE(ultCsr->waitForTaskCountCalled);
+    ASSERT_FALSE(ultCsr->waitForTaskCountWithKmdNotifyInputParams.empty());
+    EXPECT_EQ(QueueThrottle::LOW, ultCsr->waitForTaskCountWithKmdNotifyInputParams[0].throttle);
 }
 
 HWTEST_F(ReadBufferStagingBufferTest, whenHostPtrRegisteredThenDontUseStagingUntilEventCompleted) {

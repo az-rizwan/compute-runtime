@@ -13,10 +13,8 @@
 #include "shared/source/helpers/in_order_cmd_helpers.h"
 #include "shared/source/helpers/pipe_control_args.h"
 #include "shared/source/memory_manager/allocation_properties.h"
-#include "shared/source/os_interface/product_helper_hw.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
-#include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_direct_submission_hw.h"
@@ -29,6 +27,8 @@
 #include "shared/test/unit_test/mocks/mock_dispatch_kernel_encoder_interface.h"
 
 #include "implicit_args.h"
+
+#include <bit>
 
 using namespace NEO;
 
@@ -274,7 +274,7 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, givenDebugFlagSetWhenLSCSamplerBa
         EncodeComputeMode<FamilyType>::programComputeModeCommand(linearStream, streamProperties.stateComputeMode, rootDeviceEnvironment);
 
         auto &stateComputeModeCmd = *reinterpret_cast<STATE_COMPUTE_MODE *>(linearStream.getCpuBase());
-        EXPECT_EQ(LSC_SAMPLER_BACKING_THRESHOLD::LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_0, stateComputeModeCmd.getLscSamplerBackingThreshold());
+        EXPECT_EQ(static_cast<LSC_SAMPLER_BACKING_THRESHOLD>(0), stateComputeModeCmd.getLscSamplerBackingThreshold());
     }
 
     {
@@ -334,7 +334,9 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, givenDebugFlagWhenProgrammingStat
     }
 }
 
-HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, whenAdjustSamplerStateBorderColorIsCalledThenBorderColorInSamplerStateIsCorrect, IsAtLeastXe3pCore) {
+using IsAtLeastXe3pCoreWithSamplerBorderColorState = MatchAll<IsAtLeastXe3pCore, HasSamplerBorderColorState>;
+
+HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, whenAdjustSamplerStateBorderColorIsCalledThenBorderColorInSamplerStateIsCorrect, IsAtLeastXe3pCoreWithSamplerBorderColorState) {
 
     using SAMPLER_STATE = typename FamilyType::SAMPLER_STATE;
     using SAMPLER_BORDER_COLOR_STATE = typename FamilyType::SAMPLER_BORDER_COLOR_STATE;
@@ -342,33 +344,33 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, whenAdjustSamplerStateBorderColor
     {
         SAMPLER_STATE samplerState{};
         SAMPLER_BORDER_COLOR_STATE borderColorState{};
-        borderColorState.setBorderColorRed(0.0f);
-        borderColorState.setBorderColorGreen(0.0f);
-        borderColorState.setBorderColorBlue(0.0f);
-        borderColorState.setBorderColorAlpha(1.0f);
+        borderColorState.setBorderColorRed(std::bit_cast<decltype(borderColorState.getBorderColorRed())>(0.0f));
+        borderColorState.setBorderColorGreen(std::bit_cast<decltype(borderColorState.getBorderColorGreen())>(0.0f));
+        borderColorState.setBorderColorBlue(std::bit_cast<decltype(borderColorState.getBorderColorBlue())>(0.0f));
+        borderColorState.setBorderColorAlpha(std::bit_cast<decltype(borderColorState.getBorderColorAlpha())>(1.0f));
 
-        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(samplerState, borderColorState);
+        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(&samplerState, &borderColorState);
 
-        EXPECT_EQ(0.0f, samplerState.getBorderColorRed());
-        EXPECT_EQ(0.0f, samplerState.getBorderColorGreen());
-        EXPECT_EQ(0.0f, samplerState.getBorderColorBlue());
-        EXPECT_EQ(1.0f, samplerState.getBorderColorAlpha());
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorRed()));
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorGreen()));
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorBlue()));
+        EXPECT_EQ(1.0f, std::bit_cast<float>(samplerState.getBorderColorAlpha()));
     }
 
     {
         SAMPLER_STATE samplerState{};
         SAMPLER_BORDER_COLOR_STATE borderColorState{};
-        borderColorState.setBorderColorRed(0.0f);
-        borderColorState.setBorderColorGreen(0.0f);
-        borderColorState.setBorderColorBlue(0.0f);
-        borderColorState.setBorderColorAlpha(0.0f);
+        borderColorState.setBorderColorRed(std::bit_cast<decltype(borderColorState.getBorderColorRed())>(0.0f));
+        borderColorState.setBorderColorGreen(std::bit_cast<decltype(borderColorState.getBorderColorGreen())>(0.0f));
+        borderColorState.setBorderColorBlue(std::bit_cast<decltype(borderColorState.getBorderColorBlue())>(0.0f));
+        borderColorState.setBorderColorAlpha(std::bit_cast<decltype(borderColorState.getBorderColorAlpha())>(0.0f));
 
-        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(samplerState, borderColorState);
+        EncodeStates<FamilyType>::adjustSamplerStateBorderColor(&samplerState, &borderColorState);
 
-        EXPECT_EQ(0.0f, samplerState.getBorderColorRed());
-        EXPECT_EQ(0.0f, samplerState.getBorderColorGreen());
-        EXPECT_EQ(0.0f, samplerState.getBorderColorBlue());
-        EXPECT_EQ(0.0f, samplerState.getBorderColorAlpha());
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorRed()));
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorGreen()));
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorBlue()));
+        EXPECT_EQ(0.0f, std::bit_cast<float>(samplerState.getBorderColorAlpha()));
     }
 }
 
@@ -537,6 +539,41 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, GivenComputeWalker2WithVariousAto
     }
 }
 
+HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, GivenDuplicatedHostStorageWithHostCounterSlotsWhenCallingSetupPostSyncForInOrderExecThenHostCounterOfSelectedSlotIsWritten, IsAtLeastXe3pCore) {
+    using WalkerType = typename FamilyType::DefaultWalkerType;
+
+    uint32_t dims[] = {2, 1, 1};
+    std::unique_ptr<MockDispatchKernelEncoder> dispatchInterface(new MockDispatchKernelEncoder());
+
+    EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, false);
+
+    MockTagAllocator<DeviceAllocNodeType<true>> deviceTagAllocator(0, pDevice->getMemoryManager());
+    MockTagAllocator<DeviceAllocNodeType<true>> hostTagAllocator(0, pDevice->getMemoryManager());
+
+    InOrderExecInfo inOrderExecInfo(deviceTagAllocator.getTag(), hostTagAllocator.getTag(), *pDevice, 1, true);
+    inOrderExecInfo.addHostCounterSlot(1, hostTagAllocator.getTag());
+    inOrderExecInfo.addHostCounterSlot(2, hostTagAllocator.getTag());
+
+    auto &postSyncArgs = dispatchArgs.postSyncArgs;
+    postSyncArgs.inOrderExecInfo = &inOrderExecInfo;
+    postSyncArgs.inOrderCounterValue = 3;
+
+    for (uint32_t hostCounterSlot = 0; hostCounterSlot < InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+        WalkerType walkerCmd = FamilyType::template getInitGpuWalker<WalkerType>();
+        postSyncArgs.inOrderHostCounterSlot = hostCounterSlot;
+
+        EncodePostSync<FamilyType>::template setupPostSyncForInOrderExec<WalkerType>(walkerCmd, postSyncArgs);
+
+        auto &postSyncData = walkerCmd.getPostSync();
+        EXPECT_EQ(inOrderExecInfo.getBaseDeviceAddress(), postSyncData.getDestinationAddress());
+
+        auto &postSyncData1 = walkerCmd.getPostSyncOpn1();
+        EXPECT_EQ(FamilyType::POSTSYNC_DATA_2::OPERATION_WRITE_IMMEDIATE_DATA, postSyncData1.getOperation());
+        EXPECT_EQ(inOrderExecInfo.getBaseHostGpuAddress(hostCounterSlot), postSyncData1.getDestinationAddress());
+        EXPECT_EQ(3u, postSyncData1.getImmediateData());
+    }
+}
+
 HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, GivenComputeWalker2AndDefaultArgsWhencallingAdjustTimestampPacketThenCorrectValuesAreSet, IsAtLeastXe3pCore) {
     using WalkerType = typename FamilyType::DefaultWalkerType;
 
@@ -650,18 +687,6 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, givenIndirectDataWhenEncodeComput
     auto indirectDataPointerProgrammed = inlineData[0];
 
     EXPECT_EQ(expectedAddress, indirectDataPointerProgrammed);
-}
-
-HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, givenForceL1P5CacheForRenderSurfaceFlagWhenSetL1P5CacheIsCalledThenApplyL1P5Appropriately, IsAtLeastXe3pCore) {
-    using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
-    DebugManagerStateRestore restore;
-
-    RENDER_SURFACE_STATE surfaceState = FamilyType::cmdInitRenderSurfaceState;
-    for (auto forceL1P5CacheForRenderSurface : {false, true}) {
-        debugManager.flags.ForceL1P5CacheForRenderSurface.set(forceL1P5CacheForRenderSurface);
-        EncodeSurfaceState<FamilyType>::setAdditionalCacheSettings(&surfaceState);
-        EXPECT_EQ(!forceL1P5CacheForRenderSurface, surfaceState.getDisableL1P5());
-    }
 }
 
 using CommandEncoderTestXe3pAndLater = ::testing::Test;
@@ -930,7 +955,6 @@ HWTEST2_F(CommandEncoderTestXe3pAndLater, GivenMiSemaphoreWait64WhenProgrammingW
     EXPECT_EQ(MI_SEMAPHORE_WAIT_64::COMPARE_OPERATION::COMPARE_OPERATION_SAD_NOT_EQUAL_SDD, miSemaphore64->getCompareOperation());
     EXPECT_EQ(4u, miSemaphore64->getSemaphoreDataDword());
     EXPECT_EQ(0x123400u, miSemaphore64->getSemaphoreGraphicsAddress());
-    EXPECT_EQ(MI_SEMAPHORE_WAIT_64::WAIT_MODE::WAIT_MODE_POLLING_MODE, miSemaphore64->getWaitMode());
 
     memset(buffer, 0, sizeof(buffer));
     EXPECT_ANY_THROW(EncodeSemaphore<FamilyType>::programMiSemaphoreWait(miSemaphore,
@@ -1159,7 +1183,6 @@ HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenDrainAllQueuesEnab
         &PipeControlArgs::stateCacheInvalidationEnable,
         &PipeControlArgs::textureCacheInvalidationEnable,
         &PipeControlArgs::constantCacheInvalidationEnable,
-        &PipeControlArgs::tlbInvalidation,
     };
 
     for (auto flag : invalidationFlags) {
@@ -1211,7 +1234,7 @@ HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenDrainAllQueuesOnCa
     debugManager.flags.DrainAllQueuesOnCacheInvalidation.set(0);
 
     PipeControlArgs args{};
-    args.tlbInvalidation = true;
+    args.stateCacheInvalidationEnable = true;
     MemorySynchronizationCommands<FamilyType>::addSingleBarrier(linearStream, args);
     EXPECT_EQ(QueueDrainMode::drainOnlyCurrentQueue, pc->getQueueDrainMode());
     linearStream.replaceBuffer(buffer, sizeof(buffer));
@@ -1240,7 +1263,7 @@ HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenDrainAllQueuesOnCa
     debugManager.flags.DrainAllQueuesOnCacheInvalidation.set(1);
 
     PipeControlArgs args{};
-    args.tlbInvalidation = true;
+    args.stateCacheInvalidationEnable = true;
     MemorySynchronizationCommands<FamilyType>::addSingleBarrier(linearStream, args);
     EXPECT_EQ(QueueDrainMode::drainAllQueues, pc->getQueueDrainMode());
     linearStream.replaceBuffer(buffer, sizeof(buffer));
@@ -1261,6 +1284,25 @@ HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenNonTriggeringCache
     args.vfCacheInvalidationEnable = true;
     MemorySynchronizationCommands<FamilyType>::addSingleBarrier(linearStream, args);
     EXPECT_EQ(QueueDrainMode::drainOnlyCurrentQueue, pc->getQueueDrainMode());
+}
+
+HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenTlbInvalidationWhenSingleBarrierIsProgrammedThenOnlyCurrentQueueIsDrainedByDefaultAndAllQueuesAreDrainedWithDebugKey, IsAtLeastXe3pCore) {
+    using PIPE_CONTROL = typename FamilyType::PIPE_CONTROL;
+    uint32_t buffer[2 * sizeof(PIPE_CONTROL)] = {};
+    LinearStream linearStream(buffer, sizeof(buffer));
+    auto pc = reinterpret_cast<PIPE_CONTROL *>(buffer);
+
+    PipeControlArgs args{};
+    args.tlbInvalidation = true;
+    MemorySynchronizationCommands<FamilyType>::addSingleBarrier(linearStream, args);
+    EXPECT_EQ(QueueDrainMode::drainOnlyCurrentQueue, pc->getQueueDrainMode());
+    linearStream.replaceBuffer(buffer, sizeof(buffer));
+
+    DebugManagerStateRestore restore;
+    debugManager.flags.DrainAllQueuesOnTlbInvalidation.set(1);
+
+    MemorySynchronizationCommands<FamilyType>::addSingleBarrier(linearStream, args);
+    EXPECT_EQ(QueueDrainMode::drainAllQueues, pc->getQueueDrainMode());
 }
 
 HWTEST2_F(MemorySynchronizationCommandsTestXe3pAndLater, givenStateCacheFlushWhenProgrammedThenAllQueuesAreDrainedByDefaultAndDebugKeysControlDrainScope, IsAtLeastXe3pCore) {
@@ -1338,31 +1380,6 @@ HWTEST2_F(CommandEncodeStatesTestXe3pAndLater, givenThreadGroupPreemptionAndHost
     auto walkerCmd = reinterpret_cast<WalkerType *>(dispatchArgs.outWalkerPtr);
     ASSERT_NE(nullptr, walkerCmd);
     EXPECT_FALSE(walkerCmd->getInterfaceDescriptor().getThreadPreemption());
-}
-
-HWTEST2_F(CommandEncoderTestXe3pAndLater, givenProductHelperWithInvalidGrfNumbersWhenProgrammingIddThenErrorIsThrown, IsAtLeastXe3pCore) {
-    struct ProductHelperWithInvalidGrfNumbers : public NEO::ProductHelperHw<IGFX_UNKNOWN> {
-        const SupportedNumGrfs getSupportedNumGrfs(const NEO::ReleaseHelper &releaseHelper) const override {
-            return invalidGrfs;
-        }
-        SupportedNumGrfs invalidGrfs = {127u, 255u};
-    };
-
-    using INTERFACE_DESCRIPTOR_DATA_2 = typename FamilyType::INTERFACE_DESCRIPTOR_DATA_2;
-
-    MockExecutionEnvironment mockExecutionEnvironment{};
-    RAIIProductHelperFactory<ProductHelperWithInvalidGrfNumbers> productHelperBackup{*mockExecutionEnvironment.rootDeviceEnvironments[0]};
-    const auto &rootDeviceEnvironment = *mockExecutionEnvironment.rootDeviceEnvironments[0].get();
-
-    INTERFACE_DESCRIPTOR_DATA_2 idd = FamilyType::cmdInitInterfaceDescriptorData2;
-    size_t emptyValue = 0;
-
-    std::vector<uint32_t> supportedNumGrfs = {128, 256};
-
-    for (auto &numGrf : supportedNumGrfs) {
-        EXPECT_THROW(EncodeDispatchKernel<FamilyType>::setGrfInfo(&idd, numGrf, emptyValue, emptyValue, rootDeviceEnvironment),
-                     std::exception);
-    }
 }
 
 HWTEST2_F(CommandEncoderTestXe3pAndLater, given57bitVaForDestinationAddressWhenProgrammingMiFlushDwThenVerifyAll57bitsAreUsed, IsAtLeastXe3pCore) {

@@ -22,7 +22,6 @@
 #include "shared/source/host_function/host_function.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/memory_manager/prefetch_manager.h"
-#include "shared/source/os_interface/os_interface.h"
 #include "shared/source/unified_memory/unified_memory.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 #include "shared/source/utilities/software_tags.h"
@@ -33,7 +32,7 @@
 #include "level_zero/core/source/cmdlist/command_to_patch.h"
 #include "level_zero/core/source/device/bcs_split_params.h"
 #include "level_zero/core/source/helpers/api_handle_helper.h"
-#include "level_zero/core/source/semaphore/external_semaphore_imp.h"
+#include "level_zero/core/source/semaphore/external_semaphore_operation_data.h"
 #include "level_zero/include/level_zero/driver_experimental/zex_cmdlist.h"
 #include "level_zero/include/level_zero/driver_experimental/zex_visit.h"
 #include "level_zero/include/level_zero/ze_intel_gpu.h"
@@ -42,6 +41,7 @@
 
 #include "copy_offload_mode.h"
 
+#include <array>
 #include <list>
 #include <map>
 #include <mutex>
@@ -64,6 +64,7 @@ class CommandStreamReceiver;
 class GraphicsAllocation;
 class PerformanceCounters;
 struct HostFunction;
+struct ArgDescriptor;
 enum class TransferDirection;
 } // namespace NEO
 
@@ -350,6 +351,8 @@ struct CommandList : _ze_command_list_handle_t {
     }
 
     static ze_result_t setKernelState(Kernel *kernel, const ze_group_size_t groupSizes, void **arguments);
+    static ze_result_t setKernelStateArgument(const NEO::ArgDescriptor &argDescriptor, void *argument, size_t argSize, const void *argValue);
+    static bool isKernelStateArgumentSizeValid(const NEO::ArgDescriptor &argDescriptor, size_t argSize);
     static ze_result_t cloneAppendKernelExtensions(const ze_base_desc_t *desc, void *&outPnext);
     static void freeClonedAppendKernelExtensions(void *pNext);
     static ze_result_t cloneAppendMemoryCopyExtensions(const ze_base_desc_t *desc, void *&outPnext);
@@ -385,6 +388,14 @@ struct CommandList : _ze_command_list_handle_t {
         usedScratchController = scratchController;
     }
 
+    uint64_t getPatchedScratchAddress() const {
+        return patchedScratchAddress;
+    }
+
+    void setPatchedScratchAddress(uint64_t scratchAddress) {
+        patchedScratchAddress = scratchAddress;
+    }
+
     uint32_t getCommandListSLMEnable() const {
         return commandListSLMEnabled;
     }
@@ -413,7 +424,8 @@ struct CommandList : _ze_command_list_handle_t {
     void removeDeallocationContainerData();
     void removeHostPtrAllocations();
     void removeMemoryPrefetchAllocations();
-    void storeFillPatternResourcesForReuse();
+    void storeAppendResourcesForReuse();
+    NEO::GraphicsAllocation *reserveQueryKernelTimestampsData(size_t size, size_t &offsetInAllocation);
     void eraseDeallocationContainerEntry(NEO::GraphicsAllocation *allocation);
     void eraseResidencyContainerEntry(NEO::GraphicsAllocation *allocation);
     bool isCopyOnly(bool copyOffloadOperation) const {
@@ -531,6 +543,7 @@ struct CommandList : _ze_command_list_handle_t {
 
     NEO::CommandStreamReceiver *getCsr(bool copyOffload) const;
     NEO::CommandStreamReceiver *getCsr(bool copyOffload, ze_result_t &returnValue);
+    TaskCountType getTaskCount(bool copyOffload) const;
 
     ze_result_t ensureImmediateResourcesInitialized() {
         if (!isImmediateType() || (this->cmdQImmediate != nullptr) || (this->immediateResourcesInitializationResult != ZE_RESULT_SUCCESS)) {
@@ -602,7 +615,7 @@ struct CommandList : _ze_command_list_handle_t {
     bool isClosed() const {
         return closedCmdList;
     }
-    ze_result_t obtainLaunchParamsFromExtensions(const ze_base_desc_t *desc, CmdListKernelLaunchParams &launchParams, ze_kernel_handle_t kernelHandle) const;
+    ze_result_t obtainLaunchParamsFromExtensions(const ze_base_desc_t *desc, CmdListKernelLaunchParams &launchParams) const;
     ze_result_t obtainMemoryCopyParamsFromExtensions(const ze_base_desc_t *desc, CmdListMemoryCopyParams &memoryCopyParams, bool writesOnly) const;
     ze_result_t obtainCustomOperationParamsFromExtensions(const ze_base_desc_t *desc, CmdListCustomOperationParams &customOperationParams) const;
     static ze_result_t obtainWaitEventParamsFromExtensions(const ze_base_desc_t *desc, CmdListWaitEventParameters &waitEventParams);
@@ -634,7 +647,12 @@ struct CommandList : _ze_command_list_handle_t {
 
     template <CaptureApi api, typename... TArgs>
     ze_result_t capture(TArgs... apiArgs) {
-        return L0::captureCommand<api>(*this, this->graphCapture, this->flatCapture.get(), apiArgs...);
+        auto ret = L0::captureCommand<api>(*this, this->graphCapture, this->flatCapture.get(), apiArgs...);
+        if (ret == ZE_RESULT_ERROR_NOT_AVAILABLE) {
+            // not captured, so the command is appended to this command list
+            this->commandContainer.incrementNumAppendedCommands();
+        }
+        return ret;
     }
 
     inline bool getIsWalkerWithProfilingEnqueued() {
@@ -678,7 +696,8 @@ struct CommandList : _ze_command_list_handle_t {
     }
     bool isDualStreamCopyOffloadOperation(bool offloadOperation) const { return (getCopyOffloadModeForOperation(offloadOperation) == CopyOffloadModes::dualStream); }
     bool isRegularDualStreamCopyOffloadOperation(bool offloadOperation) const { return !isImmediateType() && isDualStreamCopyOffloadOperation(offloadOperation); }
-    CommandList *getCopyOffloadSubCmdList() const { return copyOffloadStreamUsed ? copyOffloadSubCmdList : nullptr; }
+    CommandList *getCopyOffloadSubCmdList(size_t queueIndex) const { return copyOffloadStreamUsed[queueIndex] ? copyOffloadSubCmdLists[queueIndex] : nullptr; }
+    bool isCopyOffloadStreamUsed() const;
     void saveLatestTagAndTaskCount(NEO::GraphicsAllocation *tagGpuAllocation, TaskCountType submittedTaskCount) {
         this->latesTagGpuAllocation = tagGpuAllocation;
         this->latestTaskCount = submittedTaskCount;
@@ -719,6 +738,7 @@ struct CommandList : _ze_command_list_handle_t {
 
     void setStreamPropertiesDefaultSettings(NEO::StreamProperties &streamProperties);
     void enableInOrderExecution();
+    uint32_t getCopyOffloadHostCounterSlot();
     bool isInOrderExecutionEnabled() const { return inOrderExecInfo.get(); }
     bool isInOrderExecutionRequested() const { return NEO::isValueSet(flags, ZE_COMMAND_LIST_FLAG_IN_ORDER); }
     void storeReferenceTsToMappedEvents(bool clear);
@@ -728,17 +748,28 @@ struct CommandList : _ze_command_list_handle_t {
     void enableSynchronizedDispatch(NEO::SynchronizedDispatchMode mode);
     NEO::SynchronizedDispatchMode getSynchronizedDispatchMode() const { return synchronizedDispatchMode; }
     void enableCopyOperationOffload();
+    ze_command_queue_priority_t getImmediateQueuePriority() const { return immediateQueuePriority; }
+    bool isCopyOffloadCmdQImmediate(const CommandQueue *cmdQ) const;
     void setInterruptEventsCsr(NEO::CommandStreamReceiver &csr);
     void addInterruptEvent(Event *event) { interruptEvents.push_back(event); }
     std::shared_ptr<NEO::InOrderExecInfo> &getInOrderExecInfo() { return inOrderExecInfo; }
     size_t getInOrderExecDeviceRequiredSize() const;
     uint64_t getInOrderExecDeviceGpuAddress() const;
     size_t getInOrderExecHostRequiredSize() const;
-    uint64_t getInOrderExecHostGpuAddress() const;
+    size_t getInOrderExecHostSlotRequiredSize() const;
+    uint64_t getInOrderExecHostGpuAddress(uint32_t hostCounterSlot) const;
+    uint32_t getInOrderHostCounterSlot(bool copyOffloadOperation) {
+        if (!isDualStreamCopyOffloadOperation(copyOffloadOperation) || !inOrderExecInfo->isHostStorageDuplicated()) [[likely]] {
+            return DualStreamCopyOffload::mainStreamHostCounterSlot;
+        }
+        return getCopyOffloadHostCounterSlot();
+    }
+    void addInOrderHostCountersToResidency(NEO::CommandContainer &container) const;
     void enableBcsSplit();
     void storeEventsForBcsSplit(BcsSplitParams::SplitEventPackage *package);
     BcsSplitParams::CmdListsForSplitContainer getRegularCmdListsForSplit(size_t totalTransferSize, size_t perEngineMaxSize, size_t splitQueuesCount);
-    void dispatchRecordedBcsSplit();
+    const std::vector<CommandList *> &getSubCmdListsForRecordedBcsSplit() const { return subCmdListsForRecordedBcsSplit; }
+    const std::vector<BcsSplitParams::SplitEventPackage *> &getEventsForRecordedBcsSplit() const { return eventsForRecordedBcsSplit; }
 
     void disableFlatCapture();
 
@@ -794,6 +825,9 @@ struct CommandList : _ze_command_list_handle_t {
     }
 
   protected:
+    CommandQueue *getImmediateQueue(bool copyOffload) const;
+    bool isCopyOffloadWriteEngineAllowed(uint32_t copyEngineOrdinal) const;
+    CommandQueue *createCopyOffloadCmdQImmediate(NEO::CommandStreamReceiver *copyCsr, uint32_t ordinal, bool queueOwnershipTaken);
     void initializeFlatCapture();
     void resetFlatCapture();
 
@@ -808,34 +842,8 @@ struct CommandList : _ze_command_list_handle_t {
 
     virtual void addHostFunctionToPatchCommands(const NEO::HostFunction &hostFunction, bool memorySynchronizationRequired) = 0;
 
-    static void NEO_HOST_FUNCTION_CALLBACK semaphoreWaitHostFunction(void *data) {
-        DEBUG_BREAK_IF(data == nullptr);
-        auto extSemaphoreHostFnData = static_cast<ExternalSemaphoreHostFunctionData *>(data);
-        auto &cmdList = extSemaphoreHostFnData->cmdList;
-        auto osInterface = cmdList.device->getOsInterface();
-        DEBUG_BREAK_IF(osInterface == nullptr);
-
-        ExternalSemaphoreImp::semaphoreWait(*osInterface->getDriverModel(), extSemaphoreHostFnData->operationData);
-
-        if (cmdList.isImmediateType()) {
-            std::lock_guard<std::mutex> lock(cmdList.externalSemaphoreHostFunctionDataMutex);
-            cmdList.externalSemaphoreHostFunctionData.erase(extSemaphoreHostFnData->self);
-        }
-    };
-    static void NEO_HOST_FUNCTION_CALLBACK semaphoreSignalHostFunction(void *data) {
-        DEBUG_BREAK_IF(data == nullptr);
-        auto extSemaphoreHostFnData = static_cast<ExternalSemaphoreHostFunctionData *>(data);
-        auto &cmdList = extSemaphoreHostFnData->cmdList;
-        auto osInterface = cmdList.device->getOsInterface();
-        DEBUG_BREAK_IF(osInterface == nullptr);
-
-        ExternalSemaphoreImp::semaphoreSignal(*osInterface->getDriverModel(), extSemaphoreHostFnData->operationData);
-
-        if (cmdList.isImmediateType()) {
-            std::lock_guard<std::mutex> lock(cmdList.externalSemaphoreHostFunctionDataMutex);
-            cmdList.externalSemaphoreHostFunctionData.erase(extSemaphoreHostFnData->self);
-        }
-    };
+    static void NEO_HOST_FUNCTION_CALLBACK semaphoreWaitHostFunction(void *data);
+    static void NEO_HOST_FUNCTION_CALLBACK semaphoreSignalHostFunction(void *data);
 
     NEO::GraphicsAllocation *getAllocationFromHostPtrMap(const void *buffer, uint64_t bufferSize, bool copyOffload);
     NEO::GraphicsAllocation *getAllocationFromHostPtrMap(const void *buffer, uint64_t bufferSize, bool copyOffload, bool *nonUsmHostPtrPartialOverlapFound);
@@ -853,22 +861,22 @@ struct CommandList : _ze_command_list_handle_t {
         return (this->cmdListHeapAddressModel == NEO::HeapAddressModel::globalStateless) || this->isStatelessBuiltinsEnabled() || size >= 4ull * MemoryConstants::gigaByte;
     }
 
-    void resetBcsSplitEvents(bool release);
     void ensureSubCmdLists(size_t count);
     void destroyRecordedBcsSplitResources();
-    virtual void ensureCopyOffloadSubCmdList();
+    virtual void ensureCopyOffloadSubCmdList(size_t queueIndex);
 
     std::map<const void *, NEO::GraphicsAllocation *> hostPtrMap;
     NEO::PrivateAllocsToReuseContainer ownedPrivateAllocations;
     std::vector<NEO::GraphicsAllocation *> patternAllocations;
     std::vector<NEO::TagNodeBase *> patternTags;
+    std::vector<NEO::GraphicsAllocation *> queryKernelTimestampsDataAllocations;
     std::vector<std::weak_ptr<Kernel>> printfKernelContainer;
     std::vector<CleanupCallbackT> cleanupCallbacks;
     std::vector<Event *> mappedTsEventList;
     std::vector<Event *> interruptEvents;
     std::vector<BcsSplitParams::SplitEventPackage *> eventsForRecordedBcsSplit;
     std::vector<CommandList *> subCmdListsForRecordedBcsSplit;
-    CommandList *copyOffloadSubCmdList = nullptr; // regular cmd list: copy engine stream for dual stream copy offload operations
+    std::array<CommandList *, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadSubCmdLists{}; // regular cmd list: copy engine streams for dual stream copy offload operations
 
     struct ExternalSemaphoreHostFunctionData {
         CommandList &cmdList;
@@ -903,10 +911,13 @@ struct CommandList : _ze_command_list_handle_t {
     NEO::GraphicsAllocation *latesTagGpuAllocation = nullptr;
     ze_context_handle_t hContext = nullptr;
     CommandQueue *cmdQImmediate = nullptr;
-    CommandQueue *cmdQImmediateCopyOffload = nullptr;
+    std::array<CommandQueue *, DualStreamCopyOffload::numCopyOffloadQueues> cmdQImmediateCopyOffload{};
+    size_t activeCopyOffloadQueueIndex = DualStreamCopyOffload::copyOffloadReadIndex;
+    size_t latestCopyOffloadQueueIndex = DualStreamCopyOffload::copyOffloadReadIndex;
     NEO::CommandStreamReceiver *preassignedImmediateCsr = nullptr;
     Device *device = nullptr;
     NEO::ScratchSpaceController *usedScratchController = nullptr;
+    uint64_t patchedScratchAddress = 0;
     Graph *graphCapture = nullptr;                    // immediate cmdlist graph capturing
     std::unique_ptr<RecordedApiCommands> flatCapture; // regular cmdlist capturing
     bool isGraphInstantiationTarget = false;          // regular cmdlist used to replay recorded (immediate) graph commands
@@ -920,6 +931,7 @@ struct CommandList : _ze_command_list_handle_t {
     size_t activeScratchPatchElemsPatchSize = 0;
     size_t frontEndPatchSize = 0;
     size_t totalNoopSpacePatchSize = 0;
+    size_t queryKernelTimestampsDataUsedSize = 0;
 
     static constexpr bool cmdListDefaultDisableOverdispatch = true;
     static constexpr bool cmdListDefaultPipelineSelectModeSelected = true;
@@ -954,6 +966,7 @@ struct CommandList : _ze_command_list_handle_t {
     uint32_t openMetricQueryCount = 0;
     uint32_t syncDispatchQueueId = std::numeric_limits<uint32_t>::max();
     size_t minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = std::numeric_limits<size_t>::max();
+    size_t minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize = std::numeric_limits<size_t>::max();
     uint32_t estimatedNumberOfCommands = 0;
     NEO::BuiltIn::AddressingMode defaultBuiltInMode;
     NEO::QueueThrottle queueThrottle = NEO::QueueThrottle::MEDIUM;
@@ -1006,8 +1019,10 @@ struct CommandList : _ze_command_list_handle_t {
     bool swTagScopeActive = false;
     bool patchPreambleEnabled = false;
     bool frontEndControllerEnabled = false;
+    bool copyOffloadWriteEngineSupported = false;
     bool copyOffloadHintRequested = false;
-    bool copyOffloadStreamUsed = false;
+    std::array<bool, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadStreamUsed{};
+    bool copyOffloadWriteStreamAllowed = false;
     bool copyOffloadStreamRecordingActive = false;
     bool useInternalCopyEngine = false;
     bool debuggerQueueNotified = false;

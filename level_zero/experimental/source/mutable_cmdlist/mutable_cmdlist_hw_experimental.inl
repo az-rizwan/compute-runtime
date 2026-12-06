@@ -84,12 +84,9 @@ ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendMIMath(void *aluA
 
     // Add instruction MI_MATH with 4 MI_MATH_ALU_INST_INLINE operands
     auto pCmd3 = reinterpret_cast<uint32_t *>(this->commandContainer.getCommandStream()->getSpace(sizeof(MI_MATH) + aluCount * 4 * sizeof(MI_MATH_ALU_INST_INLINE)));
-    MI_MATH miMath;
-    miMath.DW0.Value = 0x0;
-    miMath.DW0.BitField.InstructionType = MI_MATH::COMMAND_TYPE_MI_COMMAND;
-    miMath.DW0.BitField.InstructionOpcode = MI_MATH::MI_COMMAND_OPCODE_MI_MATH;
+    MI_MATH miMath = MI_MATH::sInit();
     // 0x3 - 5 Dwords length cmd (-2): 1 for MI_MATH, 4 for MI_MATH_ALU_INST_INLINE
-    miMath.DW0.BitField.DwordLength = static_cast<uint32_t>(aluCount * 4 - 1);
+    miMath.setDwordLength(static_cast<uint32_t>(aluCount * 4 - 1));
     *reinterpret_cast<MI_MATH *>(pCmd3) = miMath;
     pCmd3++;
     MI_MATH_ALU_INST_INLINE *pAluParam = reinterpret_cast<MI_MATH_ALU_INST_INLINE *>(pCmd3);
@@ -230,6 +227,20 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendSetPredica
 template <GFXCORE_FAMILY gfxCoreFamily>
 inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendVariableLaunchKernel(Kernel *kernel, Variable *groupCount, Event *signalEvent, uint32_t numWaitEvents, ze_event_handle_t *waitEvents) {
     bool relaxedOrderingDispatch = false;
+    CmdListKernelLaunchParams launchParams = {};
+    launchParams.omitAddingKernelArgumentResidency = true;
+    launchParams.relaxedOrderingDispatch = relaxedOrderingDispatch;
+
+    ze_group_count_t threadGroupDimensions = {1U, 1U, 1U};
+    ze_result_t ret = this->validateLaunchParams(*kernel, launchParams, threadGroupDimensions);
+    if (ret == ZE_RESULT_SUCCESS && this->nextAppendKernelMutable) {
+        ret = validateKernelGroupLaunchParams(kernel, threadGroupDimensions);
+    }
+    if (ret != ZE_RESULT_SUCCESS) {
+        clearMutableAppendData();
+        return ret;
+    }
+
     CmdListWaitEventParameters waitEventsParameters = {
         .outWaitCmds = nullptr,
         .relaxedOrderingAllowed = relaxedOrderingDispatch,
@@ -238,21 +249,16 @@ inline ze_result_t MutableCommandListCoreFamily<gfxCoreFamily>::appendVariableLa
         .skipAddingWaitEventsToResidency = false,
         .dualStreamCopyOffloadOperation = false,
     };
-    ze_result_t ret = CommandListCoreFamily<gfxCoreFamily>::addEventsToCmdList(numWaitEvents, waitEvents, waitEventsParameters);
+    ret = CommandListCoreFamily<gfxCoreFamily>::addEventsToCmdList(numWaitEvents, waitEvents, waitEventsParameters);
     if (ret) {
         return ret;
     }
 
-    CmdListKernelLaunchParams launchParams = {};
-    launchParams.omitAddingKernelArgumentResidency = true;
-    launchParams.relaxedOrderingDispatch = relaxedOrderingDispatch;
-
     auto &residencyContainer = kernel->getArgumentsResidencyContainer();
     for (auto resource : residencyContainer) {
-        addToResidencyContainer(resource, false);
+        addToResidencyContainer(resource, nullptr);
     }
 
-    ze_group_count_t threadGroupDimensions = {1U, 1U, 1U};
     ret = appendLaunchKernelWithParams(kernel, threadGroupDimensions,
                                        signalEvent, launchParams);
     if (ret) {

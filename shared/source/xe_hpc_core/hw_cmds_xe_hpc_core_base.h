@@ -36,6 +36,8 @@ struct XeHpcCore {
     static constexpr bool isUsingMiMemFence = true;
     static constexpr bool isUsingMiSetPredicate = true;
     static constexpr bool isUsingMiMathMocs = true;
+    static constexpr size_t deviceSubGroupSizes[] = {16u, 32u};
+    static constexpr uint32_t maxWorkGroupSizeLimit = 1024u;
 
     struct StateBaseAddressStateSupport {
         static constexpr bool bindingTablePoolBaseAddress = true;
@@ -106,7 +108,6 @@ struct XeHpcCoreFamily : public XeHpcCore {
     static const PIPELINE_SELECT cmdInitPipelineSelect;
     static const MI_ARB_CHECK cmdInitArbCheck;
     static const STATE_BASE_ADDRESS cmdInitStateBaseAddress;
-    static const SAMPLER_STATE cmdInitSamplerState;
     static const BINDING_TABLE_STATE cmdInitBindingTableState;
     static const MI_USER_INTERRUPT cmdInitUserInterrupt;
     static const MI_CONDITIONAL_BATCH_BUFFER_END cmdInitConditionalBatchBufferEnd;
@@ -165,4 +166,12 @@ struct XeHpcCoreFamily : public XeHpcCore {
     }
 };
 
+enum class MemoryCompressionState;
+
+template <typename GfxFamily>
+void setSbaStatelessCompressionParams(typename GfxFamily::STATE_BASE_ADDRESS *stateBaseAddress,
+                                      MemoryCompressionState memoryCompressionState);
+template <>
+void setSbaStatelessCompressionParams<XeHpcCoreFamily>(typename XeHpcCoreFamily::STATE_BASE_ADDRESS *stateBaseAddress,
+                                                       MemoryCompressionState memoryCompressionState);
 } // namespace NEO

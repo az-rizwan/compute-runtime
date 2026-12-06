@@ -72,6 +72,7 @@
 #include "level_zero/core/source/memory/cpu_page_fault_memory_manager.h"
 #include "level_zero/core/source/module/module.h"
 #include "level_zero/core/source/module/module_imp.h"
+#include "level_zero/core/source/semaphore/external_semaphore_imp.h"
 #include "level_zero/driver_experimental/zex_api.h"
 
 #include "CL/cl_platform.h"
@@ -85,9 +86,9 @@
 namespace L0 {
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-CommandListCoreFamily<gfxCoreFamily>::CopyOffloadStreamScope::CopyOffloadStreamScope(CommandListCoreFamily &cmdList, CmdListMemoryCopyParams &memoryCopyParams)
-    : cmdList(cmdList), active(cmdList.beginCopyOffloadStreamRecording(memoryCopyParams.copyOffloadAllowed)) {
-    memoryCopyParams.copyOffloadStreamRecordingActive = active;
+CommandListCoreFamily<gfxCoreFamily>::CopyOffloadStreamScope::CopyOffloadStreamScope(CommandListCoreFamily &cmdList, CmdListMemoryCopyParams &memoryCopyParams, bool writeOutsideOfDevice)
+    : cmdList(cmdList), active(cmdList.beginCopyOffloadStreamRecording(memoryCopyParams.copyOffloadAllowed, writeOutsideOfDevice)) {
+    memoryCopyParams.copyOffloadSubCmdList = active ? cmdList.copyOffloadSubCmdLists[cmdList.activeCopyOffloadQueueIndex] : nullptr;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -97,7 +98,7 @@ CommandListCoreFamily<gfxCoreFamily>::~CommandListCoreFamily() {
         device->getNEODevice()->getMemoryManager()->freeGraphicsMemory(alloc.second);
     }
     this->ownedPrivateAllocations.clear();
-    this->storeFillPatternResourcesForReuse();
+    this->storeAppendResourcesForReuse();
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -128,7 +129,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::reset() {
     }
 
     this->resetFlatCapture();
-    this->storeFillPatternResourcesForReuse();
+    this->storeAppendResourcesForReuse();
     removeDeallocationContainerData();
     removeHostPtrAllocations();
     this->memAdviseOperations.clear();
@@ -195,10 +196,12 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::reset() {
 
     destroyRecordedBcsSplitResources();
 
-    if (this->copyOffloadSubCmdList) {
-        this->copyOffloadSubCmdList->reset();
+    for (auto copyOffloadStreamCmdList : this->copyOffloadSubCmdLists) {
+        if (copyOffloadStreamCmdList) {
+            copyOffloadStreamCmdList->reset();
+        }
     }
-    this->copyOffloadStreamUsed = false;
+    this->copyOffloadStreamUsed.fill(false);
     if (!isImmediateType()) {
         this->latestFlushIsDualCopyOffload = false;
     }
@@ -218,7 +221,7 @@ void CommandListCoreFamily<gfxCoreFamily>::assignInOrderExecInfoToEvent(Event *e
     if (false == getIsGraphInstantiationTarget()) {
         event->setRecordedSignalEntry({});
     }
-    event->updateInOrderExecState(inOrderExecInfo, inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset());
+    event->updateInOrderExecState(inOrderExecInfo, inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset(), inOrderExecInfo->getLastSignalHostSlot());
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -236,7 +239,10 @@ void CommandListCoreFamily<gfxCoreFamily>::handleInOrderDependencyCounter(Event 
 
     inOrderExecInfo->addCounterValue(getInOrderIncrementValue());
 
-    this->addResidency(inOrderExecInfo->getDeviceCounterAllocation(), inOrderExecInfo->getHostCounterAllocation());
+    const auto hostCounterSlot = getInOrderHostCounterSlot(params.copyOffloadOperation);
+    inOrderExecInfo->setLastSignalHostSlot(hostCounterSlot);
+
+    this->addResidency(inOrderExecInfo->getDeviceCounterAllocation(), inOrderExecInfo->getHostCounterAllocation(hostCounterSlot));
 
     if (signalEvent) {
         if (signalEvent->getInOrderIncrementValue(this->partitionCount) == 0) {
@@ -347,9 +353,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::initialize(Device *device, NEO
     this->compactL3FlushEventPacket = L0GfxCoreHelper::useCompactL3FlushEventPacket(hwInfo, this->l3FlushAfterPostSyncEnabled);
     this->useAdditionalBlitProperties = productHelper.useAdditionalBlitProperties();
     this->minMiddleSizeForBuiltinBufferCopyWith8ByteAccess = productHelper.getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess();
+    this->minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize = productHelper.getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize();
     this->isPostImageWriteFlushRequired = hwInfo.caps.postImageWriteFlushRequired;
     this->isPreImageReadFlushRequired = hwInfo.caps.preImageReadFlushRequired;
-    this->shouldRegisterEnqueuedWalkerWithProfiling = this->device->getNEODevice()->getProductHelper().shouldRegisterEnqueuedWalkerWithProfiling();
+    this->shouldRegisterEnqueuedWalkerWithProfiling = hwInfo.caps.goSyncWithWalkerPostSyncRequired;
     this->postSyncRequiredForAllWalkers = productHelper.isPostSyncRequiredForAllWalkers();
     if (this->postSyncRequiredForAllWalkers) {
         neoDevice->getRootDeviceEnvironmentRef().initDummyAllocation();
@@ -360,6 +367,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::initialize(Device *device, NEO
         NEO::ApiSpecificConfig::getBindlessMode(*neoDevice));
     this->swTagsEnabled = NEO::debugManager.flags.EnableSWTags.get();
     this->frontEndControllerEnabled = productHelper.isFrontEndControllerEnabled();
+    this->copyOffloadWriteEngineSupported = productHelper.isCopyOffloadWriteEngineSupported();
     this->setupPatchPreambleEnabled(false);
     this->commandContainer.doubleSbaWaRef() = this->doubleSbaWa;
     this->commandContainer.l1CachePolicyDataRef() = &this->l1CachePolicyData;
@@ -468,8 +476,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::close() {
     for (auto &cmdList : this->subCmdListsForRecordedBcsSplit) {
         cmdList->close();
     }
-    if (auto copyOffloadCmdList = this->getCopyOffloadSubCmdList()) {
-        copyOffloadCmdList->close();
+    for (size_t queueIndex = 0; queueIndex < DualStreamCopyOffload::numCopyOffloadQueues; queueIndex++) {
+        if (auto copyOffloadCmdList = this->getCopyOffloadSubCmdList(queueIndex)) {
+            copyOffloadCmdList->close();
+        }
     }
 
     commandContainer.removeDuplicatesFromResidencyContainer();
@@ -501,10 +511,15 @@ void CommandListCoreFamily<gfxCoreFamily>::prefetchKernelMemory(NEO::LinearStrea
     auto currentCmdStreamPtr = cmdStream.getSpace(0);
     auto cmdStreamOffset = cmdStream.getUsed();
 
-    NEO::EncodeMemoryPrefetch<GfxFamily>::programMemoryPrefetch(cmdStream, *iohAllocation, kernel.getIndirectSize(), iohOffset, rootExecEnv);
+    const auto indirectSize = kernel.getIndirectSize();
+    NEO::EncodeMemoryPrefetch<GfxFamily>::programAdditionalMemoryPrefetch(cmdStream, *iohAllocation, indirectSize, iohOffset, rootExecEnv);
+    NEO::EncodeMemoryPrefetch<GfxFamily>::programMemoryPrefetch(cmdStream, *iohAllocation, indirectSize, iohOffset, rootExecEnv);
 
     auto isaSizeToPrefetch = rootExecEnv.getHelper<NEO::ProductHelper>().getIsaPrefetchSize(kernel.getImmutableData()->getIsaSizeWithoutPadding());
-    NEO::EncodeMemoryPrefetch<GfxFamily>::programMemoryPrefetch(cmdStream, *kernel.getIsaAllocation(), isaSizeToPrefetch, kernel.getIsaOffsetInParentAllocation(), rootExecEnv);
+    const auto &isaAllocation = *kernel.getIsaAllocation();
+    const auto isaOffset = kernel.getIsaOffsetInParentAllocation();
+    NEO::EncodeMemoryPrefetch<GfxFamily>::programAdditionalMemoryPrefetch(cmdStream, isaAllocation, isaSizeToPrefetch, isaOffset, rootExecEnv);
+    NEO::EncodeMemoryPrefetch<GfxFamily>::programMemoryPrefetch(cmdStream, isaAllocation, isaSizeToPrefetch, isaOffset, rootExecEnv);
 
     auto cmdStreamSizeConsumed = cmdStream.getUsed() - cmdStreamOffset;
     if (estimateSizeForPrefetch > cmdStreamSizeConsumed) {
@@ -587,11 +602,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernel(ze_kernel_h
     {
         const bool isThreadDataMapAllowed = commandContainer.getIOHCacheEnabled() && (kernel->getIndirectSize() != 0u) && (kernel->getImplicitArgs() == nullptr);
         if (isThreadDataMapAllowed) {
-            this->patchKernelProperties(launchParams, *kernel, threadGroupDimensions);
+            result = this->patchKernelProperties(launchParams, *kernel, threadGroupDimensions);
+            if (result != ZE_RESULT_SUCCESS) {
+                return result;
+            }
         }
         auto [iohAllocation, iohOffset] = getIohAllocationAndOffsetForPrefetch(*kernel, launchParams.reserveExtraPayloadSpace, isThreadDataMapAllowed,
                                                                                launchParams.threadDataCacheHitOnPrefetch);
-        auto estimateSizeForPrefetch = ensureCmdBufferSpaceForPrefetch();
+        auto estimateSizeForPrefetch = ensureCmdBufferSpaceForPrefetch(*iohAllocation, iohOffset);
         prefetchKernelMemory(*commandContainer.getCommandStream(), *kernel, iohAllocation, iohOffset, launchParams.outListCommands, getPrefetchCmdId(), estimateSizeForPrefetch);
     }
 
@@ -661,6 +679,12 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelIndirect(ze_
 
     auto swTagScope = emplaceSWTagScope("zeCommandListAppendLaunchKernelIndirect", NEO::SWTags::CounterType::dispatch);
 
+    CmdListKernelLaunchParams launchParams = {};
+    ze_result_t ret = validateLaunchParams(*Kernel::fromHandle(kernelHandle), launchParams, pDispatchArgumentsBuffer);
+    if (ret != ZE_RESULT_SUCCESS) {
+        return ret;
+    }
+
     CmdListWaitEventParameters waitEventsParameters = {
         .outWaitCmds = nullptr,
         .relaxedOrderingAllowed = relaxedOrderingDispatch,
@@ -669,14 +693,13 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelIndirect(ze_
         .skipAddingWaitEventsToResidency = false,
         .dualStreamCopyOffloadOperation = false,
     };
-    ze_result_t ret = addEventsToCmdList(numWaitEvents, phWaitEvents, waitEventsParameters);
+    ret = addEventsToCmdList(numWaitEvents, phWaitEvents, waitEventsParameters);
     if (ret) {
         return ret;
     }
 
     appendSynchronizedDispatchInitializationSection();
 
-    CmdListKernelLaunchParams launchParams = {};
     Event *event = nullptr;
     if (hEvent) {
         event = Event::fromHandle(hEvent);
@@ -850,6 +873,18 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchMultipleKernelsInd
                                                                                       ze_event_handle_t hEvent,
                                                                                       uint32_t numWaitEvents,
                                                                                       ze_event_handle_t *phWaitEvents, bool relaxedOrderingDispatch) {
+    CmdListKernelLaunchParams launchParams = {};
+    launchParams.isIndirect = true;
+    launchParams.isPredicate = true;
+    launchParams.relaxedOrderingDispatch = relaxedOrderingDispatch;
+
+    for (uint32_t i = 0; i < numKernels; i++) {
+        auto validationStatus = validateLaunchParams(*Kernel::fromHandle(kernelHandles[i]), launchParams, pLaunchArgumentsBuffer[i]);
+        if (validationStatus != ZE_RESULT_SUCCESS) {
+            return validationStatus;
+        }
+    }
+
     auto immediateInitStatus = ensureImmediateResourcesInitialized();
     if (immediateInitStatus != ZE_RESULT_SUCCESS) {
         return immediateInitStatus;
@@ -869,11 +904,6 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchMultipleKernelsInd
     }
 
     appendSynchronizedDispatchInitializationSection();
-
-    CmdListKernelLaunchParams launchParams = {};
-    launchParams.isIndirect = true;
-    launchParams.isPredicate = true;
-    launchParams.relaxedOrderingDispatch = relaxedOrderingDispatch;
 
     Event *event = nullptr;
     if (hEvent) {
@@ -955,9 +985,13 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParamete
 
     L0::CmdListKernelLaunchParams launchParams = {};
 
-    auto result = this->obtainLaunchParamsFromExtensions(reinterpret_cast<const ze_base_desc_t *>(pNext), launchParams, hKernel);
+    auto result = this->obtainLaunchParamsFromExtensions(reinterpret_cast<const ze_base_desc_t *>(pNext), launchParams);
     if (result != ZE_RESULT_SUCCESS) {
         return result;
+    }
+
+    if (launchParams.isGraphNodePresent && ((nullptr == this->asMutable()) || (false == this->getIsGraphInstantiationTarget()))) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
 
     return this->appendLaunchKernel(hKernel, *pGroupCounts, hSignalEvent, numWaitEvents, phWaitEvents, launchParams);
@@ -977,7 +1011,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendEventReset(ze_event_hand
     auto swTagScope = emplaceSWTagScope("zeCommandListAppendEventReset");
 
     if (this->isInOrderExecutionEnabled()) {
-        handleInOrderImplicitDependencies(isRelaxedOrderingDispatchAllowed(0, false), false);
+        bool inOrderDependenciesSent = false;
+        const auto ret = this->handleInOrderImplicitDependencies(this->isRelaxedOrderingDispatchAllowed(0, false), false, inOrderDependenciesSent);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return ret;
+        }
     }
 
     appendSynchronizedDispatchInitializationSection();
@@ -1082,6 +1120,13 @@ static ze_image_region_t getRegionFromImageDesc(ze_image_desc_t imgDesc) {
     return region;
 }
 
+// Buffer image copies are plain memory copies, so a region outside the image is not clamped by the hardware.
+static bool isRegionOutsideBufferImage(const ze_image_region_t &region, const NEO::ImageInfo &imgInfo) {
+    return imgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer &&
+           (static_cast<uint64_t>(region.originX) + region.width > imgInfo.imgDesc.imageWidth ||
+            region.originY != 0 || region.originZ != 0 || region.height > 1 || region.depth > 1);
+}
+
 template <GFXCORE_FAMILY gfxCoreFamily>
 ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemoryExt(ze_image_handle_t hDstImage, const void *srcPtr, const ze_image_region_t *pDstRegion, uint32_t srcRowPitch, uint32_t srcSlicePitch,
                                                                                ze_event_handle_t hEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) {
@@ -1119,12 +1164,18 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemoryExt(z
         tmpRegion = getRegionFromImageDesc(image->getImageDesc());
         pDstRegion = &tmpRegion;
     }
+    if (isRegionOutsideBufferImage(*pDstRegion, imgInfo)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
 
     uint64_t srcSlicePitchCalculated = srcSlicePitch;
     uint64_t bufferSize = 0;
     resolveImagePitchesAndBufferSize(image, pDstRegion, srcRowPitch, srcSlicePitchCalculated, bufferSize);
 
-    auto allocationStruct = resolveAlignedAllocation(this->device, srcPtr, bufferSize, nullptr, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true});
+    auto allocationStruct = resolveAlignedAllocation(this->device, srcPtr, bufferSize, nullptr, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true, .checkRemoteRead = true});
+    if (isRemoteReadDenied(allocationStruct.svmAllocData)) [[unlikely]] {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
     if (allocationStruct.alloc == nullptr && sharedSystemEnabled == false) {
         return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -1151,7 +1202,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemoryExt(z
     bool shouldUseCopyOffload = this->imageCopyOffloadAllowed && this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer);
     auto canUseCopyEngine = !(bytesPerPixel == 3 || bytesPerPixel == 6 || image->isMimickedImage());
     memoryCopyParams.copyOffloadAllowed = canUseCopyEngine && isCopyOffloadAllowed(allocationStruct.alloc, image->getAllocation(), remoteCopy, imageToBuffer, imgInfo.imgDesc.numMipLevels) && shouldUseCopyOffload;
-    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, false);
 
     if (isCopyOnly(memoryCopyParams.copyOffloadAllowed)) {
         if (!canUseCopyEngine) {
@@ -1177,6 +1228,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyFromMemoryExt(z
                                           event, numWaitEvents, phWaitEvents, memoryCopyParams, imageToBuffer);
         addToMappedEventList(Event::fromHandle(hEvent));
         return status;
+    }
+
+    if (imgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer) {
+        const auto dstImage = Image::fromHandle(hDstImage);
+        auto dstAddress = dstImage->getAllocation()->getGpuAddress() + dstImage->getImageInfo().offset + static_cast<uint64_t>(pDstRegion->originX) * bytesPerPixel;
+        memoryCopyParams.copyOffloadDisallowed = true;
+        return CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(reinterpret_cast<void *>(dstAddress), srcPtr, static_cast<size_t>(pDstRegion->width) * bytesPerPixel,
+                                                                      hEvent, numWaitEvents, phWaitEvents, memoryCopyParams);
     }
 
     auto builtInMode = this->defaultBuiltInMode;
@@ -1338,6 +1397,9 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyToMemoryExt(voi
         tmpRegion = getRegionFromImageDesc(image->getImageDesc());
         pSrcRegion = &tmpRegion;
     }
+    if (isRegionOutsideBufferImage(*pSrcRegion, imgInfo)) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
 
     uint64_t destSlicePitchCalculated = destSlicePitch;
     uint64_t bufferSize = 0;
@@ -1370,7 +1432,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyToMemoryExt(voi
     bool shouldUseCopyOffload = this->imageCopyOffloadAllowed && this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer);
     auto canUseCopyEngine = !(bytesPerPixel == 3 || bytesPerPixel == 6 || image->isMimickedImage());
     memoryCopyParams.copyOffloadAllowed = canUseCopyEngine && isCopyOffloadAllowed(image->getAllocation(), allocationStruct.alloc, remoteCopy, false, imgInfo.imgDesc.numMipLevels) && shouldUseCopyOffload;
-    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, false);
 
     if (isCopyOnly(memoryCopyParams.copyOffloadAllowed)) {
         if (!canUseCopyEngine) {
@@ -1397,6 +1459,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyToMemoryExt(voi
                                           imgSizeBlit, region, event, numWaitEvents, phWaitEvents, memoryCopyParams, isImageFromBuffer);
         addToMappedEventList(event);
         return status;
+    }
+
+    if (imgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer) {
+        const auto srcImage = Image::fromHandle(hSrcImage);
+        auto srcAddress = srcImage->getAllocation()->getGpuAddress() + srcImage->getImageInfo().offset + static_cast<uint64_t>(pSrcRegion->originX) * bytesPerPixel;
+        memoryCopyParams.copyOffloadDisallowed = true;
+        return CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(dstPtr, reinterpret_cast<const void *>(srcAddress), static_cast<size_t>(pSrcRegion->width) * bytesPerPixel,
+                                                                      hEvent, numWaitEvents, phWaitEvents, memoryCopyParams);
     }
 
     auto builtInMode = this->defaultBuiltInMode;
@@ -1543,8 +1613,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(ze_image
     if (pSrcRegion != nullptr) {
         srcRegion = *pSrcRegion;
     } else {
-        ze_image_desc_t srcDesc = srcImage->getImageDesc();
-        srcRegion = {0, 0, 0, static_cast<uint32_t>(srcDesc.width), srcDesc.height, srcDesc.depth};
+        srcRegion = getRegionFromImageDesc(srcImage->getImageDesc());
     }
 
     srcOffset.x = static_cast<cl_int>(srcRegion.originX);
@@ -1555,8 +1624,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(ze_image
     if (pDstRegion != nullptr) {
         dstRegion = *pDstRegion;
     } else {
-        ze_image_desc_t dstDesc = dstImage->getImageDesc();
-        dstRegion = {0, 0, 0, static_cast<uint32_t>(dstDesc.width), dstDesc.height, dstDesc.depth};
+        dstRegion = getRegionFromImageDesc(dstImage->getImageDesc());
     }
 
     dstOffset.x = static_cast<cl_int>(dstRegion.originX);
@@ -1567,6 +1635,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(ze_image
     if (srcRegion.width != dstRegion.width ||
         srcRegion.height != dstRegion.height ||
         srcRegion.depth != dstRegion.depth) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (isRegionOutsideBufferImage(srcRegion, srcImage->getImageInfo()) ||
+        isRegionOutsideBufferImage(dstRegion, dstImage->getImageInfo())) {
         return ZE_RESULT_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1612,7 +1685,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(ze_image
                          (dstImgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer);
     bool shouldUseCopyOffload = this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer);
     memoryCopyParams.copyOffloadAllowed = isCopyOffloadAllowed(srcImage->getAllocation(), dstImage->getAllocation(), remoteCopy, imageToBuffer, srcImgInfo.imgDesc.numMipLevels) && shouldUseCopyOffload;
-    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, false);
 
     if (isCopyOnly(memoryCopyParams.copyOffloadAllowed)) {
         auto bytesPerPixel = static_cast<uint32_t>(srcImgInfo.surfaceFormat->imageElementSizeInBytes);
@@ -1649,7 +1722,17 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendImageCopyRegion(ze_image
         return status;
     }
 
+    const bool src1dBuffer = (srcImgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer);
+    const bool dst1dBuffer = (dstImgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer);
+
     ImageBuiltIn imageBuiltIn = ImageBuiltIn::copyImageRegion;
+    if (src1dBuffer && dst1dBuffer) {
+        imageBuiltIn = ImageBuiltIn::copyImage1dBufferToImage1dBuffer;
+    } else if (src1dBuffer) {
+        imageBuiltIn = ImageBuiltIn::copyImage1dBufferToImage3d;
+    } else if (dst1dBuffer) {
+        imageBuiltIn = ImageBuiltIn::copyImage3dToImage1dBuffer;
+    }
     auto builtInMode = this->defaultBuiltInMode;
 
     auto lock = device->getBuiltinFunctionsLib()->obtainUniqueOwnership();
@@ -1892,9 +1975,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyKernelWithGA(u
 
     builtinKernel = device->getBuiltinFunctionsLib()->getFunction(builtin, builtInMode);
 
-    uint32_t groupSizeX = builtinKernel->getImmutableData()
-                              ->getDescriptor()
-                              .kernelAttributes.simdSize;
+    const auto &kernelDescriptor = builtinKernel->getImmutableData()->getDescriptor();
+    uint32_t groupSizeX = kernelDescriptor.kernelAttributes.simdSize;
+    if (builtin == BufferBuiltIn::copyBufferToBufferMiddle8Bytes && size >= this->minMiddleSizeForBuiltinBufferCopyWithMaxGroupSize) {
+        groupSizeX = builtinKernel->getModule()->getMaxGroupSize(kernelDescriptor);
+    }
     uint32_t groupSizeY = 1u;
     uint32_t groupSizeZ = 1u;
 
@@ -1961,11 +2046,8 @@ void CommandListCoreFamily<gfxCoreFamily>::appendBlitPauseCommands(bool beforeBl
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamily<gfxCoreFamily>::programPauseOnEnqueueCommands(std::list<void *> &additionalCommands, const NEO::PauseOnGpuProperties::PauseSelection &pauseSelection) {
-    auto programPause = [&](bool beforeWorkload) {
-        auto pauseCommands = additionalCommands.front();
-        additionalCommands.pop_front();
-
+void CommandListCoreFamily<gfxCoreFamily>::programPauseOnEnqueueCommands(void *beforeWorkloadCommands, void *afterWorkloadCommands) {
+    auto programPause = [&](void *pauseCommands, bool beforeWorkload) {
         if (!this->isImmediateType()) {
             this->commandsToPatch.push_back(PatchDebugPause{.pCommand = pauseCommands, .beforeWorkload = beforeWorkload, .isBlit = false});
             return;
@@ -1982,11 +2064,11 @@ void CommandListCoreFamily<gfxCoreFamily>::programPauseOnEnqueueCommands(std::li
         }
     };
 
-    if (pauseSelection.beforeWorkload) {
-        programPause(true);
+    if (beforeWorkloadCommands) {
+        programPause(beforeWorkloadCommands, true);
     }
-    if (pauseSelection.afterWorkload) {
-        programPause(false);
+    if (afterWorkloadCommands) {
+        programPause(afterWorkloadCommands, false);
     }
 }
 
@@ -2013,7 +2095,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyBlit(uintptr_t
         dstPtrAlloc, dstPtr,
         srcPtrAlloc, srcPtr,
         {dstOffset, 0, 0}, {srcOffset, 0, 0}, {size, 0, 0},
-        0, 0, 0, 0, clearColorAllocation, memoryCopyParams.isDstSystemOrRemote);
+        0, 0, 0, 0, clearColorAllocation, memoryCopyParams.isDstRemote);
     blitProperties.computeStreamPartitionCount = this->partitionCount;
     blitProperties.highPriority = isHighPriorityImmediateCmdList();
 
@@ -2022,7 +2104,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyBlit(uintptr_t
     addResidency(dstPtrAlloc, srcPtrAlloc, clearColorAllocation);
 
     if (useAdditionalBlitProperties) {
-        size_t nBlitsPerRow = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow(blitProperties.copySize, device->getNEODevice()->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstSystemOrRemoteMemory);
+        size_t nBlitsPerRow = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow(blitProperties.copySize, device->getNEODevice()->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstRemoteMemory, blitProperties.highPriority);
         bool useAdditionalTimestamp = nBlitsPerRow > 1;
         setAdditionalBlitProperties(blitProperties, signalEvent, memoryCopyParams.forceAggregatedEventIncValue, useAdditionalTimestamp);
     }
@@ -2080,7 +2162,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyBlitRegion(Ali
         dstAllocationData->alloc, dstPtr,
         srcAllocationData->alloc, srcPtr,
         dstPtrOffset, srcPtrOffset, copySizeModified,
-        srcRowPitch, srcSlicePitch, dstRowPitch, dstSlicePitch, clearColorAllocation, isDstSystemOrRemoteAlloc(dstAllocationData->svmAllocData));
+        srcRowPitch, srcSlicePitch, dstRowPitch, dstSlicePitch, clearColorAllocation, isRemoteAlloc(dstAllocationData->svmAllocData));
 
     this->addResidency(dstAllocationData->alloc, srcAllocationData->alloc, clearColorAllocation);
 
@@ -2101,8 +2183,8 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyBlitRegion(Ali
 
     auto &rootDeviceEnvironment = device->getNEODevice()->getRootDeviceEnvironmentRef();
     bool copyRegionPreferred = NEO::BlitCommandsHelper<GfxFamily>::validatePitchesForCopyRegion(srcRowPitch, dstRowPitch) &&
-                               NEO::BlitCommandsHelper<GfxFamily>::isCopyRegionPreferred(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstSystemOrRemoteMemory);
-    size_t nBlits = copyRegionPreferred ? NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyRegion(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstSystemOrRemoteMemory) : NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstSystemOrRemoteMemory);
+                               NEO::BlitCommandsHelper<GfxFamily>::isCopyRegionPreferred(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstRemoteMemory, blitProperties.highPriority);
+    size_t nBlits = copyRegionPreferred ? NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyRegion(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstRemoteMemory, blitProperties.highPriority) : NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForCopyPerRow(blitProperties.copySize, rootDeviceEnvironment, blitProperties.isSystemMemoryPoolUsed, blitProperties.isDstRemoteMemory, blitProperties.highPriority);
     bool useAdditionalTimestamp = nBlits > 1;
     if (useAdditionalBlitProperties) {
         setAdditionalBlitProperties(blitProperties, signalEvent, memoryCopyParams.forceAggregatedEventIncValue, useAdditionalTimestamp);
@@ -2292,22 +2374,29 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendPageFaultCopy(NEO::Graph
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-bool CommandListCoreFamily<gfxCoreFamily>::beginCopyOffloadStreamRecording(bool copyOffloadOperation) {
+void CommandListCoreFamily<gfxCoreFamily>::signalInOrderCounterForCrossEngineWait(bool forceSignal) {
+    // Work recorded for another engine can start only when this stream reaches current point, so in-order counter has to be signaled from this stream.
+    if (forceSignal || !hasInOrderDependencies() || this->latestOperationHasCbEventWithProfiling || isInOrderCounterSignalPending()) {
+        appendSignalInOrderDependencyCounter(nullptr, false, true, false, false);
+        handleInOrderCounterOverflow(false);
+        inOrderExecInfo->addCounterValue(getInOrderIncrementValue());
+        inOrderExecInfo->setLastSignalHostSlot(DualStreamCopyOffload::mainStreamHostCounterSlot);
+        addResidency(inOrderExecInfo->getDeviceCounterAllocation(), inOrderExecInfo->getHostCounterAllocation(DualStreamCopyOffload::mainStreamHostCounterSlot));
+    }
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandListCoreFamily<gfxCoreFamily>::beginCopyOffloadStreamRecording(bool copyOffloadOperation, bool writeOutsideOfDevice) {
     if (!this->isRegularDualStreamCopyOffloadOperation(copyOffloadOperation) || this->copyOffloadStreamRecordingActive) {
         return false;
     }
 
     // Copy offload stream is submitted to copy engine independently.
-    // It can start only when compute stream reaches current point, so in-order counter has to be signaled from compute stream.
-    if (!hasInOrderDependencies() || this->latestOperationHasCbEventWithProfiling || isInOrderCounterSignalPending()) {
-        appendSignalInOrderDependencyCounter(nullptr, false, true, false, false);
-        handleInOrderCounterOverflow(false);
-        inOrderExecInfo->addCounterValue(getInOrderIncrementValue());
-        addResidency(inOrderExecInfo->getDeviceCounterAllocation(), inOrderExecInfo->getHostCounterAllocation());
-    }
+    signalInOrderCounterForCrossEngineWait(false);
 
-    ensureCopyOffloadSubCmdList();
-    commandContainer.swapCommandStreamState(this->copyOffloadSubCmdList->getCmdContainer());
+    this->activeCopyOffloadQueueIndex = writeOutsideOfDevice ? DualStreamCopyOffload::copyOffloadWriteIndex : DualStreamCopyOffload::copyOffloadReadIndex;
+    ensureCopyOffloadSubCmdList(this->activeCopyOffloadQueueIndex);
+    commandContainer.swapCommandStreamState(this->copyOffloadSubCmdLists[this->activeCopyOffloadQueueIndex]->getCmdContainer());
     this->copyOffloadStreamRecordingActive = true;
 
     return true;
@@ -2315,7 +2404,8 @@ bool CommandListCoreFamily<gfxCoreFamily>::beginCopyOffloadStreamRecording(bool 
 
 template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandListCoreFamily<gfxCoreFamily>::endCopyOffloadStreamRecording() {
-    commandContainer.swapCommandStreamState(this->copyOffloadSubCmdList->getCmdContainer());
+    commandContainer.swapCommandStreamState(this->copyOffloadSubCmdLists[this->activeCopyOffloadQueueIndex]->getCmdContainer());
+    this->activeCopyOffloadQueueIndex = DualStreamCopyOffload::copyOffloadReadIndex;
     this->copyOffloadStreamRecordingActive = false;
 
     // next compute stream operation has to resolve in-order dependency signaled from copy offload stream
@@ -2325,7 +2415,7 @@ void CommandListCoreFamily<gfxCoreFamily>::endCopyOffloadStreamRecording() {
 
 template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandListCoreFamily<gfxCoreFamily>::appendWaitOnCopyOffloadStreamCompletion() {
-    if (!this->copyOffloadStreamUsed || !this->latestFlushIsDualCopyOffload || !hasInOrderDependencies()) {
+    if (!this->isCopyOffloadStreamUsed() || !this->latestFlushIsDualCopyOffload || !hasInOrderDependencies()) {
         return;
     }
 
@@ -2512,6 +2602,22 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendRecordedBcsSplit(void *d
         return subCmdList->CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(params.dst, params.src, sizeParam, hSignalEventParam, 0u, nullptr, memoryCopyParams);
     };
 
+    const bool waitEventsInMainStream = (memoryCopyParams.waitEventsParameters.outWaitCmds != nullptr) && (numWaitEvents > 0);
+    if (waitEventsInMainStream) {
+        CmdListWaitEventParameters mainStreamWaitEventsParameters = {
+            .outWaitCmds = memoryCopyParams.waitEventsParameters.outWaitCmds,
+            .skipAddingWaitEventsToResidency = memoryCopyParams.waitEventsParameters.skipAddingWaitEventsToResidency,
+        };
+        auto ret = addEventsToCmdList(numWaitEvents, phWaitEvents, mainStreamWaitEventsParameters);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return ret;
+        }
+        numWaitEvents = 0;
+        phWaitEvents = nullptr;
+    }
+
+    signalInOrderCounterForCrossEngineWait(waitEventsInMainStream);
+
     BcsSplitParams::CopyParams copyParams = BcsSplitParams::MemCopy{dstptr, srcptr};
     return this->device->bcsSplit->template appendRecordedInOrderSplitCall<gfxCoreFamily>(this, copyParams, size, hSignalEvent, numWaitEvents, phWaitEvents, splitCall);
 }
@@ -2550,10 +2656,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *dstptr,
 
     auto allocSize = NEO::getIfValid(memoryCopyParams.bcsSplitTotalDstSize, size);
     auto dstAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseDstPtr, dstptr), allocSize, dstAllocInfo, {.sharedSystemEnabled = sharedSystemEnabled, .copyOffload = isCopyOffloadEnabled()});
-    auto srcAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseSrcPtr, srcptr), allocSize, srcAllocInfo, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true, .copyOffload = isCopyOffloadEnabled()});
+    auto srcAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseSrcPtr, srcptr), allocSize, srcAllocInfo, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true, .copyOffload = isCopyOffloadEnabled(), .checkRemoteRead = true});
 
-    memoryCopyParams.isDstSystemOrRemote = isDstSystemOrRemoteAlloc(dstAllocationStruct.svmAllocData);
-    bool remoteCopy = isRemoteAlloc(srcAllocationStruct.svmAllocData) || isRemoteAlloc(dstAllocationStruct.svmAllocData);
+    if (isRemoteReadDenied(srcAllocationStruct.svmAllocData)) [[unlikely]] {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+
+    memoryCopyParams.isDstRemote = isRemoteAlloc(dstAllocationStruct.svmAllocData);
+    bool remoteCopy = isRemoteAlloc(srcAllocationStruct.svmAllocData) || memoryCopyParams.isDstRemote;
 
     if (memoryCopyParams.bscSplitEnabled) {
         dstAllocationStruct.offset += ptrDiff(dstptr, memoryCopyParams.bcsSplitBaseDstPtr);
@@ -2565,8 +2675,8 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *dstptr,
     }
 
     if (this->frontEndControllerEnabled) {
-        auto result = appendFrontEndCopy(dstAllocationStruct.alloc, dstAllocationStruct.offset,
-                                         srcAllocationStruct.alloc, srcAllocationStruct.offset,
+        auto result = appendFrontEndCopy(dstAllocationStruct.alloc, static_cast<size_t>(getOffsetFromAllocationBase(dstAllocationStruct)),
+                                         srcAllocationStruct.alloc, static_cast<size_t>(getOffsetFromAllocationBase(srcAllocationStruct)),
                                          size, hSignalEvent, numWaitEvents, phWaitEvents, memoryCopyParams);
         if (result != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
             return result;
@@ -2581,14 +2691,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *dstptr,
     emitMemAdviseForSystemCopy(dstAllocationStruct, size);
     emitMemAdviseForSystemCopy(srcAllocationStruct, size);
 
-    if (!memoryCopyParams.copyOffloadAllowed) {
+    if (!memoryCopyParams.copyOffloadAllowed && !memoryCopyParams.copyOffloadDisallowed) {
         bool imageToBuffer = false;
         bool shouldUseCopyOffload = this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer) || doParamsRequireCopyOnly(memoryCopyParams);
         memoryCopyParams.copyOffloadAllowed = isCopyOffloadAllowed(srcAllocationStruct.alloc, dstAllocationStruct.alloc, remoteCopy, size <= BlitterConstants::maxD2DBcsCopySize, 0) && shouldUseCopyOffload;
     }
 
     const bool isCopyOnlyEnabled = isCopyOnly(memoryCopyParams.copyOffloadAllowed);
-    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, this->copyOffloadWriteStreamAllowed && isCopyOffloadWriteOutsideOfDevice(dstAllocInfo ? dstAllocInfo->explicitAlloc : nullptr, dstAllocationStruct.svmAllocData));
     const bool inOrderCopyOnlySignalingAllowed = this->isInOrderExecutionEnabled() && !memoryCopyParams.forceDisableCopyOnlyInOrderSignaling && isCopyOnlyEnabled;
 
     uint32_t kernelCounter = 0;
@@ -2640,7 +2750,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *dstptr,
             kernelCounter = 1;
         }
 
-        if (middleSizeBytes >= this->minMiddleSizeForBuiltinBufferCopyWith8ByteAccess) {
+        const bool localToLocalCopy = srcAllocationStruct.alloc && dstAllocationStruct.alloc &&
+                                      srcAllocationStruct.alloc->isAllocatedInLocalMemoryPool() &&
+                                      dstAllocationStruct.alloc->isAllocatedInLocalMemoryPool();
+        if (localToLocalCopy && middleSizeBytes >= this->minMiddleSizeForBuiltinBufferCopyWith8ByteAccess) {
             middleElSize = sizeof(uint32_t) * 2;
             middleCopyKernel = BufferBuiltIn::copyBufferToBufferMiddle8Bytes;
         }
@@ -2765,7 +2878,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopy(void *dstptr,
             dispatchInOrderPostOperationBarrier(signalEvent, dcFlush, isCopyOnlyEnabled);
             appendSignalInOrderDependencyCounter(signalEvent, isDualStreamCopyOffloadOperation(memoryCopyParams.copyOffloadAllowed), false, false, false);
         } else if ((!useAdditionalBlitProperties || size == 0) && isCopyOnlyEnabled && Event::isAggregatedEvent(signalEvent)) {
-            appendSignalAggregatedEventAtomic(*signalEvent, isCopyOnlyEnabled);
+            appendSignalAggregatedEventAtomic(*signalEvent, isCopyOnlyEnabled, memoryCopyParams.forceAggregatedEventIncValue);
         }
 
         if (!isCopyOnlyEnabled || inOrderCopyOnlySignalingAllowed) {
@@ -2829,7 +2942,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyRegion(void *d
     size_t srcAllocSize = NEO::getIfValid(memoryCopyParams.bcsSplitTotalSrcSize, srcSize);
 
     auto dstAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseDstPtr, dstPtr), dstAllocSize, nullptr, {.sharedSystemEnabled = sharedSystemEnabled, .copyOffload = isCopyOffloadEnabled()});
-    auto srcAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseSrcPtr, srcPtr), srcAllocSize, nullptr, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true, .copyOffload = isCopyOffloadEnabled()});
+    auto srcAllocationStruct = resolveAlignedAllocation(this->device, NEO::getIfValid(memoryCopyParams.bcsSplitBaseSrcPtr, srcPtr), srcAllocSize, nullptr, {.sharedSystemEnabled = sharedSystemEnabled, .hostCopyAllowed = true, .copyOffload = isCopyOffloadEnabled(), .checkRemoteRead = true});
+
+    if (isRemoteReadDenied(srcAllocationStruct.svmAllocData)) [[unlikely]] {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
 
     bool remoteCopy = isRemoteAlloc(srcAllocationStruct.svmAllocData) || isRemoteAlloc(dstAllocationStruct.svmAllocData);
 
@@ -2863,7 +2980,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyRegion(void *d
     bool shouldUseCopyOffload = this->isCopyOffloadForFillOrStagingPreferred(imageToBuffer);
     memoryCopyParams.copyOffloadAllowed = isCopyOffloadAllowed(srcAllocationStruct.alloc, dstAllocationStruct.alloc, remoteCopy, std::max(srcSize, dstSize) <= BlitterConstants::maxD2DBcsCopySize, 0) && shouldUseCopyOffload;
     const bool isCopyOnlyEnabled = isCopyOnly(memoryCopyParams.copyOffloadAllowed);
-    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+    CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, this->copyOffloadWriteStreamAllowed && isCopyOffloadWriteOutsideOfDevice(nullptr, dstAllocationStruct.svmAllocData));
     const bool inOrderCopyOnlySignalingAllowed = this->isInOrderExecutionEnabled() && !memoryCopyParams.forceDisableCopyOnlyInOrderSignaling && isCopyOnlyEnabled;
 
     auto builtInMode = this->defaultBuiltInMode;
@@ -2911,7 +3028,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryCopyRegion(void *d
                 .apiRequiredExternalGraphEvent = false};
             handleInOrderDependencyCounter(signalEvent, inOrderDependencyParams);
         } else if ((!useAdditionalBlitProperties || srcRegion->width == 0) && isCopyOnlyEnabled && Event::isAggregatedEvent(signalEvent)) {
-            appendSignalAggregatedEventAtomic(*signalEvent, isCopyOnlyEnabled);
+            appendSignalAggregatedEventAtomic(*signalEvent, isCopyOnlyEnabled, memoryCopyParams.forceAggregatedEventIncValue);
         }
     } else {
         CmdListHandleInOrderDependencyParams inOrderDependencyParams{
@@ -3217,7 +3334,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendMemoryFill(void *ptr,
     }
 
     if (isCopyOnly(memoryCopyParams.copyOffloadAllowed)) {
-        CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams);
+        CopyOffloadStreamScope copyOffloadStreamScope(*this, memoryCopyParams, false);
         auto status = appendBlitFill(ptr, pattern, patternSize, size, signalEvent, numWaitEvents, phWaitEvents, memoryCopyParams);
         addToMappedEventList(signalEvent);
         return status;
@@ -3550,13 +3667,14 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendBlitFill(void *ptr, cons
         }
         NEO::BlitProperties blitProperties;
         bool useAdditionalTimestamp = false;
+        const bool highPriority = isHighPriorityImmediateCmdList();
         if (gpuAllocation) {
             auto offset = getAllocationOffsetForAppendBlitFill(ptr, *gpuAllocation);
 
             commandContainer.addToResidencyContainer(gpuAllocation);
 
             blitProperties = NEO::BlitProperties::constructPropertiesForMemoryFill(gpuAllocation, 0, size, patternToCommand, patternSize, offset);
-            size_t nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForColorFill(blitProperties.copySize, patternSize, neoDevice->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed);
+            size_t nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForColorFill(blitProperties.copySize, patternSize, neoDevice->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed, highPriority);
             useAdditionalTimestamp = nBlits > 1;
         } else if (sharedSystemEnabled) {
             if (NEO::debugManager.flags.EmitMemAdvisePriorToCopyForNonUsm.get() == 1) {
@@ -3571,7 +3689,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendBlitFill(void *ptr, cons
             commandContainer.addToResidencyContainer(gpuAllocation);
 
             blitProperties = NEO::BlitProperties::constructPropertiesForMemoryFill(gpuAllocation, 0, size, patternToCommand, patternSize, 0ul);
-            size_t nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForColorFill(blitProperties.copySize, patternSize, neoDevice->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed);
+            size_t nBlits = NEO::BlitCommandsHelper<GfxFamily>::getNumberOfBlitsForColorFill(blitProperties.copySize, patternSize, neoDevice->getRootDeviceEnvironmentRef(), blitProperties.isSystemMemoryPoolUsed, highPriority);
             useAdditionalTimestamp = nBlits > 1;
         } else {
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -3583,7 +3701,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendBlitFill(void *ptr, cons
             setAdditionalBlitProperties(blitProperties, signalEvent, 0, useAdditionalTimestamp);
         }
         blitProperties.computeStreamPartitionCount = this->partitionCount;
-        blitProperties.highPriority = isHighPriorityImmediateCmdList();
+        blitProperties.highPriority = highPriority;
 
         const auto blitPauses = this->selectBlitPauses(memoryCopyParams.copyOffloadAllowed);
         if (blitPauses.beforeWorkload) [[unlikely]] {
@@ -3731,6 +3849,9 @@ inline AlignedAllocationData CommandListCoreFamily<gfxCoreFamily>::resolveAligne
     }
 
     if (svmAllocFound) {
+        if (flags.checkRemoteRead && isRemoteReadDenied(svmAlloc)) [[unlikely]] {
+            return {.svmAllocData = svmAlloc};
+        }
         return alignSvmAllocationData(device, svmAlloc, buffer, bufferSize, sourcePtr, sshAlignmentOffset);
     }
 
@@ -3826,6 +3947,8 @@ AlignedAllocationData CommandListCoreFamily<gfxCoreFamily>::alignCachedHostAlloc
         hostAllocCpuPtr = alignDown(hostAllocCpuPtr, NEO::EncodeSurfaceState<GfxFamily>::getSurfaceBaseAddressAlignment());
         auto allignedPtrOffset = sourcePtr - hostAllocCpuPtr;
         alignedPtr = ptrOffset(alignedPtr, allignedPtrOffset);
+    } else {
+        sshAlignmentOffset = static_cast<size_t>(cachedHostAlloc->getGpuAddress()) - alignedPtr;
     }
     return AlignedAllocationData::fromAllocation(nullptr, alignedPtr, sshAlignmentOffset, cachedHostAlloc, true);
 }
@@ -3842,20 +3965,24 @@ inline size_t CommandListCoreFamily<gfxCoreFamily>::getAllocationOffsetForAppend
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-inline uint32_t CommandListCoreFamily<gfxCoreFamily>::getRegionOffsetForAppendMemoryCopyBlitRegion(AlignedAllocationData *allocationData) {
-    if (allocationData->alloc) {
-        uint64_t ptr = allocationData->alignedAllocationPtr + allocationData->offset;
-        uint64_t allocPtr = allocationData->alloc->getGpuAddress();
-        return static_cast<uint32_t>(ptr - allocPtr);
-    } else {
-        return static_cast<uint32_t>(allocationData->offset);
+inline uint64_t CommandListCoreFamily<gfxCoreFamily>::getOffsetFromAllocationBase(const AlignedAllocationData &allocationData) {
+    if (allocationData.alloc) {
+        return allocationData.alignedAllocationPtr + allocationData.offset - allocationData.alloc->getGpuAddress();
     }
+    return allocationData.offset;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-bool CommandListCoreFamily<gfxCoreFamily>::handleInOrderImplicitDependencies(bool relaxedOrderingAllowed, bool dualStreamCopyOffloadOperation) {
+inline uint32_t CommandListCoreFamily<gfxCoreFamily>::getRegionOffsetForAppendMemoryCopyBlitRegion(AlignedAllocationData *allocationData) {
+    return static_cast<uint32_t>(getOffsetFromAllocationBase(*allocationData));
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+ze_result_t CommandListCoreFamily<gfxCoreFamily>::handleInOrderImplicitDependencies(bool relaxedOrderingAllowed, bool dualStreamCopyOffloadOperation, bool &inOrderDependenciesSent) {
+    inOrderDependenciesSent = false;
+
     if (dualStreamCopyOffloadOperation || relaxedOrderingAllowed) {
-        auto ret = this->flushInOrderCounterSignal();
+        const auto ret = this->flushInOrderCounterSignal();
         if (ret != ZE_RESULT_SUCCESS) {
             return ret;
         }
@@ -3865,7 +3992,7 @@ bool CommandListCoreFamily<gfxCoreFamily>::handleInOrderImplicitDependencies(boo
         if (inOrderExecInfo->isCounterAlreadyDone(inOrderExecInfo->getCounterValue(), inOrderExecInfo->getAllocationOffset())) {
             this->latestOperationHasCbEventWithProfiling = false;
             this->implicitDependencyOnPreviousCsrPending = false;
-            return false;
+            return ZE_RESULT_SUCCESS;
         }
 
         if (relaxedOrderingAllowed) {
@@ -3882,12 +4009,13 @@ bool CommandListCoreFamily<gfxCoreFamily>::handleInOrderImplicitDependencies(boo
 
         this->latestOperationHasCbEventWithProfiling = false;
         this->implicitDependencyOnPreviousCsrPending = false;
-        return true;
+        inOrderDependenciesSent = true;
+        return ZE_RESULT_SUCCESS;
     }
 
     this->latestOperationHasCbEventWithProfiling = false;
     this->implicitDependencyOnPreviousCsrPending = false;
-    return false;
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -3900,7 +4028,10 @@ inline ze_result_t CommandListCoreFamily<gfxCoreFamily>::addEventsToCmdList(uint
     }
 
     if (waitEventsParameters.waitForImplicitInOrderDependency) {
-        inOrderDependenciesSent = handleInOrderImplicitDependencies(waitEventsParameters.relaxedOrderingAllowed, waitEventsParameters.dualStreamCopyOffloadOperation);
+        const auto ret = this->handleInOrderImplicitDependencies(waitEventsParameters.relaxedOrderingAllowed, waitEventsParameters.dualStreamCopyOffloadOperation, inOrderDependenciesSent);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return ret;
+        }
     }
 
     if (waitEventsParameters.relaxedOrderingAllowed && numWaitEvents > 0 && !inOrderDependenciesSent) {
@@ -3936,7 +4067,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendSignalEvent(ze_event_han
     }
 
     if (this->isInOrderExecutionEnabled()) {
-        handleInOrderImplicitDependencies(signalEventParameters.relaxedOrderingDispatch, false);
+        bool inOrderDependenciesSent = false;
+        const auto ret = this->handleInOrderImplicitDependencies(signalEventParameters.relaxedOrderingDispatch, false, inOrderDependenciesSent);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return ret;
+        }
     }
 
     event->resetPacketsUsedCount();
@@ -4200,7 +4335,11 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendWaitOnEvents(uint32_t nu
     const bool dualStreamCopyOffload = isDualStreamCopyOffloadOperation(waitEventParams.dualStreamCopyOffloadOperation);
 
     if (this->isInOrderExecutionEnabled() && waitEventParams.apiRequest) {
-        handleInOrderImplicitDependencies(false, dualStreamCopyOffload);
+        bool inOrderDependenciesSent = false;
+        const auto ret = this->handleInOrderImplicitDependencies(false, dualStreamCopyOffload, inOrderDependenciesSent);
+        if (ret != ZE_RESULT_SUCCESS) {
+            return ret;
+        }
     }
 
     for (uint32_t i = 0; i < numEvents; i++) {
@@ -4309,21 +4448,21 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSdiInOrderCounterSignalling(uin
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamily<gfxCoreFamily>::appendSignalAggregatedEventAtomic(Event &event, bool dualStreamCopyOffload) {
-    using ATOMIC_OPCODES = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODES;
+void CommandListCoreFamily<gfxCoreFamily>::appendSignalAggregatedEventAtomic(Event &event, bool dualStreamCopyOffload, uint64_t forceIncValue) {
+    using ATOMIC_OPCODE = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename GfxFamily::MI_ATOMIC::DATA_SIZE;
 
     auto partitionCountForAtomic = dualStreamCopyOffload ? 1u : this->partitionCount;
 
-    auto incValue = event.getInOrderIncrementValue(partitionCountForAtomic);
+    auto incValue = (forceIncValue > 0) ? forceIncValue : event.getInOrderIncrementValue(partitionCountForAtomic);
 
-    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*commandContainer.getCommandStream(), event.getInOrderExecEventHelper().getBaseDeviceAddress(), ATOMIC_OPCODES::ATOMIC_8B_ADD,
+    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*commandContainer.getCommandStream(), event.getInOrderExecEventHelper().getBaseDeviceAddress(), ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_ADD8B,
                                                   DATA_SIZE::DATA_SIZE_QWORD, 0, 0, incValue, 0);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandListCoreFamily<gfxCoreFamily>::appendSignalInOrderDependencyCounter(Event *signalEvent, bool copyOffloadOperation, bool stall, bool textureFlushRequired, bool skipAggregatedEventSignaling) {
-    using ATOMIC_OPCODES = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODES;
+    using ATOMIC_OPCODE = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename GfxFamily::MI_ATOMIC::DATA_SIZE;
 
     UNRECOVERABLE_IF(isNonDualStreamCopyOffloadOperation(copyOffloadOperation));
@@ -4360,7 +4499,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSignalInOrderDependencyCounter(
         encodeMiFlush(deviceAllocGpuVa + inOrderExecInfo->getAllocationOffset(), signalValue, args);
 
     } else if (this->inOrderAtomicSignalingEnabled) {
-        NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, deviceAllocGpuVa, ATOMIC_OPCODES::ATOMIC_8B_ADD,
+        NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, deviceAllocGpuVa, ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_ADD8B,
                                                       DATA_SIZE::DATA_SIZE_QWORD, 0, 0, getInOrderAtomicSignallingValue(!copyOffloadOperation), 0);
 
     } else {
@@ -4370,11 +4509,11 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSignalInOrderDependencyCounter(
     inOrderExecInfo->setProgrammedCounterValue(signalValue);
 
     if (inOrderExecInfo->isHostStorageDuplicated()) {
-        appendSdiInOrderCounterSignalling(inOrderExecInfo->getBaseHostGpuAddress(), signalValue, copyOffloadOperation);
+        appendSdiInOrderCounterSignalling(inOrderExecInfo->getBaseHostGpuAddress(getInOrderHostCounterSlot(copyOffloadOperation)), signalValue, copyOffloadOperation);
     }
 
     if (!skipAggregatedEventSignaling && Event::isAggregatedEvent(signalEvent)) {
-        appendSignalAggregatedEventAtomic(*signalEvent, copyOffloadOperation);
+        appendSignalAggregatedEventAtomic(*signalEvent, copyOffloadOperation, 0);
     }
 
     const bool interruptModeEmit = (NEO::debugManager.flags.ProgramUserInterruptOnResolvedDependency.get() == 1 || isCopyOnly(copyOffloadOperation)) && signalEvent && signalEvent->isInterruptModeEnabled();
@@ -4605,7 +4744,10 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendQueryKernelTimestamps(
     }
     commandContainer.addToResidencyContainer(dstPtrAllocationStruct.alloc);
 
-    std::unique_ptr<EventData[]> timestampsData = std::make_unique_for_overwrite<EventData[]>(numEvents);
+    if (this->queryKernelTimestampsHostData.size() < numEvents) {
+        this->queryKernelTimestampsHostData.resize(numEvents);
+    }
+    EventData *timestampsData = this->queryKernelTimestampsHostData.data();
 
     for (uint32_t i = 0u; i < numEvents; ++i) {
         auto event = Event::fromHandle(phEvents[i]);
@@ -4615,32 +4757,18 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendQueryKernelTimestamps(
         timestampsData[i].timestampSizeInDw = event->getTimestampSizeInDw();
     }
 
-    size_t alignedSize = alignUp<size_t>(sizeof(EventData) * numEvents, MemoryConstants::pageSize64k);
-    NEO::AllocationType allocationType = NEO::AllocationType::gpuTimestampDeviceBuffer;
-    auto devices = device->getNEODevice()->getDeviceBitfield();
-    NEO::AllocationProperties allocationProperties{device->getRootDeviceIndex(),
-                                                   true,
-                                                   alignedSize,
-                                                   allocationType,
-                                                   devices.count() > 1,
-                                                   false,
-                                                   devices};
-
-    NEO::GraphicsAllocation *timestampsGPUData = device->getDriverHandle()->getMemoryManager()->allocateGraphicsMemoryWithProperties(allocationProperties);
-
-    UNRECOVERABLE_IF(timestampsGPUData == nullptr);
+    const size_t timestampsDataSize = sizeof(EventData) * numEvents;
+    size_t timestampsDataOffset = 0;
+    NEO::GraphicsAllocation *timestampsGPUData = reserveQueryKernelTimestampsData(timestampsDataSize, timestampsDataOffset);
 
     commandContainer.addToResidencyContainer(timestampsGPUData);
-    if (isImmediateType()) {
-        auto csr = this->getCsr(false);
-        csr->getInternalAllocationStorage()->storeAllocationWithTaskCount(std::unique_ptr<NEO::GraphicsAllocation>(timestampsGPUData), NEO::AllocationUsage::TEMPORARY_ALLOCATION, csr->peekTaskCount() + 1);
-    } else {
-        commandContainer.getDeallocationContainer().push_back(timestampsGPUData);
-    }
 
-    bool result = device->getDriverHandle()->getMemoryManager()->copyMemoryToAllocation(timestampsGPUData, 0, timestampsData.get(), sizeof(EventData) * numEvents);
+    bool result = device->getDriverHandle()->getMemoryManager()->copyMemoryToAllocation(timestampsGPUData, timestampsDataOffset, timestampsData, timestampsDataSize);
 
     UNRECOVERABLE_IF(!result);
+
+    auto *uploadCsr = isImmediateType() ? getCsr(false) : device->getNEODevice()->getDefaultEngine().commandStreamReceiver;
+    uploadCsr->writeAllocationChunkToSimulation(*timestampsGPUData, timestampsDataOffset, timestampsDataSize);
 
     Kernel *builtinKernel = nullptr;
     auto useOnlyGlobalTimestampsValue = this->useOnlyGlobalTimestamps ? 1u : 0u;
@@ -4692,7 +4820,7 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendQueryKernelTimestamps(
 
     auto dstValPtr = static_cast<uintptr_t>(dstPtrAllocationStruct.alignedAllocationPtr + dstPtrAllocationStruct.offset);
 
-    builtinKernel->setArgBufferWithAlloc(0u, static_cast<uintptr_t>(timestampsGPUData->getGpuAddress()), timestampsGPUData, nullptr);
+    builtinKernel->setArgBufferWithAlloc(0u, static_cast<uintptr_t>(timestampsGPUData->getGpuAddress() + timestampsDataOffset), timestampsGPUData, nullptr);
     builtinKernel->setArgBufferWithAlloc(1, dstValPtr, dstPtrAllocationStruct.alloc, nullptr);
 
     auto dstAllocationType = dstPtrAllocationStruct.alloc->getAllocationType();
@@ -4993,13 +5121,10 @@ inline size_t CommandListCoreFamily<gfxCoreFamily>::getTotalSizeForCopyRegion(co
     return hostPtrSize;
 }
 
-inline NEO::MemoryPool getMemoryPoolFromAllocDataForSplit(bool allocFound, const NEO::SvmAllocationData *allocData) {
-    if (allocFound) {
-        return allocData->gpuAllocations.getDefaultGraphicsAllocation()->getMemoryPool();
-    } else if (NEO::debugManager.flags.SplitBcsCopyHostptr.get() != 0) {
-        return NEO::MemoryPool::system4KBPages;
-    }
-    return NEO::MemoryPool::memoryNull;
+inline bool isLocalMemoryForSplit(bool allocFound, const NEO::SvmAllocationData *allocData) {
+    return allocFound &&
+           (allocData->memoryType != InternalMemoryType::hostUnifiedMemory) &&
+           !NEO::MemoryPoolHelper::isSystemMemoryPool(allocData->gpuAllocations.getDefaultGraphicsAllocation()->getMemoryPool());
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -5014,9 +5139,22 @@ bool CommandListCoreFamily<gfxCoreFamily>::isRemoteAlloc(NEO::SvmAllocationData 
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
+inline bool CommandListCoreFamily<gfxCoreFamily>::isRemoteReadDenied(const NEO::SvmAllocationData *allocData) {
+    return allocData && allocData->remoteReadDenied;
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
 bool CommandListCoreFamily<gfxCoreFamily>::isDstSystemOrRemoteAlloc(NEO::SvmAllocationData *allocData) const {
     const bool isHostUsm = allocData && allocData->memoryType == InternalMemoryType::hostUnifiedMemory;
     return isHostUsm || isRemoteAlloc(allocData);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandListCoreFamily<gfxCoreFamily>::isCopyOffloadWriteOutsideOfDevice(const NEO::GraphicsAllocation *explicitDstAlloc, NEO::SvmAllocationData *dstAllocData) const {
+    if (explicitDstAlloc) {
+        return NEO::MemoryPoolHelper::isSystemMemoryPool(explicitDstAlloc->getMemoryPool()) || (explicitDstAlloc->getRootDeviceIndex() != this->device->getRootDeviceIndex());
+    }
+    return (dstAllocData == nullptr) || isDstSystemOrRemoteAlloc(dstAllocData);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -5030,23 +5168,22 @@ bool CommandListCoreFamily<gfxCoreFamily>::isAppendSplitNeeded(void *dstPtr, con
     bool srcAllocFound = this->device->getDriverHandle()->findAllocationDataForRange(const_cast<void *>(srcPtr), size, srcAllocData);
     bool dstAllocFound = this->device->getDriverHandle()->findAllocationDataForRange(dstPtr, size, dstAllocData);
 
-    auto srcMemoryPool = getMemoryPoolFromAllocDataForSplit(srcAllocFound, srcAllocData);
-    auto dstMemoryPool = getMemoryPoolFromAllocDataForSplit(dstAllocFound, dstAllocData);
-    for (const auto memoryPool : {srcMemoryPool, dstMemoryPool}) {
-        if (memoryPool == NEO::MemoryPool::memoryNull) {
-            return false;
-        }
+    if (isRemoteReadDenied(srcAllocData)) [[unlikely]] {
+        return false;
     }
 
-    bool remoteCopy = isRemoteAlloc(srcAllocData) || isRemoteAlloc(dstAllocData);
+    if ((!srcAllocFound || !dstAllocFound) && (NEO::debugManager.flags.SplitBcsCopyHostptr.get() == 0)) {
+        return false;
+    }
 
-    return this->isAppendSplitNeeded(dstMemoryPool, srcMemoryPool, size, directionOut, remoteCopy);
+    return this->isAppendSplitNeeded(isLocalMemoryForSplit(dstAllocFound, dstAllocData), isLocalMemoryForSplit(srcAllocFound, srcAllocData), size, directionOut, isRemoteAlloc(dstAllocData), isRemoteAlloc(srcAllocData));
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-inline bool CommandListCoreFamily<gfxCoreFamily>::isAppendSplitNeeded(NEO::MemoryPool dstPool, NEO::MemoryPool srcPool, size_t size, NEO::TransferDirection &directionOut, bool remoteCopy) {
-    directionOut = NEO::createTransferDirection(!NEO::MemoryPoolHelper::isSystemMemoryPool(srcPool), !NEO::MemoryPoolHelper::isSystemMemoryPool(dstPool), remoteCopy);
-    bool directionSupported = transferDirectionRequiresBcsSplit(directionOut);
+inline bool CommandListCoreFamily<gfxCoreFamily>::isAppendSplitNeeded(bool dstLocal, bool srcLocal, size_t size, NEO::TransferDirection &directionOut, bool dstRemote, bool srcRemote) {
+    directionOut = NEO::createTransferDirection(srcLocal, dstLocal, srcRemote || dstRemote);
+    const bool isRemoteRead = srcRemote && !dstRemote && dstLocal;
+    bool directionSupported = transferDirectionRequiresBcsSplit(directionOut, isRemoteRead);
 
     if (NEO::debugManager.flags.SplitBcsTransferDirectionMask.get() != -1) {
         directionSupported = (1 << static_cast<int32_t>(directionOut)) & NEO::debugManager.flags.SplitBcsTransferDirectionMask.get();
@@ -5062,7 +5199,7 @@ inline bool CommandListCoreFamily<gfxCoreFamily>::isAppendSplitNeeded(NEO::Memor
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-bool CommandListCoreFamily<gfxCoreFamily>::transferDirectionRequiresBcsSplit(NEO::TransferDirection direction) const {
+bool CommandListCoreFamily<gfxCoreFamily>::transferDirectionRequiresBcsSplit(NEO::TransferDirection direction, bool isRemoteRead) const {
     return (direction != NEO::TransferDirection::localToLocal);
 }
 
@@ -5334,7 +5471,8 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendWaitOnMemory(void *desc,
     UNRECOVERABLE_IF(srcAllocationStruct.alloc == nullptr);
 
     if (this->isInOrderExecutionEnabled()) {
-        handleInOrderImplicitDependencies(false, false);
+        bool inOrderDependenciesSent = false;
+        this->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent);
     }
 
     if (!handleCounterBasedEventOperations(signalEvent, false)) {
@@ -5418,7 +5556,8 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendWriteToMemory(void *desc
     commandContainer.addToResidencyContainer(dstAllocationStruct.alloc);
 
     if (this->isInOrderExecutionEnabled()) {
-        handleInOrderImplicitDependencies(false, false);
+        bool inOrderDependenciesSent = false;
+        this->handleInOrderImplicitDependencies(false, false, inOrderDependenciesSent);
     }
 
     const uint64_t gpuAddress = static_cast<uint64_t>(dstAllocationStruct.alignedAllocationPtr);
@@ -5512,15 +5651,16 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendSignalExternalSemaphores
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamily<gfxCoreFamily>::allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) {
+ze_result_t CommandListCoreFamily<gfxCoreFamily>::allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) {
     L0::KernelImp *kernelImp = static_cast<KernelImp *>(kernel);
     if (sizePerHwThread != 0U && kernelImp->getParentModule().shouldAllocatePrivateMemoryPerDispatch()) {
-        allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, ownedPrivateAllocations);
+        return allocateOrReuseKernelPrivateMemory(kernel, sizePerHwThread, ownedPrivateAllocations);
     }
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamily<gfxCoreFamily>::allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse) {
+ze_result_t CommandListCoreFamily<gfxCoreFamily>::allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse) {
     L0::KernelImp *kernelImp = static_cast<KernelImp *>(kernel);
     NEO::GraphicsAllocation *privateAlloc = nullptr;
 
@@ -5535,10 +5675,14 @@ void CommandListCoreFamily<gfxCoreFamily>::allocateOrReuseKernelPrivateMemory(Ke
     }
     if (!allocToReuseFound) {
         privateAlloc = kernelImp->allocatePrivateMemoryGraphicsAllocation();
+        if (privateAlloc == nullptr) {
+            return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         privateAllocsToReuse.push_back({sizePerHwThread, privateAlloc});
     }
     this->commandContainer.addToResidencyContainer(privateAlloc);
     kernel->patchCrossthreadDataWithPrivateAllocation(privateAlloc);
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -5808,7 +5952,7 @@ bool CommandListCoreFamily<gfxCoreFamily>::handleCounterBasedEventOperations(Eve
                                    (signalEvent->isCounterBased() && signalEvent->isKmdWaitModeEnabled());
     if (!isImmediateType() && assignCsrOnSubmit) {
         // event signaled from copy offload stream gets csr assigned at submission of copy offload stream
-        auto submittedCmdList = this->copyOffloadStreamRecordingActive ? this->copyOffloadSubCmdList : this;
+        auto submittedCmdList = this->copyOffloadStreamRecordingActive ? this->copyOffloadSubCmdLists[this->activeCopyOffloadQueueIndex] : this;
         submittedCmdList->addInterruptEvent(signalEvent);
     }
 
@@ -5842,7 +5986,8 @@ template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandListCoreFamily<gfxCoreFamily>::encodeMiFlush(uint64_t immediateDataGpuAddress, uint64_t immediateData, NEO::MiFlushArgs &args) {
     args.waArgs.isWaRequired &= args.commandWithPostSync;
     auto isDummyBlitRequired = NEO::BlitCommandsHelper<GfxFamily>::isDummyBlitWaNeeded(args.waArgs);
-    NEO::EncodeMiFlushDW<GfxFamily>::programWithWa(*commandContainer.getCommandStream(), immediateDataGpuAddress, immediateData, args);
+    auto postSyncGpuAddress = device->getNEODevice()->getGmmHelper()->decanonize(immediateDataGpuAddress);
+    NEO::EncodeMiFlushDW<GfxFamily>::programWithWa(*commandContainer.getCommandStream(), postSyncGpuAddress, immediateData, args);
     if (isDummyBlitRequired) {
         const auto &rootDeviceEnvironment = device->getNEODevice()->getRootDeviceEnvironment();
         auto dummyAllocation = rootDeviceEnvironment.getDummyAllocation();
@@ -5876,7 +6021,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSynchronizedDispatchInitializat
 template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandListCoreFamily<gfxCoreFamily>::appendFullSynchronizedDispatchInit() {
     using MI_ATOMIC = typename GfxFamily::MI_ATOMIC;
-    using ATOMIC_OPCODES = typename MI_ATOMIC::ATOMIC_OPCODES;
+    using ATOMIC_OPCODE = typename MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename MI_ATOMIC::DATA_SIZE;
 
     constexpr size_t conditionalDataMemBbStartSize = NEO::EncodeBatchBufferStartOrEnd<GfxFamily>::getCmdSizeConditionalDataMemBatchBufferStart(false);
@@ -5902,7 +6047,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendFullSynchronizedDispatchInit() 
         // Try acquire token
         uint64_t acquireTokenCmdBufferVa = cmdStream->getCurrentGpuAddressPosition();
         NEO::EncodeMiPredicate<GfxFamily>::encode(*cmdStream, NEO::MiPredicateType::disable);
-        NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODES::ATOMIC_8B_CMP_WR,
+        NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_CMPWR8B,
                                                       DATA_SIZE::DATA_SIZE_QWORD, 1, 1, 0, tokenInitialValue);
 
         // If token acquired, jump to the end
@@ -5947,7 +6092,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSynchronizedDispatchCleanupSect
     }
 
     using MI_ATOMIC = typename GfxFamily::MI_ATOMIC;
-    using ATOMIC_OPCODES = typename MI_ATOMIC::ATOMIC_OPCODES;
+    using ATOMIC_OPCODE = typename MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename MI_ATOMIC::DATA_SIZE;
 
     auto cmdStream = commandContainer.getCommandStream();
@@ -5955,7 +6100,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSynchronizedDispatchCleanupSect
 
     const uint64_t queueIdToken = static_cast<uint64_t>(this->syncDispatchQueueId + 1) << 32;
 
-    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODES::ATOMIC_8B_DECREMENT, DATA_SIZE::DATA_SIZE_QWORD, 1, 1, 0, 0);
+    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_DEC8B, DATA_SIZE::DATA_SIZE_QWORD, 1, 1, 0, 0);
 
     if (!isInOrderExecutionEnabled()) {
         NEO::EncodeSemaphore<GfxFamily>::addMiSemaphoreWaitCommand(*cmdStream, syncAllocationGpuVa, 0u,
@@ -5963,7 +6108,7 @@ void CommandListCoreFamily<gfxCoreFamily>::appendSynchronizedDispatchCleanupSect
                                                                    false, false, false, true, this->device->getDeviceInfo().semaphore64bCmdSupport, nullptr);
     }
 
-    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODES::ATOMIC_8B_CMP_WR, DATA_SIZE::DATA_SIZE_QWORD, 1, 1, queueIdToken, 0);
+    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(*cmdStream, syncAllocationGpuVa, ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_CMPWR8B, DATA_SIZE::DATA_SIZE_QWORD, 1, 1, queueIdToken, 0);
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -6064,11 +6209,14 @@ void CommandListCoreFamily<gfxCoreFamily>::setupFlagsForBcsSplit(CmdListMemoryCo
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandListCoreFamily<gfxCoreFamily>::patchKernelProperties(CmdListKernelLaunchParams &launchParams, Kernel &kernel, const ze_group_count_t &threadGroupDimensions) {
+ze_result_t CommandListCoreFamily<gfxCoreFamily>::patchKernelProperties(CmdListKernelLaunchParams &launchParams, Kernel &kernel, const ze_group_count_t &threadGroupDimensions) {
     if (!launchParams.isKernelPatched) {
         kernel.patchGlobalOffset();
         kernel.patchRegionParams(launchParams, threadGroupDimensions);
-        this->allocateOrReuseKernelPrivateMemoryIfNeeded(&kernel, kernel.getKernelDescriptor().kernelAttributes.perHwThreadPrivateMemorySize);
+        auto result = this->allocateOrReuseKernelPrivateMemoryIfNeeded(&kernel, kernel.getKernelDescriptor().kernelAttributes.perHwThreadPrivateMemorySize);
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
 
         if (launchParams.isIndirect) {
             prepareIndirectParams(&threadGroupDimensions);
@@ -6082,6 +6230,7 @@ void CommandListCoreFamily<gfxCoreFamily>::patchKernelProperties(CmdListKernelLa
         }
         launchParams.isKernelPatched = true;
     }
+    return ZE_RESULT_SUCCESS;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -6129,6 +6278,7 @@ void CommandListCoreFamily<gfxCoreFamily>::calculateActiveScratchPatchElemsPatch
         encodeSize += dwordEncodeSize * sizeElemsCount;
     }
     activeScratchPatchElemsPatchSize = encodeSize;
+    patchedScratchAddress = 0;
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
@@ -6151,6 +6301,7 @@ void CommandListCoreFamily<gfxCoreFamily>::calculateTotalNoopSpacePatchSize() {
     if (currentNoopSpace > 0) {
         encodeSize = NEO::EncodeDataMemory<GfxFamily>::getCommandSizeForEncode(currentNoopSpace);
     }
+    encodeSize += this->eventsForRecordedBcsSplit.size() * NEO::EncodeDataMemory<GfxFamily>::getCommandSizeForEncode(sizeof(uint64_t));
     totalNoopSpacePatchSize = encodeSize;
 }
 

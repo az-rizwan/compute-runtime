@@ -11,6 +11,7 @@
 #include "shared/test/common/helpers/variable_backup.h"
 
 #include "level_zero/core/source/cmdlist/cmdlist_launch_params.h"
+#include "level_zero/core/test/unit_tests/fixtures/bcs_split_fixture.h"
 #include "level_zero/core/test/unit_tests/fixtures/device_fixture.h"
 #include "level_zero/core/test/unit_tests/fixtures/module_fixture.h"
 #include "level_zero/core/test/unit_tests/sources/mutable_cmdlist/mocks/mock_mutable_cmdlist.h"
@@ -44,7 +45,7 @@ struct MutableCommandListFixtureInit : public ModuleImmutableDataFixture {
     std::unique_ptr<MockImmutableData> prepareKernelImmData(uint32_t isaSize);
     std::unique_ptr<MockModule> prepareModule(MockImmutableData *immData);
     std::unique_ptr<MutableCommandList> createMutableCmdList();
-    Event *createTestEvent(bool cbEvent, bool signalScope, bool timestamp, bool externalMemory, bool externalFlag);
+    L0::Event *createTestEvent(bool cbEvent, bool signalScope, bool timestamp, bool externalMemory, bool externalFlag);
     void *allocateUsm(size_t size);
     void *allocateDeviceUsm(size_t size);
     NEO::GraphicsAllocation *getUsmAllocation(void *usm);
@@ -131,7 +132,7 @@ struct MutableCommandListFixtureInit : public ModuleImmutableDataFixture {
     std::vector<void *> usmAllocations;
     std::vector<void *> deviceUsmAllocations;
     std::vector<ze_event_handle_t> eventHandles;
-    std::vector<Event *> events;
+    std::vector<L0::Event *> events;
     std::vector<ze_event_pool_handle_t> eventPoolHandles;
     std::vector<void *> externalStorages;
 
@@ -192,6 +193,14 @@ struct MutableCommandListDualStreamCopyOffloadFixture : public MutableCommandLis
     void setUp();
 
     std::unique_ptr<VariableBackup<NEO::HardwareInfo>> hwInfoBackup;
+};
+
+struct MutableCommandListRecordedBcsSplitFixture : public MutableCommandListFixture<true, 0> {
+    void setUp();
+
+    static constexpr uint32_t numCopyEngines = 4;
+
+    RecordedBcsSplitSetup recordedBcsSplitSetup;
 };
 
 struct WhiteBoxMutableResidencyAllocations : public ::L0::MCL::MutableResidencyAllocations {

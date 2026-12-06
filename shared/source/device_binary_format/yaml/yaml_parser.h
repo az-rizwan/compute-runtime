@@ -124,19 +124,23 @@ constexpr const char *consumeNumberOrSign(ConstStringRef wholeText, const char *
     return parsePos;
 }
 
-constexpr const char *consumeNameIdentifier(ConstStringRef wholeText, const char *parsePos) {
+constexpr const char *consumeNameIdentifierCharacters(ConstStringRef wholeText, const char *parsePos) {
     auto parseEnd = wholeText.end();
-    if (isNameIdentifierBeginningCharacter(*parsePos)) {
-        auto it = parsePos + 1;
-        while (it < parseEnd) {
-            if (false == isNameIdentifierCharacter(*it)) {
-                if (false == isSeparationWhitespace(*it)) {
-                    break;
-                }
+    auto it = parsePos;
+    while (it < parseEnd) {
+        if (false == isNameIdentifierCharacter(*it)) {
+            if (false == isSeparationWhitespace(*it)) {
+                break;
             }
-            ++it;
         }
-        return it;
+        ++it;
+    }
+    return it;
+}
+
+constexpr const char *consumeNameIdentifier(ConstStringRef wholeText, const char *parsePos) {
+    if (isNameIdentifierBeginningCharacter(*parsePos)) {
+        return consumeNameIdentifierCharacters(wholeText, parsePos + 1);
     }
     return parsePos;
 }
@@ -220,7 +224,7 @@ constexpr bool operator!=(ConstStringRef matcher, Token token) {
 }
 
 constexpr bool operator==(Token token, char matcher) {
-    return ((matcher == token.traits.character0) & (token.len = 1U));
+    return ((matcher == token.traits.character0) & (token.len == 1U));
 }
 
 constexpr bool operator==(char matcher, Token token) {
@@ -498,6 +502,9 @@ struct YamlParser {
     }
 
     bool parse(const ConstStringRef text, std::string &outErrReason, std::string &outWarning) {
+        lines.clear();
+        tokens.clear();
+        nodes.clear();
         auto success = NEO::Yaml::tokenize(text, lines, tokens, outErrReason, outWarning);
         success = success && NEO::Yaml::buildTree(lines, tokens, nodes, outErrReason, outWarning);
         if (false == success) {
@@ -778,6 +785,9 @@ inline bool YamlParser::readValueChecked<bool>(const Node &node, bool &outValue)
 
 template <>
 inline bool YamlParser::readValueChecked<std::string>(const Node &node, std::string &outValue) const {
+    if (invalidTokenId == node.value) {
+        return false;
+    }
     const auto &token = tokens[node.value];
     if (Token::Type::literalString != token.traits.type) {
         return false;

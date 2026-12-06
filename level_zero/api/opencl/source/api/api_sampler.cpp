@@ -21,6 +21,7 @@
 #include "CL/cl.h"
 
 #include <limits>
+#include <set>
 
 namespace NEO {
 namespace LEO {
@@ -43,8 +44,7 @@ cl_sampler CL_API_CALL clCreateSampler(cl_context context,
         NEO::LEO::castToObject<NEO::LEO::Sampler>(sampler)->resetProperties();
     }
 
-    TRACING_EXIT(ClCreateSampler, &sampler);
-    return sampler;
+    return tracingScope.exit(sampler);
 }
 
 cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
@@ -55,27 +55,35 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) [[unlikely]] {
         err.set(retVal);
-        cl_sampler tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
-    ze_sampler_desc_t samplerDesc{ZE_STRUCTURE_TYPE_SAMPLER_DESC};
+    ze_sampler_desc_t samplerDesc{ZE_STRUCTURE_TYPE_SAMPLER_DESC, nullptr, ZE_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, ZE_SAMPLER_FILTER_MODE_NEAREST, true};
 
     L0::ze_sampler_lod_ext_desc_t lodExtDesc{};
     lodExtDesc.lodMax = std::numeric_limits<float>::max();
 
     if (samplerProperties != nullptr) {
         auto samplerPropertiesAddress = samplerProperties;
+        std::set<cl_sampler_properties> parsedProperties{};
 
         while (*samplerPropertiesAddress != 0) {
             auto propertyType = samplerPropertiesAddress[0];
             auto propertyValue = samplerPropertiesAddress[1];
             samplerPropertiesAddress += 2;
 
+            if (!parsedProperties.insert(propertyType).second) {
+                err.set(CL_INVALID_VALUE);
+                return tracingScope.exit(nullptr);
+            }
+
             switch (propertyType) {
             case CL_SAMPLER_NORMALIZED_COORDS:
-                samplerDesc.isNormalized = static_cast<bool>(propertyValue);
+                if (propertyValue != CL_TRUE && propertyValue != CL_FALSE) {
+                    err.set(CL_INVALID_VALUE);
+                    return tracingScope.exit(nullptr);
+                }
+                samplerDesc.isNormalized = (propertyValue == CL_TRUE);
                 break;
             case CL_SAMPLER_ADDRESSING_MODE:
                 switch (propertyValue) {
@@ -95,10 +103,8 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
                     samplerDesc.addressMode = ZE_SAMPLER_ADDRESS_MODE_MIRROR;
                     break;
                 default:
-                    err.set(CL_INVALID_PROPERTY);
-                    cl_sampler tracingRetVal = nullptr;
-                    TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-                    return tracingRetVal;
+                    err.set(CL_INVALID_VALUE);
+                    return tracingScope.exit(nullptr);
                 }
                 break;
 
@@ -111,10 +117,8 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
                     samplerDesc.filterMode = ZE_SAMPLER_FILTER_MODE_LINEAR;
                     break;
                 default:
-                    err.set(CL_INVALID_PROPERTY);
-                    cl_sampler tracingRetVal = nullptr;
-                    TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-                    return tracingRetVal;
+                    err.set(CL_INVALID_VALUE);
+                    return tracingScope.exit(nullptr);
                 }
                 break;
 
@@ -127,10 +131,8 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
                     lodExtDesc.mipFilterLinear = true;
                     break;
                 default:
-                    err.set(CL_INVALID_PROPERTY);
-                    cl_sampler tracingRetVal = nullptr;
-                    TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-                    return tracingRetVal;
+                    err.set(CL_INVALID_VALUE);
+                    return tracingScope.exit(nullptr);
                 }
                 break;
             case CL_SAMPLER_LOD_MIN_KHR: {
@@ -142,10 +144,8 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
                 break;
             }
             default:
-                err.set(CL_INVALID_PROPERTY);
-                cl_sampler tracingRetVal = nullptr;
-                TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-                return tracingRetVal;
+                err.set(CL_INVALID_VALUE);
+                return tracingScope.exit(nullptr);
             }
         }
     }
@@ -166,44 +166,34 @@ cl_sampler CL_API_CALL clCreateSamplerWithProperties(cl_context context,
                 zeSamplerDestroy(h);
             }
             err.set(L0ToClResultMapper(createResult));
-            cl_sampler tracingRetVal = nullptr;
-            TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-            return tracingRetVal;
+            return tracingScope.exit(nullptr);
         }
         samplerHandles[rootDeviceIndex] = handle;
     }
 
-    cl_sampler tracingRetVal = new NEO::LEO::Sampler(pContext, std::move(samplerHandles), samplerProperties);
-    TRACING_EXIT(ClCreateSamplerWithProperties, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(new NEO::LEO::Sampler(pContext, std::move(samplerHandles), samplerProperties));
 }
 
 cl_int CL_API_CALL clRetainSampler(cl_sampler sampler) {
     TRACING_ENTER(ClRetainSampler, &sampler);
     auto [retVal, pSampler] = NEO::LEO::validateAndCast(std::make_tuple(sampler));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClRetainSampler, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     pSampler->incRefApi();
-    cl_int tracingRetVal = CL_SUCCESS;
-    TRACING_EXIT(ClRetainSampler, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_SUCCESS);
 }
 
 cl_int CL_API_CALL clReleaseSampler(cl_sampler sampler) {
     TRACING_ENTER(ClReleaseSampler, &sampler);
     auto [retVal, pSampler] = NEO::LEO::validateAndCast(std::make_tuple(sampler));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClReleaseSampler, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     pSampler->decRefApi();
-    cl_int tracingRetVal = CL_SUCCESS;
-    TRACING_EXIT(ClReleaseSampler, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_SUCCESS);
 }
 
 cl_int CL_API_CALL clGetSamplerInfo(cl_sampler sampler,
@@ -214,13 +204,10 @@ cl_int CL_API_CALL clGetSamplerInfo(cl_sampler sampler,
     TRACING_ENTER(ClGetSamplerInfo, &sampler, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     auto [retVal, pSampler] = NEO::LEO::validateAndCast(std::make_tuple(sampler));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClGetSamplerInfo, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
-    cl_int tracingRetVal = pSampler->getInfo(paramName, paramValueSize, paramValue, paramValueSizeRet);
-    TRACING_EXIT(ClGetSamplerInfo, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(pSampler->getInfo(paramName, paramValueSize, paramValue, paramValueSizeRet));
 }
 
 } // extern "C"

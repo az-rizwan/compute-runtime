@@ -17,6 +17,7 @@
 #include "level_zero/core/source/event/event.h"
 #include "level_zero/core/test/unit_tests/fixtures/device_fixture.h"
 #include "level_zero/core/test/unit_tests/fixtures/in_order_cmd_list_fixture.h"
+#include "level_zero/core/test/unit_tests/fixtures/local_memory_module_fixture.h"
 #include "level_zero/core/test/unit_tests/fixtures/module_fixture.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_cmdlist.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_cmdqueue.h"
@@ -30,6 +31,57 @@ namespace ult {
 HWTEST_EXCLUDE_PRODUCT(AppendMemoryCopyTests, givenCopyCommandListWhenTimestampPassedToMemoryCopyThenAppendProfilingCalledOnceBeforeAndAfterCommand, IGFX_XE3P_CORE);
 HWTEST_EXCLUDE_PRODUCT(AppendMemoryCopyTests, givenCopyCommandListWhenTimestampPassedToMemoryCopyRegionBlitThenTimeStampRegistersAreAdded, IGFX_XE3P_CORE);
 HWTEST_EXCLUDE_PRODUCT(InOrderCmdListTests, givenCmdListWhenAskingForQwordDataSizeThenReturnFalse, IGFX_XE3P_CORE);
+HWTEST_EXCLUDE_PRODUCT(AggregatedBcsSplitTests, givenTransferDirectionWhenAskingIfSplitIsNeededThenReturnCorrectValue, IGFX_XE3P_CORE);
+
+using CmdListBcsSplitTestsXe3pCore = ::testing::Test;
+
+XE3P_CORETEST_F(CmdListBcsSplitTestsXe3pCore, givenTransferDirectionWhenAskingIfSplitIsRequiredThenOnlyHostToLocalAndRemoteReadsAreSplit) {
+    WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> commandList;
+
+    for (auto transferDirection : {TransferDirection::localToLocal, TransferDirection::localToHost, TransferDirection::hostToLocal, TransferDirection::hostToHost, TransferDirection::remote}) {
+        for (auto isRemoteRead : {false, true}) {
+            bool expected = (transferDirection == TransferDirection::hostToLocal) || (transferDirection == TransferDirection::remote && isRemoteRead);
+            EXPECT_EQ(expected, commandList.transferDirectionRequiresBcsSplit(transferDirection, isRemoteRead));
+        }
+    }
+}
+
+struct RemoteReadBcsSplitTestsXe3pCore : public AggregatedBcsSplitTests {
+    bool useAggregatedEventsMode() const override { return false; }
+
+    void SetUp() override {
+        AggregatedBcsSplitTests::SetUp();
+        debugManager.flags.SplitBcsTransferDirectionMask.set(-1);
+    }
+};
+
+XE3P_CORETEST_F(RemoteReadBcsSplitTestsXe3pCore, givenCopyWhenCheckingIfSplitIsNeededThenSplitOnlyHostToLocalAndRemoteSourceReadIntoLocalMemory) {
+    auto cmdListHw = static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<FamilyType::gfxCoreFamily>> *>(cmdList.get());
+    ASSERT_TRUE(cmdListHw->isBcsSplitEnabled());
+
+    struct {
+        bool dstLocal;
+        bool srcLocal;
+        bool dstRemote;
+        bool srcRemote;
+        NEO::TransferDirection expectedDirection;
+        bool expectedSplit;
+    } testCases[] = {
+        {true, false, false, false, NEO::TransferDirection::hostToLocal, true},
+        {false, true, false, false, NEO::TransferDirection::localToHost, false},
+        {true, true, false, true, NEO::TransferDirection::remote, true},
+        {true, true, true, false, NEO::TransferDirection::remote, false},
+        {true, true, true, true, NEO::TransferDirection::remote, false},
+        {false, true, false, true, NEO::TransferDirection::remote, false},
+        {true, false, true, false, NEO::TransferDirection::remote, false},
+    };
+
+    for (const auto &testCase : testCases) {
+        NEO::TransferDirection direction;
+        EXPECT_EQ(testCase.expectedSplit, cmdListHw->isAppendSplitNeeded(testCase.dstLocal, testCase.srcLocal, copySize, direction, testCase.dstRemote, testCase.srcRemote));
+        EXPECT_EQ(testCase.expectedDirection, direction);
+    }
+}
 
 using CommandListAppendLaunchKernelXe3p = Test<ModuleFixture>;
 XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3p, givenCmdListWhenAskingForQwordDataSizeThenReturnTrue) {
@@ -132,318 +184,7 @@ XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3p, givenScratchPointerAndInlineD
     EXPECT_EQ(8u, patch.patchSize);
 }
 
-struct LocalMemoryModuleFixture : public ModuleFixture {
-    void setUp() {
-        debugManager.flags.EnableLocalMemory.set(1);
-        ModuleFixture::setUp();
-    }
-    DebugManagerStateRestore restore;
-};
-
 using CommandListAppendLaunchKernelXe3pCore = Test<LocalMemoryModuleFixture>;
-
-XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore, givenAppendKernelWhenKernelNotUsingSystemMemoryAllocationsAndEventNotHostSignalScopeThenExpectsNoSystemFenceUsed) {
-
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-    ze_result_t result = ZE_RESULT_SUCCESS;
-
-    constexpr size_t size = 4096u;
-    constexpr size_t alignment = 4096u;
-    void *ptr = nullptr;
-
-    ze_device_mem_alloc_desc_t deviceDesc = {};
-    result = context->allocDeviceMem(device->toHandle(),
-                                     &deviceDesc,
-                                     size, alignment, &ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-
-    Mock<::L0::KernelImp> kernel;
-    auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
-    kernel.module = mockModule.get();
-
-    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    auto kernelAllocation = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-    ASSERT_NE(nullptr, kernelAllocation);
-    kernel.privateState.argumentsResidencyContainer.push_back(kernelAllocation);
-
-    ze_event_pool_desc_t eventPoolDesc = {};
-    eventPoolDesc.count = 1;
-    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    ze_event_desc_t eventDesc = {};
-    eventDesc.index = 0;
-    eventDesc.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    eventDesc.wait = 0;
-    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
-
-    kernel.setGroupSize(1, 1, 1);
-    ze_group_count_t groupCount{8, 1, 1};
-    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    result = commandList->initialize(device, NEO::EngineGroupType::compute, 0u);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
-
-    CmdListKernelLaunchParams launchParams = {};
-    result = commandList->appendLaunchKernelWithParams(&kernel, groupCount, event.get(), launchParams);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-
-    GenCmdList commands;
-    ASSERT_TRUE(CmdParse<FamilyType>::parseCommandBuffer(
-        commands,
-        commandList->getCmdContainer().getCommandStream()->getCpuBase(),
-        commandList->getCmdContainer().getCommandStream()->getUsed()));
-
-    auto it = NEO::UnitTestHelper<FamilyType>::findWalkerTypeCmd(commands.begin(), commands.end());
-    ASSERT_NE(it, commands.end());
-
-    auto walker = genCmdCast<WalkerType *>(*it);
-    EXPECT_FALSE(walker->getPostSync().getSystemMemoryFenceRequest());
-
-    result = context->freeMem(ptr);
-    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-}
-
-XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
-                givenAppendKernelWhenKernelUsingUsmHostMemoryAllocationsAndEventNotHostSignalScopeThenExpectsNoSystemFenceUsed) {
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-    ze_result_t result = ZE_RESULT_SUCCESS;
-
-    constexpr size_t size = 4096u;
-    constexpr size_t alignment = 4096u;
-    void *ptr = nullptr;
-
-    ze_host_mem_alloc_desc_t hostDesc = {};
-    result = context->allocHostMem(&hostDesc, size, alignment, &ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-
-    Mock<::L0::KernelImp> kernel;
-    auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
-    kernel.module = mockModule.get();
-
-    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    auto kernelAllocation = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-    ASSERT_NE(nullptr, kernelAllocation);
-    kernel.privateState.argumentsResidencyContainer.push_back(kernelAllocation);
-
-    ze_event_pool_desc_t eventPoolDesc = {};
-    eventPoolDesc.count = 1;
-    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    ze_event_desc_t eventDesc = {};
-    eventDesc.index = 0;
-    eventDesc.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    eventDesc.wait = 0;
-    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
-
-    kernel.setGroupSize(1, 1, 1);
-    ze_group_count_t groupCount{8, 1, 1};
-    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    result = commandList->initialize(device, NEO::EngineGroupType::compute, 0u);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
-
-    CmdListKernelLaunchParams launchParams = {};
-    result = commandList->appendLaunchKernelWithParams(&kernel, groupCount, event.get(), launchParams);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-
-    GenCmdList commands;
-    ASSERT_TRUE(CmdParse<FamilyType>::parseCommandBuffer(
-        commands,
-        commandList->getCmdContainer().getCommandStream()->getCpuBase(),
-        commandList->getCmdContainer().getCommandStream()->getUsed()));
-
-    auto it = NEO::UnitTestHelper<FamilyType>::findWalkerTypeCmd(commands.begin(), commands.end());
-    ASSERT_NE(it, commands.end());
-
-    auto walker = genCmdCast<WalkerType *>(*it);
-    auto &postSync = walker->getPostSync();
-    EXPECT_FALSE(postSync.getSystemMemoryFenceRequest());
-
-    result = context->freeMem(ptr);
-    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-}
-
-XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
-                givenAppendKernelWhenMigrationOnComputeUsingUsmSharedCpuMemoryAllocationsAndEventNotHostSignalScopeThenExpectsNoSystemFenceUsed) {
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-
-    ze_result_t result = ZE_RESULT_SUCCESS;
-
-    constexpr size_t size = 4096u;
-    constexpr size_t alignment = 4096u;
-    void *ptr = nullptr;
-
-    ze_host_mem_alloc_desc_t hostDesc = {};
-    ze_device_mem_alloc_desc_t deviceDesc = {};
-    result = context->allocSharedMem(device->toHandle(), &deviceDesc, &hostDesc, size, alignment, &ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-
-    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    auto dstAllocation = allocData->cpuAllocation;
-    ASSERT_NE(nullptr, dstAllocation);
-    auto srcAllocation = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-    ASSERT_NE(nullptr, srcAllocation);
-
-    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    result = commandList->initialize(device, NEO::EngineGroupType::compute, 0u);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
-
-    result = commandList->appendPageFaultCopy(dstAllocation, srcAllocation, size, false, 0);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_TRUE(commandList->usedKernelLaunchParams.isBuiltInKernel);
-    EXPECT_FALSE(commandList->usedKernelLaunchParams.isKernelSplitOperation);
-    EXPECT_TRUE(commandList->usedKernelLaunchParams.isDestinationAllocationInSystemMemory);
-
-    GenCmdList commands;
-    ASSERT_TRUE(CmdParse<FamilyType>::parseCommandBuffer(
-        commands,
-        commandList->getCmdContainer().getCommandStream()->getCpuBase(),
-        commandList->getCmdContainer().getCommandStream()->getUsed()));
-
-    auto it = NEO::UnitTestHelper<FamilyType>::findWalkerTypeCmd(commands.begin(), commands.end());
-    ASSERT_NE(it, commands.end());
-
-    auto walker = genCmdCast<WalkerType *>(*it);
-    auto &postSync = walker->getPostSync();
-    EXPECT_FALSE(postSync.getSystemMemoryFenceRequest());
-
-    result = context->freeMem(ptr);
-    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-}
-
-XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
-                givenAppendKernelWhenKernelUsingIndirectSystemMemoryAllocationsAndEventNotHostSignalScopeThenExpectsNoSystemFenceUsed) {
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-
-    ze_result_t result = ZE_RESULT_SUCCESS;
-
-    constexpr size_t size = 4096u;
-    constexpr size_t alignment = 4096u;
-    void *ptr = nullptr;
-
-    ze_device_mem_alloc_desc_t deviceDesc = {};
-    result = context->allocDeviceMem(device->toHandle(),
-                                     &deviceDesc,
-                                     size, alignment, &ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-
-    Mock<::L0::KernelImp> kernel;
-    auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
-    kernel.module = mockModule.get();
-
-    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    auto kernelAllocation = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-    ASSERT_NE(nullptr, kernelAllocation);
-    kernel.privateState.argumentsResidencyContainer.push_back(kernelAllocation);
-
-    kernel.privateState.unifiedMemoryControls.indirectHostAllocationsAllowed = true;
-
-    ze_event_pool_desc_t eventPoolDesc = {};
-    eventPoolDesc.count = 1;
-    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    ze_event_desc_t eventDesc = {};
-    eventDesc.index = 0;
-    eventDesc.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    eventDesc.wait = 0;
-    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
-
-    kernel.setGroupSize(1, 1, 1);
-    ze_group_count_t groupCount{8, 1, 1};
-    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    result = commandList->initialize(device, NEO::EngineGroupType::compute, 0u);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
-
-    CmdListKernelLaunchParams launchParams = {};
-    result = commandList->appendLaunchKernelWithParams(&kernel, groupCount, event.get(), launchParams);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-
-    GenCmdList commands;
-    ASSERT_TRUE(CmdParse<FamilyType>::parseCommandBuffer(
-        commands,
-        commandList->getCmdContainer().getCommandStream()->getCpuBase(),
-        commandList->getCmdContainer().getCommandStream()->getUsed()));
-
-    auto it = NEO::UnitTestHelper<FamilyType>::findWalkerTypeCmd(commands.begin(), commands.end());
-    ASSERT_NE(it, commands.end());
-
-    auto walker = genCmdCast<WalkerType *>(*it);
-    auto &postSync = walker->getPostSync();
-    EXPECT_FALSE(postSync.getSystemMemoryFenceRequest());
-
-    result = context->freeMem(ptr);
-    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-}
-
-XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
-                givenAppendKernelWhenKernelUsingDeviceMemoryAllocationsAndEventHostSignalScopeThenExpectsNoSystemFenceUsed) {
-    using WalkerType = typename FamilyType::DefaultWalkerType;
-
-    ze_result_t result = ZE_RESULT_SUCCESS;
-
-    constexpr size_t size = 4096u;
-    constexpr size_t alignment = 4096u;
-    void *ptr = nullptr;
-
-    ze_device_mem_alloc_desc_t deviceDesc = {};
-    result = context->allocDeviceMem(device->toHandle(),
-                                     &deviceDesc,
-                                     size, alignment, &ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_NE(nullptr, ptr);
-
-    Mock<::L0::KernelImp> kernel;
-    auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
-    kernel.module = mockModule.get();
-
-    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    auto kernelAllocation = allocData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
-    ASSERT_NE(nullptr, kernelAllocation);
-    kernel.privateState.argumentsResidencyContainer.push_back(kernelAllocation);
-
-    ze_event_pool_desc_t eventPoolDesc = {};
-    eventPoolDesc.count = 1;
-    auto eventPool = std::unique_ptr<L0::EventPool>(L0::EventPool::create(driverHandle.get(), context, 0, nullptr, &eventPoolDesc, result));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    ze_event_desc_t eventDesc = {};
-    eventDesc.index = 0;
-    eventDesc.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-    eventDesc.wait = 0;
-    auto event = std::unique_ptr<L0::Event>(L0::Event::create<typename FamilyType::TimestampPacketType>(eventPool.get(), &eventDesc, device, result));
-
-    kernel.setGroupSize(1, 1, 1);
-    ze_group_count_t groupCount{8, 1, 1};
-    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    result = commandList->initialize(device, NEO::EngineGroupType::compute, 0u);
-    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
-
-    CmdListKernelLaunchParams launchParams = {};
-    result = commandList->appendLaunchKernelWithParams(&kernel, groupCount, event.get(), launchParams);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-
-    GenCmdList commands;
-    ASSERT_TRUE(CmdParse<FamilyType>::parseCommandBuffer(
-        commands,
-        commandList->getCmdContainer().getCommandStream()->getCpuBase(),
-        commandList->getCmdContainer().getCommandStream()->getUsed()));
-
-    auto it = NEO::UnitTestHelper<FamilyType>::findWalkerTypeCmd(commands.begin(), commands.end());
-    ASSERT_NE(it, commands.end());
-
-    auto walker = genCmdCast<WalkerType *>(*it);
-    auto &postSync = walker->getPostSync();
-    EXPECT_FALSE(postSync.getSystemMemoryFenceRequest());
-
-    result = context->freeMem(ptr);
-    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-}
 
 XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
                 givenAppendKernelWhenKernelUsingUsmHostMemoryAllocationsAndEventHostSignalScopeThenExpectsNoSystemFenceUsed) {
@@ -460,7 +201,7 @@ XE3P_CORETEST_F(CommandListAppendLaunchKernelXe3pCore,
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_NE(nullptr, ptr);
 
-    Mock<::L0::KernelImp> kernel;
+    Mock<::L0::KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     auto mockModule = std::unique_ptr<Module>(new Mock<Module>(device, nullptr));
     kernel.module = mockModule.get();
 

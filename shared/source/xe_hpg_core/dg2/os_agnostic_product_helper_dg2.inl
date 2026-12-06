@@ -20,7 +20,7 @@ void ProductHelperHw<gfxProduct>::adjustSamplerState(void *sampler, const Hardwa
     using SAMPLER_STATE = typename XeHpgCoreFamily::SAMPLER_STATE;
     auto samplerState = reinterpret_cast<SAMPLER_STATE *>(sampler);
     if (debugManager.flags.ForceSamplerLowFilteringPrecision.get()) {
-        samplerState->setLowQualityFilter(SAMPLER_STATE::LOW_QUALITY_FILTER_ENABLE);
+        samplerState->setLowQualityFilter(true);
     }
 
     auto isMirrorAddressMode = SAMPLER_STATE::TEXTURE_COORDINATE_MODE_MIRROR == samplerState->getTcxAddressControlMode();
@@ -94,9 +94,9 @@ void ProductHelperHw<gfxProduct>::setForceNonCoherent(void *const statePtr) cons
     STATE_COMPUTE_MODE &stateComputeMode = *static_cast<STATE_COMPUTE_MODE *>(statePtr);
     stateComputeMode.setForceNonCoherent(FORCE_NON_COHERENT::FORCE_NON_COHERENT_FORCE_GPU_NON_COHERENT);
 
-    auto mask = stateComputeMode.getMaskBits();
+    auto mask = stateComputeMode.getMask();
     mask |= XeHpgCoreFamily::stateComputeModeForceNonCoherentMask;
-    stateComputeMode.setMaskBits(mask);
+    stateComputeMode.setMask(mask);
 }
 
 template <>

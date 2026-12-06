@@ -18,6 +18,7 @@
 
 #include "level_zero/api/internal/l0_cmdlist.h"
 #include "level_zero/api/opencl/extensions/public/cl_ext_private.h"
+#include "level_zero/api/opencl/source/api/leo_dispatch.h"
 #include "level_zero/api/opencl/source/event/leo_event.h"
 #include "level_zero/api/opencl/source/helpers/cl_to_l0_handles.h"
 #include "level_zero/api/opencl/source/helpers/l0_to_cl_return_types_mapper.h"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
 
 namespace NEO {
 namespace LEO {
@@ -77,16 +79,8 @@ CommandQueue::CommandQueue(Context *context, ClDevice *device, const cl_queue_pr
         l0CmdListFlags |= ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
     }
 
-    uint32_t l0QueueOrdinal = 0;
-    uint32_t l0QueueIndex = 0;
-    bool foundQueueFamily = false;
-    bool foundQueueIndex = false;
-    const auto queueFamilyIndex = this->getCmdQueueProperties<cl_uint>(properties, CL_QUEUE_FAMILY_INTEL, &foundQueueFamily);
-    const auto queueIndex = this->getCmdQueueProperties<cl_uint>(properties, CL_QUEUE_INDEX_INTEL, &foundQueueIndex);
-    if (foundQueueFamily && foundQueueIndex) {
-        l0QueueOrdinal = queueFamilyIndex;
-        l0QueueIndex = queueIndex;
-    }
+    const uint32_t l0QueueOrdinal = this->getCmdQueueProperties<cl_uint>(properties, CL_QUEUE_FAMILY_INTEL);
+    const uint32_t l0QueueIndex = this->getCmdQueueProperties<cl_uint>(properties, CL_QUEUE_INDEX_INTEL);
 
     ze_command_queue_desc_t cmdListDesc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
                                            nullptr,
@@ -214,6 +208,8 @@ void CommandQueue::storeProperties(const cl_queue_properties *properties) {
         }
         this->queueProperties.push_back(0u);
     }
+    const auto queueFlags = getCmdQueueProperties<cl_command_queue_properties>(this->queueProperties.data());
+    this->profilingEnabled = (queueFlags & static_cast<cl_command_queue_properties>(CL_QUEUE_PROFILING_ENABLE)) != 0;
 }
 
 void CommandQueue::acquireHelper(void *userData) {
@@ -423,17 +419,21 @@ cl_int CommandQueue::enqueueReleaseSharedObjects(cl_uint numObjects,
                                                                   waitEvents.data()));
 }
 
-void CommandQueue::storeDependencies(cl_uint numEvents, const cl_event *eventWaitList) {
-    if (numEvents == 0) {
-        return;
+EventHandleSpan CommandQueue::storeDependencies(cl_uint numEvents, const cl_event *eventWaitList) {
+    EventHandleSpan waitEvents;
+    if (numEvents == 0 || eventWaitList == nullptr) {
+        return waitEvents;
     }
 
+    waitEvents.reserve(numEvents);
     auto lock = this->takeOwnership();
-    for (cl_uint i = 0; i < numEvents; ++i) {
-        auto *pEvent = NEO::LEO::castToObject<NEO::LEO::Event>(eventWaitList[i]);
-        pEvent->incRefInternal();
-        this->dependencyEvents.push_back(pEvent);
+    for (const auto clEvent : std::span{eventWaitList, numEvents}) {
+        auto event = castToObject<Event>(clEvent);
+        event->incRefInternal();
+        this->dependencyEvents.push_back(event);
+        waitEvents.append(event->getL0Handle());
     }
+    return waitEvents;
 }
 
 void CommandQueue::clearDependencies() {

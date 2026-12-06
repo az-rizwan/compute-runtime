@@ -28,6 +28,7 @@
 
 #include "level_zero/core/source/cmdqueue/cmdqueue_cmdlist_execution_context.h"
 #include "level_zero/core/source/cmdqueue/cmdqueue_cmdlist_execution_internal_options.h"
+#include "level_zero/core/source/cmdqueue/internal_queue_throttle_ext.h"
 #include "level_zero/core/source/context/context.h"
 #include "level_zero/core/test/unit_tests/fixtures/aub_csr_fixture.h"
 #include "level_zero/core/test/unit_tests/fixtures/device_fixture_extended.h"
@@ -282,6 +283,51 @@ HWTEST_F(CommandQueueSynchronizeTest, givenGpuHangWhenCallingSynchronizeThenErro
     EXPECT_FALSE(csr->enableTimeoutSet);
 
     L0::CommandQueue::fromHandle(commandQueue)->destroy();
+}
+
+HWTEST_F(CommandQueueSynchronizeTest, givenLowThrottleHintWhenCallingSynchronizeWithInfiniteTimeoutThenKmdWaitWithLowThrottleIsUsed) {
+    auto csr = std::unique_ptr<SynchronizeCsr<FamilyType>>(new SynchronizeCsr<FamilyType>(*device->getNEODevice()->getExecutionEnvironment(),
+                                                                                          device->getNEODevice()->getDeviceBitfield()));
+    csr->captureWaitForTaskCountWithKmdNotifyInputParams = true;
+
+    L0::ze_queue_throttle_ext_desc_t throttleDesc;
+    throttleDesc.throttle = NEO::QueueThrottle::LOW;
+    ze_command_queue_desc_t desc = {};
+    desc.pNext = &throttleDesc;
+    ze_command_queue_handle_t commandQueue = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->createCommandQueue(device, &desc, &commandQueue));
+
+    auto queue = whiteboxCast(L0::CommandQueue::fromHandle(commandQueue));
+    queue->csr = csr.get();
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, queue->synchronize(std::numeric_limits<uint64_t>::max()));
+
+    ASSERT_EQ(1u, csr->waitForTaskCountWithKmdNotifyInputParams.size());
+    EXPECT_EQ(NEO::QueueThrottle::LOW, csr->waitForTaskCountWithKmdNotifyInputParams[0].throttle);
+
+    queue->destroy();
+}
+
+HWTEST_F(CommandQueueSynchronizeTest, givenLowThrottleHintWhenCallingSynchronizeWithFiniteTimeoutThenKmdWaitIsNotUsed) {
+    auto csr = std::unique_ptr<SynchronizeCsr<FamilyType>>(new SynchronizeCsr<FamilyType>(*device->getNEODevice()->getExecutionEnvironment(),
+                                                                                          device->getNEODevice()->getDeviceBitfield()));
+
+    L0::ze_queue_throttle_ext_desc_t throttleDesc;
+    throttleDesc.throttle = NEO::QueueThrottle::LOW;
+    ze_command_queue_desc_t desc = {};
+    desc.pNext = &throttleDesc;
+    ze_command_queue_handle_t commandQueue = {};
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->createCommandQueue(device, &desc, &commandQueue));
+
+    auto queue = whiteboxCast(L0::CommandQueue::fromHandle(commandQueue));
+    queue->csr = csr.get();
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, queue->synchronize(10u));
+
+    EXPECT_EQ(1u, csr->waitForComplitionCalledTimes);
+    EXPECT_EQ(0u, csr->waitForTaskCountWithKmdNotifyFallbackCalled);
+
+    queue->destroy();
 }
 
 HWTEST_F(CommandQueueSynchronizeTest, givenDebugOverrideEnabledAndGpuHangWhenCallingSynchronizeThenErrorIsPropagated) {
@@ -800,7 +846,7 @@ HWTEST2_F(DeviceWithDualStorage, givenCmdListWithAppendedKernelAndUsmTransferAnd
     auto commandList = std::unique_ptr<CommandList>(CommandList::whiteboxCast(CommandList::create(device, NEO::EngineGroupType::renderCompute, 0u, res, false)));
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
     ASSERT_NE(nullptr, commandList);
-    Mock<KernelImp> kernel;
+    Mock<KernelImp> kernel(device->getNEODevice()->getGmmHelper());
     kernel.immutableData.device = device;
     kernel.module = mockModule.get();
     size_t size = 10;
@@ -822,7 +868,7 @@ HWTEST2_F(DeviceWithDualStorage, givenCmdListWithAppendedKernelAndUsmTransferAnd
     auto l0Device = static_cast<Device *>(device);
     commandList->close();
 
-    auto pageFaultCmdQueue = whiteboxCast(CommandList::whiteboxCast(l0Device->pageFaultCommandList)->cmdQImmediate);
+    auto pageFaultCmdQueue = whiteboxCast(CommandList::whiteboxCast(l0Device->getPageFaultCommandList())->cmdQImmediate);
 
     auto pageFaultCsr = pageFaultCmdQueue->getCsr();
     auto &pageFaultCsrStream = pageFaultCsr->getCS(0);
@@ -1381,8 +1427,7 @@ HWTEST_F(HostFunctionsCmdPatchTests, givenHostFunctionPatchCommandsWhenPatchComm
                     EXPECT_TRUE(pipeControl->getDcFlushEnable());
                     EXPECT_EQ(PIPE_CONTROL::POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA, pipeControl->getPostSyncOperation());
                     EXPECT_EQ(expectedId, pipeControl->getImmediateData());
-                    EXPECT_EQ(getLowPart(hostFunctionIdGpuAddress), pipeControl->getAddress());
-                    EXPECT_EQ(getHighPart(hostFunctionIdGpuAddress), pipeControl->getAddressHigh());
+                    EXPECT_EQ(hostFunctionIdGpuAddress, pipeControl->getAddress());
 
                     if constexpr (requires { &pipeControl->getWorkloadPartitionIdOffsetEnable; }) {
                         auto expectedWorkloadPartitionIdOffset = nPartitions > 1U;
@@ -1443,8 +1488,7 @@ HWTEST_F(HostFunctionsCmdPatchTests, givenHostFunctionPatchCommandsWhenPatchComm
                     EXPECT_TRUE(pipeControl->getDcFlushEnable());
                     EXPECT_EQ(PIPE_CONTROL::POST_SYNC_OPERATION::POST_SYNC_OPERATION_WRITE_IMMEDIATE_DATA, pipeControl->getPostSyncOperation());
                     EXPECT_EQ(expectedId, pipeControl->getImmediateData());
-                    EXPECT_EQ(getLowPart(hostFunctionIdGpuAddress), pipeControl->getAddress());
-                    EXPECT_EQ(getHighPart(hostFunctionIdGpuAddress), pipeControl->getAddressHigh());
+                    EXPECT_EQ(hostFunctionIdGpuAddress, pipeControl->getAddress());
                 } else {
 
                     if (useMemorySynchronization) {

@@ -14,11 +14,14 @@
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/engine_descriptor_helper.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_csr.h"
 #include "shared/test/common/mocks/mock_host_ptr_manager.h"
 #include "shared/test/common/mocks/mock_internal_allocation_storage.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/test_macros/hw_test.h"
+
+#include <vector>
 
 using namespace NEO;
 
@@ -703,7 +706,7 @@ TEST_F(HostPtrManagerTest, GivenHostPtrManagerFilledWithBigFragmentWhenAskedForF
     EXPECT_EQ(nullptr, oustideFragment);
 
     // partialOverlap
-    auto ptrPartial = (void *)(((uintptr_t)bigPtr + bigSize) - 100);
+    auto ptrPartial = ptrOffset(bigPtr, bigSize - 100);
     auto partialBigSize = MemoryConstants::pageSize * 100;
 
     auto partialFragment = hostPtrManager.getFragmentAndCheckForOverlaps(rootDeviceIndex, ptrPartial, partialBigSize, overlapStatus);
@@ -730,8 +733,7 @@ TEST_F(HostPtrManagerTest, GivenHostPtrManagerFilledWithFragmentsWhenCheckedForO
     EXPECT_EQ(nullptr, fragment2);
 
     auto ptrNonOverlapingPriorToBigPtrByPage = (void *)0x3000;
-    auto checkMatch = (uintptr_t)ptrNonOverlapingPriorToBigPtrByPage + smallSize;
-    EXPECT_EQ(checkMatch, (uintptr_t)bigPtr);
+    EXPECT_EQ(ptrOffset(ptrNonOverlapingPriorToBigPtrByPage, smallSize), bigPtr);
 
     auto fragment3 = hostPtrManager.getFragmentAndCheckForOverlaps(rootDeviceIndex, ptrNonOverlapingPriorToBigPtrByPage, smallSize, overlapStatus);
     EXPECT_EQ(OverlapStatus::FRAGMENT_NOT_OVERLAPING_WITH_ANY_OTHER, overlapStatus);
@@ -878,7 +880,7 @@ TEST_F(HostPtrAllocationTest, givenFragmentReusedFromLiveAllocationWhenPopulatin
 
     memoryManager->callBasePopulateOsHandles = false;
     memoryManager->populateOsHandlesResult = MemoryManager::AllocationStatus::Error;
-    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, MemoryConstants::pageSize, ptrOffset(storedPtr, MemoryConstants::pageSize / 2), rootDeviceIndex);
+    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, MemoryConstants::pageSize, ptrOffset(storedPtr, MemoryConstants::pageSize / 2), rootDeviceIndex, true);
     EXPECT_EQ(0u, osStorage.fragmentCount);
     EXPECT_EQ(1, hostPtrManager->getFragment({storedPtr, rootDeviceIndex})->refCount);
 
@@ -893,13 +895,39 @@ TEST_F(HostPtrAllocationTest, whenPrepareOsHandlesForAllocationThenPopulateAsMan
     for (uint32_t expectedFragmentCount = 1; expectedFragmentCount <= 3; expectedFragmentCount++, allocationSize += MemoryConstants::pageSize) {
         auto requirements = hostPtrManager->getAllocationRequirements(csr->getRootDeviceIndex(), cpuPtr, allocationSize);
         EXPECT_EQ(expectedFragmentCount, requirements.requiredFragmentsCount);
-        auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, allocationSize, cpuPtr, 0);
+        auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, allocationSize, cpuPtr, 0, true);
         EXPECT_EQ(expectedFragmentCount, osStorage.fragmentCount);
         EXPECT_EQ(expectedFragmentCount, hostPtrManager->getFragmentCount());
         hostPtrManager->releaseHandleStorage(csr->getRootDeviceIndex(), osStorage);
         memoryManager->cleanOsHandles(osStorage, 0);
         EXPECT_EQ(0u, hostPtrManager->getFragmentCount());
     }
+}
+
+TEST_F(HostPtrAllocationTest, givenHostRangeWhenPreparingOsStorageThenOnlyFragmentsNotFullyCoveredByRangeAreMarkedAsPartiallyCovered) {
+    struct HostRange {
+        uintptr_t ptr;
+        size_t size;
+        std::vector<bool> partiallyCoveredFragments;
+    };
+    const HostRange hostRanges[] = {
+        {0x100040, 2 * MemoryConstants::pageSize, {true, false, true}},
+        {0x100000, MemoryConstants::cacheLineSize, {true}},
+        {0x100000, MemoryConstants::pageSize + MemoryConstants::cacheLineSize, {false, true}},
+        {0x100000, 2 * MemoryConstants::pageSize, {false}}};
+
+    auto hostPtrManager = static_cast<MockHostPtrManager *>(memoryManager->getHostPtrManager());
+    const auto rootDeviceIndex = csr->getRootDeviceIndex();
+    for (const auto &hostRange : hostRanges) {
+        auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, hostRange.size, reinterpret_cast<void *>(hostRange.ptr), rootDeviceIndex, true);
+        ASSERT_EQ(hostRange.partiallyCoveredFragments.size(), osStorage.fragmentCount);
+        for (auto fragmentId = 0u; fragmentId < osStorage.fragmentCount; fragmentId++) {
+            EXPECT_EQ(hostRange.partiallyCoveredFragments[fragmentId], osStorage.fragmentStorageData[fragmentId].partiallyCoveredByAllocation);
+        }
+        hostPtrManager->releaseHandleStorage(rootDeviceIndex, osStorage);
+        memoryManager->cleanOsHandles(osStorage, rootDeviceIndex);
+    }
+    EXPECT_EQ(0u, hostPtrManager->getFragmentCount());
 }
 
 TEST_F(HostPtrAllocationTest, whenOverlappedFragmentIsBiggerThenStoredAndStoredFragmentIsDestroyedDuringSecondCleaningThenCheckForOverlappingReturnsSuccess) {
@@ -1042,14 +1070,14 @@ HWTEST_F(HostPtrAllocationTest, givenOverlappingFragmentsAndSingleTempAllocation
     requirements.rootDeviceIndex = csr0->getRootDeviceIndex();
 
     memoryManager->deferAllocInUse = true;
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation1));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation1));
 
     // first CSR tag updated
     hostPtrManager->checkAllocationsForOverlapping(*memoryManager, &requirements);
 
-    EXPECT_FALSE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation1));
+    EXPECT_FALSE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation1));
 
     // second CSR tag updated
     hostPtrManager->checkAllocationsForOverlapping(*memoryManager, &requirements);
@@ -1090,12 +1118,12 @@ HWTEST_F(HostPtrAllocationTest, givenSingleTempAllocationsListWhenAddingToStorag
 
     storage0->storeAllocationWithTaskCount(std::unique_ptr<GraphicsAllocation>(graphicsAllocation0), TEMPORARY_ALLOCATION, taskCountReady);
     EXPECT_TRUE(storage0->allocationLists[TEMPORARY_ALLOCATION].peekIsEmpty());
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
     EXPECT_EQ(taskCountReady, graphicsAllocation0->getTaskCount(csr0->getOsContext().getContextId()));
 
     storage1->storeAllocationWithTaskCount(std::unique_ptr<GraphicsAllocation>(graphicsAllocation1), TEMPORARY_ALLOCATION, taskCountReady);
     EXPECT_TRUE(storage1->allocationLists[TEMPORARY_ALLOCATION].peekIsEmpty());
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation1));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation1));
     EXPECT_EQ(taskCountReady, graphicsAllocation1->getTaskCount(csr1->getOsContext().getContextId()));
 
     csr0->setLatestSentTaskCount(taskCountNotReady);
@@ -1103,17 +1131,17 @@ HWTEST_F(HostPtrAllocationTest, givenSingleTempAllocationsListWhenAddingToStorag
 
     storage0->cleanAllocationList(taskCountNotReady, TEMPORARY_ALLOCATION);
     storage1->cleanAllocationList(taskCountNotReady, TEMPORARY_ALLOCATION);
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation1));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation1));
 
     csr1GpuTag = taskCountReady;
 
     storage0->cleanAllocationList(taskCountNotReady, TEMPORARY_ALLOCATION);
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
-    EXPECT_FALSE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation1));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
+    EXPECT_FALSE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation1));
 
     storage1->cleanAllocationList(taskCountNotReady, TEMPORARY_ALLOCATION);
-    EXPECT_TRUE(memoryManager->temporaryAllocations->peekContains(*graphicsAllocation0));
+    EXPECT_TRUE(MockAllocationsList::whiteboxCast(*memoryManager->temporaryAllocations).peekContains(*graphicsAllocation0));
 
     csr0GpuTag = taskCountReady;
     storage1->cleanAllocationList(taskCountNotReady, TEMPORARY_ALLOCATION);
@@ -1320,19 +1348,46 @@ TEST(HostPtrEntryKeyTest, givenTwoSameHostPtrEntryKeysWithSameRootDeviceIndexWhe
     EXPECT_FALSE(key1 < key0);
 }
 
-TEST_F(HostPtrAllocationTest, givenStoredFragmentWhenCheckingWhetherFragmentsCanBeStoredThenOnlyRangesWithoutBiggerOverlappingFragmentAreAccepted) {
+TEST_F(HostPtrAllocationTest, givenStoredFragmentOfLiveAllocationWhenPreparingOsStorageForBiggerOverlappingRangeWithoutAbortOnOverlapThenEmptyStorageIsReturned) {
     auto hostPtrManager = static_cast<MockHostPtrManager *>(memoryManager->getHostPtrManager());
     const auto rootDeviceIndex = csr->getRootDeviceIndex();
     void *storedPtr = reinterpret_cast<void *>(0x101000);
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{rootDeviceIndex, false, MemoryConstants::pageSize, csr->getOsContext().getDeviceBitfield()}, storedPtr);
     ASSERT_NE(nullptr, allocation);
 
-    EXPECT_FALSE(hostPtrManager->canStoreFragments(4 * MemoryConstants::pageSize - 0x80, reinterpret_cast<void *>(0x100040), rootDeviceIndex));
-    EXPECT_TRUE(hostPtrManager->canStoreFragments(0x100, reinterpret_cast<void *>(0x101040), rootDeviceIndex));
-    EXPECT_TRUE(hostPtrManager->canStoreFragments(MemoryConstants::pageSize, storedPtr, rootDeviceIndex));
-    EXPECT_FALSE(hostPtrManager->canStoreFragments(0u, storedPtr, rootDeviceIndex));
+    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, 4 * MemoryConstants::pageSize - 0x80, reinterpret_cast<void *>(0x100040), rootDeviceIndex, false);
+    EXPECT_EQ(0u, osStorage.fragmentCount);
+    EXPECT_EQ(1u, hostPtrManager->getFragmentCount());
+    EXPECT_EQ(1, hostPtrManager->getFragment({storedPtr, rootDeviceIndex})->refCount);
 
     memoryManager->freeGraphicsMemory(allocation);
+    EXPECT_EQ(0u, hostPtrManager->getFragmentCount());
+}
+
+TEST_F(HostPtrAllocationTest, givenStoredFragmentOfTemporaryAllocationCompletedDuringWaitWhenPreparingOsStorageForBiggerOverlappingRangeWithoutAbortOnOverlapThenTemporaryAllocationIsReleasedAndStorageIsPrepared) {
+    auto hostPtrManager = static_cast<MockHostPtrManager *>(memoryManager->getHostPtrManager());
+    const auto rootDeviceIndex = csr->getRootDeviceIndex();
+    void *storedPtr = reinterpret_cast<void *>(0x101000);
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{rootDeviceIndex, false, MemoryConstants::pageSize, csr->getOsContext().getDeviceBitfield()}, storedPtr);
+    ASSERT_NE(nullptr, allocation);
+
+    TaskCountType taskCountReady = 2;
+    auto storage = new MockInternalAllocationStorage(*csr);
+    csr->internalAllocationStorage.reset(storage);
+    storage->storeAllocationWithTaskCount(std::unique_ptr<GraphicsAllocation>(allocation), TEMPORARY_ALLOCATION, taskCountReady);
+    storage->updateCompletionAfterCleaningList(taskCountReady);
+    currentGpuTag = 1;
+    csr->latestSentTaskCount = taskCountReady - 1;
+
+    auto osStorage = hostPtrManager->prepareOsStorageForAllocation(*memoryManager, 4 * MemoryConstants::pageSize, reinterpret_cast<void *>(0x100000), rootDeviceIndex, false);
+    EXPECT_EQ(1u, osStorage.fragmentCount);
+    EXPECT_EQ(1u, hostPtrManager->getFragmentCount());
+    EXPECT_EQ(reinterpret_cast<void *>(0x100000), osStorage.fragmentStorageData[0].cpuPtr);
+    EXPECT_EQ(4 * MemoryConstants::pageSize, osStorage.fragmentStorageData[0].fragmentSize);
+
+    hostPtrManager->releaseHandleStorage(rootDeviceIndex, osStorage);
+    memoryManager->cleanOsHandles(osStorage, rootDeviceIndex);
+    EXPECT_EQ(0u, hostPtrManager->getFragmentCount());
 }
 
 TEST_F(HostPtrAllocationTest, givenUsmHostPtrFragmentsEnabledWhenFreeingAllocationBackedByFragmentsThenFenceCompletionIsHandled) {
@@ -1344,7 +1399,7 @@ TEST_F(HostPtrAllocationTest, givenUsmHostPtrFragmentsEnabledWhenFreeingAllocati
         memoryManager->handleFenceCompletionCalled = 0u;
         auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{rootDeviceIndex, false, MemoryConstants::pageSize, csr->getOsContext().getDeviceBitfield()}, cpuPtr);
         ASSERT_NE(nullptr, allocation);
-        ASSERT_NE(0u, allocation->fragmentsStorage.fragmentCount);
+        ASSERT_NE(0u, allocation->getFragmentCount());
 
         memoryManager->freeGraphicsMemory(allocation);
         EXPECT_EQ(static_cast<uint32_t>(usmHostPtrFragments), memoryManager->handleFenceCompletionCalled.load());

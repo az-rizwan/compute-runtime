@@ -24,8 +24,11 @@
 #include "level_zero/api/opencl/source/mem_obj/leo_buffer.h"
 #include "level_zero/api/opencl/source/mem_obj/leo_image.h"
 #include "level_zero/api/opencl/source/mem_obj/leo_mem_obj_helper.h"
+#include "level_zero/api/opencl/source/sharings/unified/leo_unified_buffer.h"
+#include "level_zero/api/opencl/source/sharings/unified/leo_unified_sharing_types.h"
 #include "level_zero/api/opencl/source/tracing/leo_tracing_notify.h"
 #include "level_zero/core/source/context/context.h"
+#include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/source/image/image_format_desc_helper.h"
 #include "level_zero/core/source/image/image_imp.h"
@@ -33,6 +36,8 @@
 #include <level_zero/ze_api.h>
 
 #include "CL/cl.h"
+
+#include <algorithm>
 
 namespace NEO {
 namespace LEO {
@@ -45,9 +50,7 @@ cl_mem CL_API_CALL clCreateBuffer(cl_context context,
                                   void *hostPtr,
                                   cl_int *errcodeRet) {
     TRACING_ENTER(ClCreateBuffer, &context, &flags, &size, &hostPtr, &errcodeRet);
-    cl_mem tracingRetVal = clCreateBufferWithProperties(context, nullptr, flags, size, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateBuffer, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateBufferWithProperties(context, nullptr, flags, size, hostPtr, errcodeRet));
 }
 
 cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
@@ -60,25 +63,50 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
     NEO::LEO::MemoryProperties memoryProperties{};
     cl_mem_flags_intel flagsIntel = 0;
     cl_mem_alloc_flags_intel allocflags = 0;
-    cl_mem_flags_intel emptyFlagsIntel = 0;
-    if ((false == NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(nullptr, memoryProperties, flags, emptyFlagsIntel, allocflags,
-                                                                            NEO::LEO::ClMemoryPropertiesHelper::ObjType::buffer, *NEO::LEO::castToObject<NEO::LEO::Context>(context)))) {
+    auto pContext = NEO::LEO::castToObject<NEO::LEO::Context>(context);
+    if ((false == NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
+                                                                            NEO::LEO::ClMemoryPropertiesHelper::ObjType::buffer, *pContext))) {
         if (errcodeRet) {
             *errcodeRet = CL_INVALID_VALUE;
         }
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateBufferWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
-    if ((false == NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
-                                                                            NEO::LEO::ClMemoryPropertiesHelper::ObjType::buffer, *NEO::LEO::castToObject<NEO::LEO::Context>(context)))) {
-        if (errcodeRet) {
-            *errcodeRet = CL_INVALID_VALUE;
-        }
+    bool inputMemObjFound = false;
+    auto inputMemObjHandle = NEO::LEO::MemObj::getMemObjProperties<uintptr_t>(properties, CL_MEM_L0_HANDLE_INTEL, &inputMemObjFound);
+
+    if (memoryProperties.handleType) {
+        cl_int retVal = CL_INVALID_PROPERTY;
         cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateBufferWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        NEO::LEO::UnifiedSharingMemoryDescription extMem{};
+        const auto &clDevices = pContext->getClDevices();
+        const bool sizeAboveEveryDeviceLimit = std::all_of(clDevices.begin(), clDevices.end(), [size](const auto *clDevice) {
+            return size > clDevice->getSharedDeviceInfo().maxMemAllocSize;
+        });
+        const auto externalMemoryHandleCount = NEO::LEO::MemObj::getMemObjHandleList(properties, CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR).size() +
+                                               NEO::LEO::MemObj::getMemObjHandleList(properties, CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR).size();
+        if (externalMemoryHandleCount > 1) {
+            retVal = CL_INVALID_PROPERTY;
+        } else if (memoryProperties.flags.useHostPtr || memoryProperties.flags.allocHostPtr || memoryProperties.flags.copyHostPtr) {
+            retVal = CL_INVALID_VALUE;
+        } else if (hostPtr != nullptr) {
+            retVal = CL_INVALID_HOST_PTR;
+        } else if (size == 0 || (!memoryProperties.flags.allowUnrestrictedSize && sizeAboveEveryDeviceLimit)) {
+            retVal = CL_INVALID_BUFFER_SIZE;
+        } else if (!inputMemObjFound && NEO::LEO::Buffer::validateHandleType(memoryProperties, extMem)) {
+            extMem.handle = reinterpret_cast<void *>(memoryProperties.handle);
+            extMem.size = size;
+            auto importDevice = NEO::LEO::UnifiedBuffer::selectExternalMemoryImportDevice(pContext, memoryProperties);
+            auto buffer = NEO::LEO::UnifiedBuffer::importExternalMemoryBuffer(pContext, memoryProperties, flags, extMem, importDevice, &retVal);
+            if (buffer) {
+                buffer->storeProperties(properties);
+                tracingRetVal = buffer;
+            }
+        }
+        if (errcodeRet) {
+            *errcodeRet = retVal;
+        }
+        return tracingScope.exit(tracingRetVal);
     }
 
     void *ptr = nullptr;
@@ -90,12 +118,9 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
     bool usesSvm = false;
     bool zeroCopy = false;
 
-    bool inputMemObjFound = false;
-    auto inputMemObjHandle = NEO::LEO::MemObj::getMemObjProperties<uintptr_t>(properties, CL_MEM_L0_HANDLE_INTEL, &inputMemObjFound);
     if (inputMemObjFound) {
         ptr = reinterpret_cast<void *>(inputMemObjHandle);
     } else {
-        auto pCtx = NEO::LEO::castToObject<NEO::LEO::Context>(context);
         ze_memory_compression_hints_ext_desc_t compressionHints{ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC, nullptr};
         if (memoryProperties.flags.compressedHint) {
             compressionHints.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_COMPRESSED;
@@ -105,13 +130,13 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
 
         const bool preferHostMemory = memoryProperties.flags.forceHostMemory ||
                                       (debugManager.flags.LeoBufferMemory.get() == 1);
-        const bool isDiscrete = pCtx->getL0Object()->getDriverHandle()->getMemoryManager()->isLocalMemorySupported(pCtx->getClDevice()->getRootDeviceIndex());
+        const bool isDiscrete = pContext->getL0Object()->getDriverHandle()->getMemoryManager()->isLocalMemorySupported(pContext->getClDevice()->getRootDeviceIndex());
         const bool useHostMemory = preferHostMemory ||
                                    (memoryProperties.flags.useHostPtr && !isDiscrete && debugManager.flags.LeoBufferMemory.get() != 0);
 
-        auto allocData = pCtx->getL0Object()->getDriverHandle()->getSvmAllocsManager()->getSVMAlloc(hostPtr);
+        auto allocData = pContext->getSvmAllocsManager()->getSVMAlloc(hostPtr);
         if (memoryProperties.flags.useHostPtr && allocData) {
-            auto rootDeviceIndex = pCtx->getClDevice()->getRootDeviceIndex();
+            auto rootDeviceIndex = pContext->getClDevice()->getRootDeviceIndex();
             auto allocationEndAddress = allocData->gpuAllocations.getGraphicsAllocation(rootDeviceIndex)->getGpuAddress() + allocData->size;
             auto bufferEndAddress = castToUint64(hostPtr) + size;
 
@@ -123,7 +148,7 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
                 copyFromHostPtr = false;
             }
         } else {
-            ptr = NEO::LEO::Buffer::tryImportUserPtr(pCtx, hostPtr, size, memoryProperties, useHostMemory);
+            ptr = NEO::LEO::Buffer::tryImportUserPtr(pContext, hostPtr, size, memoryProperties, useHostMemory);
             if (nullptr != ptr) {
                 copyFromHostPtr = false;
                 zeroCopy = true;
@@ -131,15 +156,15 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
                 hostMemoryAllocated = useHostMemory;
                 if (hostMemoryAllocated) {
                     ze_host_mem_alloc_desc_t hostAllocDesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
-                    ret = zeMemAllocHost(pCtx->getL0ContextHandle(), &hostAllocDesc, size, 0, &ptr);
+                    ret = zeMemAllocHost(pContext->getL0ContextHandle(), &hostAllocDesc, size, 0, &ptr);
                     cpuPtr = ptr;
                 } else {
                     ze_device_mem_alloc_desc_t deviceAllocDesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, compressionHints.flags ? &compressionHints : nullptr, 0, 0};
-                    if (pCtx->isSingleDeviceContext()) {
-                        ret = zeMemAllocDevice(pCtx->getL0ContextHandle(), &deviceAllocDesc, size, 0, pCtx->getL0Object()->getDevices().begin()->second, &ptr);
+                    if (pContext->isSingleDeviceContext()) {
+                        ret = zeMemAllocDevice(pContext->getL0ContextHandle(), &deviceAllocDesc, size, 0, pContext->getL0Object()->getDevices().begin()->second, &ptr);
                     } else {
                         ze_host_mem_alloc_desc_t sharedHostDesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
-                        ret = zeMemAllocShared(pCtx->getL0ContextHandle(), &deviceAllocDesc, &sharedHostDesc, size, 0, nullptr, &ptr);
+                        ret = zeMemAllocShared(pContext->getL0ContextHandle(), &deviceAllocDesc, &sharedHostDesc, size, 0, nullptr, &ptr);
                     }
                 }
             }
@@ -150,7 +175,6 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
         cpuPtr = hostPtr;
     }
 
-    auto pContext = NEO::LEO::castToObject<NEO::LEO::Context>(context);
     ze_command_list_handle_t internalCopyCmdList = nullptr;
     if (ret == ZE_RESULT_SUCCESS && copyFromHostPtr && !hostMemoryAllocated) {
         ret = pContext->getInternalCopyCmdList(internalCopyCmdList);
@@ -164,9 +188,7 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
     }
 
     if (ret != ZE_RESULT_SUCCESS) {
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateBufferWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     if (copyFromHostPtr && hostMemoryAllocated) {
@@ -188,9 +210,7 @@ cl_mem CL_API_CALL clCreateBufferWithProperties(cl_context context,
     buffer->storeProperties(properties);
     buffer->setUsesSvm(usesSvm);
     buffer->setZeroCopy(zeroCopy);
-    cl_mem tracingRetVal = buffer;
-    TRACING_EXIT(ClCreateBufferWithProperties, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(buffer);
 }
 
 cl_mem CL_API_CALL clCreateBufferWithPropertiesINTEL(cl_context context,
@@ -200,9 +220,7 @@ cl_mem CL_API_CALL clCreateBufferWithPropertiesINTEL(cl_context context,
                                                      void *hostPtr,
                                                      cl_int *errcodeRet) {
     TRACING_ENTER(ClCreateBufferWithPropertiesINTEL, &context, &properties, &flags, &size, &hostPtr, &errcodeRet);
-    cl_mem tracingRetVal = clCreateBufferWithProperties(context, properties, flags, size, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateBufferWithPropertiesINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateBufferWithProperties(context, properties, flags, size, hostPtr, errcodeRet));
 }
 
 cl_mem CL_API_CALL clCreateSubBuffer(cl_mem buffer,
@@ -222,9 +240,7 @@ cl_mem CL_API_CALL clCreateSubBuffer(cl_mem buffer,
     if (errcodeRet) {
         *errcodeRet = ret;
     }
-    cl_mem tracingRetVal = subBuffer;
-    TRACING_EXIT(ClCreateSubBuffer, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(subBuffer);
 }
 
 cl_mem CL_API_CALL clCreateImage(cl_context context,
@@ -234,9 +250,7 @@ cl_mem CL_API_CALL clCreateImage(cl_context context,
                                  void *hostPtr,
                                  cl_int *errcodeRet) {
     TRACING_ENTER(ClCreateImage, &context, &flags, &imageFormat, &imageDesc, &hostPtr, &errcodeRet);
-    cl_mem tracingRetVal = clCreateImageWithProperties(context, nullptr, flags, imageFormat, imageDesc, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateImage, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateImageWithProperties(context, nullptr, flags, imageFormat, imageDesc, hostPtr, errcodeRet));
 }
 
 cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
@@ -252,23 +266,17 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
     auto pContext = NEO::LEO::castToObject<NEO::LEO::Context>(context);
     if (!pContext) [[unlikely]] {
         err.set(CL_INVALID_CONTEXT);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     if (!pContext->getClDevice()->getHardwareInfo().capabilityTable.supportsImages) {
         err.set(CL_INVALID_OPERATION);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     if (imageDesc == nullptr) [[unlikely]] {
         err.set(CL_INVALID_IMAGE_DESCRIPTOR);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     NEO::LEO::MemoryProperties memoryProperties{};
@@ -280,9 +288,7 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
         (false == NEO::MemObjHelper::validateMemoryPropertiesForImage(memoryProperties, flags, emptyFlagsIntel, imageDesc->mem_object,
                                                                       *pContext))) [[unlikely]] {
         err.set(CL_INVALID_VALUE);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     if ((false == NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
@@ -290,26 +296,20 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
         (false == NEO::MemObjHelper::validateMemoryPropertiesForImage(memoryProperties, flags, flagsIntel, imageDesc->mem_object,
                                                                       *pContext))) [[unlikely]] {
         err.set(CL_INVALID_PROPERTY);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     const bool isHostPtrUsed = (hostPtr != nullptr);
     const bool areHostPtrFlagsUsed = memoryProperties.flags.copyHostPtr || memoryProperties.flags.useHostPtr;
     if (isHostPtrUsed != areHostPtrFlagsUsed) [[unlikely]] {
         err.set(CL_INVALID_HOST_PTR);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     const auto formatResult = NEO::LEO::validateImageFormat(imageFormat);
     if (formatResult != CL_SUCCESS) [[unlikely]] {
         err.set(formatResult);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     ze_image_handle_t imageHandle{};
@@ -323,9 +323,7 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
 
     if (inputMemObjFound && (inputImageHandles.size() != pContext->getRootDeviceIndices().size())) [[unlikely]] {
         err.set(CL_INVALID_PROPERTY);
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     if (!inputMemObjFound && imageDesc->mem_object == nullptr) {
@@ -337,35 +335,48 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
                                                                                   hostPtr);
         if (validationResult != CL_SUCCESS) [[unlikely]] {
             err.set(validationResult);
-            cl_mem tracingRetVal = nullptr;
-            TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-            return tracingRetVal;
+            return tracingScope.exit(nullptr);
         }
     }
 
     if (inputMemObjFound) {
-        imageHandle = reinterpret_cast<ze_image_handle_t>(inputImageHandles[0]);
+        const auto &rootDeviceIndices = pContext->getRootDeviceIndices();
+        for (const auto inputImageHandle : inputImageHandles) {
+            const auto handle = reinterpret_cast<ze_image_handle_t>(inputImageHandle);
+            if (handle == nullptr) [[unlikely]] {
+                err.set(CL_INVALID_PROPERTY);
+                return tracingScope.exit(nullptr);
+            }
+            const auto rootDeviceIndex = L0::Image::fromHandle(handle)->getDevice()->getRootDeviceIndex();
+            if (std::find(rootDeviceIndices.begin(), rootDeviceIndices.end(), rootDeviceIndex) == rootDeviceIndices.end() ||
+                extraImageHandles.contains(rootDeviceIndex)) [[unlikely]] {
+                err.set(CL_INVALID_PROPERTY);
+                return tracingScope.exit(nullptr);
+            }
+            extraImageHandles[rootDeviceIndex] = handle;
+        }
+
+        auto primaryImage = extraImageHandles.extract(rootDeviceIndices[0]);
+        imageHandle = primaryImage.mapped();
         auto l0Image = static_cast<L0::ImageImp *>(L0::Image::fromHandle(imageHandle));
         l0imageDesc = l0Image->getImageDesc();
         resolvedFormat.image_channel_data_type = L0::getClChannelDataType(l0imageDesc.format);
         resolvedFormat.image_channel_order = L0::getClChannelOrder(l0imageDesc.format, l0Image->isSrgb());
-
-        const auto &rootDeviceIndices = pContext->getRootDeviceIndices();
-        for (size_t handleIndex = 1; handleIndex < inputImageHandles.size(); ++handleIndex) {
-            extraImageHandles[rootDeviceIndices[handleIndex]] = reinterpret_cast<ze_image_handle_t>(inputImageHandles[handleIndex]);
-        }
     } else {
         auto parentMemObj = NEO::LEO::castToObject<NEO::LEO::MemObj>(imageDesc->mem_object);
         auto device = pContext->getL0Object()->getDevices().begin()->second;
+
+        if ((imageDesc->image_type == CL_MEM_OBJECT_IMAGE1D_BUFFER) && ((parentMemObj == nullptr) || !parentMemObj->isBuffer())) [[unlikely]] {
+            err.set(CL_INVALID_IMAGE_DESCRIPTOR);
+            return tracingScope.exit(nullptr);
+        }
 
         if (parentMemObj && parentMemObj->isImage()) {
             auto parentImage = static_cast<NEO::LEO::Image *>(parentMemObj);
             const uint32_t planeIndex = static_cast<uint32_t>(imageDesc->image_depth);
             if (planeIndex > 1) [[unlikely]] {
                 err.set(CL_INVALID_IMAGE_DESCRIPTOR);
-                cl_mem tracingRetVal = nullptr;
-                TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-                return tracingRetVal;
+                return tracingScope.exit(nullptr);
             }
 
             const auto &parentImgDesc = parentImage->getL0Object()->getImageInfo().imgDesc;
@@ -396,6 +407,17 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
 
             l0imageDesc.type = NEO::LEO::Image::clToL0ImageType(imageDesc->image_type);
             NEO::LEO::Image::clToL0ImageFormat(l0imageDesc.format, imageFormat->image_channel_order, imageFormat->image_channel_data_type);
+
+            if (imageDesc->image_type == CL_MEM_OBJECT_IMAGE1D_BUFFER) {
+                const auto effectiveFlags = NEO::LEO::Buffer::inheritFlags(flags, parentMemObj->getFlags());
+                const auto surfaceFormat = NEO::LEO::Image::getSurfaceFormatFromTable(effectiveFlags, imageFormat);
+                if (surfaceFormat == nullptr) [[unlikely]] {
+                    err.set(CL_IMAGE_FORMAT_NOT_SUPPORTED);
+                    return tracingScope.exit(nullptr);
+                }
+                // Level Zero takes the width of a buffer image in bytes, OpenCL in pixels.
+                l0imageDesc.width = imageDesc->image_width * surfaceFormat->surfaceFormat.imageElementSizeInBytes;
+            }
 
             ze_srgb_ext_desc_t srgbExtDesc{ZE_STRUCTURE_TYPE_SRGB_EXT_DESC, l0imageDesc.pNext, NEO::LEO::Image::isSRGB(imageFormat->image_channel_order)};
             l0imageDesc.pNext = &srgbExtDesc;
@@ -434,6 +456,13 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
                                 device,
                                 &l0imageDesc,
                                 &imageHandle);
+            if (ret != ZE_RESULT_SUCCESS && pContext->hasPendingImageDestroys()) {
+                pContext->destroyCompletedImageHandles();
+                ret = zeImageCreate(pContext->getL0ContextHandle(),
+                                    device,
+                                    &l0imageDesc,
+                                    &imageHandle);
+            }
 
             if (ret == ZE_RESULT_SUCCESS && !pContext->isSingleDeviceContext()) {
                 const auto primaryRootDeviceIndex = pContext->getL0Object()->getDevices().begin()->first;
@@ -455,9 +484,7 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
 
     if (ret != ZE_RESULT_SUCCESS) [[unlikely]] {
         err.set(L0ToClResultMapper(ret));
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     void *cpuPtr = nullptr;
@@ -533,9 +560,7 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
             }
         }
         err.set(L0ToClResultMapper(ret));
-        cl_mem tracingRetVal = nullptr;
-        TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     cl_mem associatedMemObject = inputMemObjFound ? nullptr : imageDesc->mem_object;
@@ -549,9 +574,7 @@ cl_mem CL_API_CALL clCreateImageWithProperties(cl_context context,
     image->setHostPtrRowPitch(imageDesc->image_row_pitch);
     image->setHostPtrSlicePitch(imageDesc->image_slice_pitch);
 
-    cl_mem tracingRetVal = image;
-    TRACING_EXIT(ClCreateImageWithProperties, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(image);
 }
 
 cl_mem CL_API_CALL clCreateImageWithPropertiesINTEL(cl_context context,
@@ -562,9 +585,7 @@ cl_mem CL_API_CALL clCreateImageWithPropertiesINTEL(cl_context context,
                                                     void *hostPtr,
                                                     cl_int *errcodeRet) {
     TRACING_ENTER(ClCreateImageWithPropertiesINTEL, &context, &properties, &flags, &imageFormat, &imageDesc, &hostPtr, &errcodeRet);
-    cl_mem tracingRetVal = clCreateImageWithProperties(context, properties, flags, imageFormat, imageDesc, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateImageWithPropertiesINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateImageWithProperties(context, properties, flags, imageFormat, imageDesc, hostPtr, errcodeRet));
 }
 
 // deprecated OpenCL 1.1
@@ -582,9 +603,7 @@ cl_mem CL_API_CALL clCreateImage2D(cl_context context,
     imageDesc.image_width = imageWidth;
     imageDesc.image_height = imageHeight;
     imageDesc.image_row_pitch = imageRowPitch;
-    cl_mem tracingRetVal = clCreateImageWithProperties(context, nullptr, flags, imageFormat, &imageDesc, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateImage2D, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateImageWithProperties(context, nullptr, flags, imageFormat, &imageDesc, hostPtr, errcodeRet));
 }
 
 // deprecated OpenCL 1.1
@@ -606,37 +625,29 @@ cl_mem CL_API_CALL clCreateImage3D(cl_context context,
     imageDesc.image_depth = imageDepth;
     imageDesc.image_row_pitch = imageRowPitch;
     imageDesc.image_slice_pitch = imageSlicePitch;
-    cl_mem tracingRetVal = clCreateImageWithProperties(context, nullptr, flags, imageFormat, &imageDesc, hostPtr, errcodeRet);
-    TRACING_EXIT(ClCreateImage3D, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clCreateImageWithProperties(context, nullptr, flags, imageFormat, &imageDesc, hostPtr, errcodeRet));
 }
 
 cl_int CL_API_CALL clRetainMemObject(cl_mem memobj) {
     TRACING_ENTER(ClRetainMemObject, &memobj);
     auto [retVal, pMemObj] = NEO::LEO::validateAndCast(std::make_tuple(memobj));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClRetainMemObject, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     pMemObj->incRefApi();
-    cl_int tracingRetVal = CL_SUCCESS;
-    TRACING_EXIT(ClRetainMemObject, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_SUCCESS);
 }
 
 cl_int CL_API_CALL clReleaseMemObject(cl_mem memobj) {
     TRACING_ENTER(ClReleaseMemObject, &memobj);
     auto [retVal, pMemObj] = NEO::LEO::validateAndCast(std::make_tuple(memobj));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClReleaseMemObject, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     pMemObj->decRefApi();
-    cl_int tracingRetVal = CL_SUCCESS;
-    TRACING_EXIT(ClReleaseMemObject, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_SUCCESS);
 }
 
 cl_int CL_API_CALL clGetSupportedImageFormats(cl_context context,
@@ -648,8 +659,7 @@ cl_int CL_API_CALL clGetSupportedImageFormats(cl_context context,
     TRACING_ENTER(ClGetSupportedImageFormats, &context, &flags, &imageType, &numEntries, &imageFormats, &numImageFormats);
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClGetSupportedImageFormats, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     cl_int tracingRetVal = CL_SUCCESS;
@@ -662,8 +672,7 @@ cl_int CL_API_CALL clGetSupportedImageFormats(cl_context context,
     } else if (numImageFormats) {
         *numImageFormats = 0u;
     }
-    TRACING_EXIT(ClGetSupportedImageFormats, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(tracingRetVal);
 }
 
 cl_int CL_API_CALL clGetMemObjectInfo(cl_mem memobj,
@@ -674,13 +683,10 @@ cl_int CL_API_CALL clGetMemObjectInfo(cl_mem memobj,
     TRACING_ENTER(ClGetMemObjectInfo, &memobj, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     auto [retVal, pMemObj] = NEO::LEO::validateAndCast(std::make_tuple(memobj));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClGetMemObjectInfo, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
-    cl_int tracingRetVal = pMemObj->getMemObjectInfo(paramName, paramValueSize, paramValue, paramValueSizeRet);
-    TRACING_EXIT(ClGetMemObjectInfo, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(pMemObj->getMemObjectInfo(paramName, paramValueSize, paramValue, paramValueSizeRet));
 }
 
 cl_int CL_API_CALL clGetImageInfo(cl_mem image,
@@ -691,13 +697,10 @@ cl_int CL_API_CALL clGetImageInfo(cl_mem image,
     TRACING_ENTER(ClGetImageInfo, &image, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     auto [retVal, pImage] = NEO::LEO::validateAndCast(std::make_tuple(NEO::LEO::ImageObj{image}));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClGetImageInfo, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
-    cl_int tracingRetVal = pImage->getImageInfo(paramName, paramValueSize, paramValue, paramValueSizeRet);
-    TRACING_EXIT(ClGetImageInfo, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(pImage->getImageInfo(paramName, paramValueSize, paramValue, paramValueSizeRet));
 }
 
 cl_int CL_API_CALL clGetImageParamsINTEL(cl_context context,
@@ -706,9 +709,7 @@ cl_int CL_API_CALL clGetImageParamsINTEL(cl_context context,
                                          size_t *imageRowPitch,
                                          size_t *imageSlicePitch) {
     TRACING_ENTER(ClGetImageParamsINTEL, &context, &imageFormat, &imageDesc, &imageRowPitch, &imageSlicePitch);
-    cl_int tracingRetVal = CL_INVALID_OPERATION;
-    TRACING_EXIT(ClGetImageParamsINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_INVALID_OPERATION);
 }
 
 cl_int CL_API_CALL clSetMemObjectDestructorCallback(cl_mem memobj,
@@ -717,14 +718,11 @@ cl_int CL_API_CALL clSetMemObjectDestructorCallback(cl_mem memobj,
     TRACING_ENTER(ClSetMemObjectDestructorCallback, &memobj, &funcNotify, &userData);
     auto [retVal, pMemObj] = NEO::LEO::validateAndCast(std::make_tuple(memobj), std::make_tuple(reinterpret_cast<void *>(funcNotify)));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClSetMemObjectDestructorCallback, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
     pMemObj->addCallback(funcNotify, userData);
-    cl_int tracingRetVal = CL_SUCCESS;
-    TRACING_EXIT(ClSetMemObjectDestructorCallback, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_SUCCESS);
 }
 
 cl_mem CL_API_CALL clCreatePipe(cl_context context,
@@ -735,9 +733,7 @@ cl_mem CL_API_CALL clCreatePipe(cl_context context,
                                 cl_int *errcodeRet) {
     TRACING_ENTER(ClCreatePipe, &context, &flags, &pipePacketSize, &pipeMaxPackets, &properties, &errcodeRet);
     ErrorCodeHelper err(errcodeRet, CL_INVALID_OPERATION);
-    cl_mem tracingRetVal = nullptr;
-    TRACING_EXIT(ClCreatePipe, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(nullptr);
 }
 
 cl_int CL_API_CALL clGetPipeInfo(cl_mem pipe,
@@ -746,9 +742,7 @@ cl_int CL_API_CALL clGetPipeInfo(cl_mem pipe,
                                  void *paramValue,
                                  size_t *paramValueSizeRet) {
     TRACING_ENTER(ClGetPipeInfo, &pipe, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
-    cl_int tracingRetVal = CL_INVALID_MEM_OBJECT;
-    TRACING_EXIT(ClGetPipeInfo, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(CL_INVALID_MEM_OBJECT);
 }
 
 } // extern "C"

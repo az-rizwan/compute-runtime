@@ -46,6 +46,7 @@
 #include "level_zero/core/test/unit_tests/mocks/mock_context.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_driver.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_driver_handle.h"
+#include "level_zero/ddi/ze_ddi_tables.h"
 #include "level_zero/driver_experimental/mcl_ext/zex_mutable_cmdlist_ext.h"
 #include "level_zero/driver_experimental/zex_cmdlist.h"
 #include "level_zero/driver_experimental/zex_context.h"
@@ -105,6 +106,56 @@ TEST(zeInit, whenCallingZeInitWithVpuOnlyThenLevelZeroDriverInitializedIsSetToFa
     auto result = zeInit(ZE_INIT_FLAG_VPU_ONLY);
     EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, result);
     EXPECT_FALSE(levelZeroDriverInitialized);
+}
+
+struct DriverInitByLoaderTests : public ::testing::Test {
+    void SetUp() override {
+        ASSERT_EQ(ZE_RESULT_SUCCESS, ::zeGetGlobalProcAddrTable(ZE_API_VERSION_CURRENT, &loaderGlobalDdiTable));
+    }
+
+    VariableBackup<bool> initializedBackup{&levelZeroDriverInitialized, false};
+    VariableBackup<bool> initializedByLoaderBackup{&levelZeroDriverInitializedByLoader, false};
+    Mock<Driver> driver;
+    ze_global_dditable_t loaderGlobalDdiTable = {};
+    ze_init_driver_type_desc_t desc = {ZE_STRUCTURE_TYPE_INIT_DRIVER_TYPE_DESC, nullptr, ZE_INIT_DRIVER_TYPE_FLAG_GPU};
+    uint32_t driverCount = 0;
+};
+
+TEST_F(DriverInitByLoaderTests, givenGlobalDdiTableWhenInitIsCalledThroughItThenDriverIsMarkedAsInitializedByLoader) {
+    EXPECT_EQ(ZE_RESULT_SUCCESS, loaderGlobalDdiTable.pfnInit(ZE_INIT_FLAG_GPU_ONLY));
+    EXPECT_TRUE(levelZeroDriverInitialized);
+    EXPECT_TRUE(levelZeroDriverInitializedByLoader);
+}
+
+TEST_F(DriverInitByLoaderTests, givenGlobalDdiTableWhenInitDriversIsCalledThroughItThenDriverIsMarkedAsInitializedByLoader) {
+    EXPECT_EQ(ZE_RESULT_SUCCESS, loaderGlobalDdiTable.pfnInitDrivers(&driverCount, nullptr, &desc));
+    EXPECT_TRUE(levelZeroDriverInitialized);
+    EXPECT_TRUE(levelZeroDriverInitializedByLoader);
+}
+
+TEST_F(DriverInitByLoaderTests, givenGlobalDdiTableWhenInitWithVpuOnlyFlagIsCalledThroughItThenDriverIsNotMarkedAsInitializedByLoader) {
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, loaderGlobalDdiTable.pfnInit(ZE_INIT_FLAG_VPU_ONLY));
+    EXPECT_FALSE(levelZeroDriverInitializedByLoader);
+}
+
+TEST_F(DriverInitByLoaderTests, givenGlobalDdiTableWhenInitDriversForNpuIsCalledThroughItThenDriverIsNotMarkedAsInitializedByLoader) {
+    desc.flags = ZE_INIT_DRIVER_TYPE_FLAG_NPU;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, loaderGlobalDdiTable.pfnInitDrivers(&driverCount, nullptr, &desc));
+    EXPECT_FALSE(levelZeroDriverInitializedByLoader);
+}
+
+TEST_F(DriverInitByLoaderTests, givenGlobalDdiTableWhenDriverInitFailsThroughItThenDriverIsNotMarkedAsInitializedByLoader) {
+    driver.failInitDriver = true;
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, loaderGlobalDdiTable.pfnInit(ZE_INIT_FLAG_GPU_ONLY));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNINITIALIZED, loaderGlobalDdiTable.pfnInitDrivers(&driverCount, nullptr, &desc));
+    EXPECT_FALSE(levelZeroDriverInitializedByLoader);
+}
+
+TEST_F(DriverInitByLoaderTests, givenExportedInitFunctionsWhenCalledDirectlyThenDriverIsInitializedButNotMarkedAsInitializedByLoader) {
+    EXPECT_EQ(ZE_RESULT_SUCCESS, ::zeInit(ZE_INIT_FLAG_GPU_ONLY));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, ::zeInitDrivers(&driverCount, nullptr, &desc));
+    EXPECT_TRUE(levelZeroDriverInitialized);
+    EXPECT_FALSE(levelZeroDriverInitializedByLoader);
 }
 
 TEST(zeInit, whenCallingZeInitWithNoFlagsThenInitializeOnDriverIsCalled) {
@@ -205,32 +256,25 @@ TEST_F(DriverVersionTest, givenCallToGetExtensionPropertiesThenSupportedExtensio
 
     ExtensionInjectorHelper::addAdditionalExtensions(additionalExtensions, device);
 
+    auto expectedExtensions = driverHandle->standardExtensions;
+    expectedExtensions.insert(expectedExtensions.end(), driverHandle->experimentalExtensions.begin(), driverHandle->experimentalExtensions.end());
+    expectedExtensions.insert(expectedExtensions.end(), additionalExtensions.begin(), additionalExtensions.end());
+
     uint32_t count = 0;
     ze_result_t res = driverHandle->getExtensionProperties(&count, nullptr);
-    EXPECT_EQ(count, static_cast<uint32_t>(driverHandle->extensionsSupported.size() + additionalExtensions.size()));
+    EXPECT_EQ(count, static_cast<uint32_t>(expectedExtensions.size()));
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
     ze_driver_extension_properties_t *extensionProperties = new ze_driver_extension_properties_t[count];
     count++;
     res = driverHandle->getExtensionProperties(&count, extensionProperties);
-    EXPECT_EQ(count, static_cast<uint32_t>(driverHandle->extensionsSupported.size() + additionalExtensions.size()));
+    EXPECT_EQ(count, static_cast<uint32_t>(expectedExtensions.size()));
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
-    auto driverHandlePtr = driverHandle.get();
-
-    size_t i = 0;
-    for (; i < driverHandlePtr->extensionsSupported.size(); i++) {
-        auto extension = extensionProperties[i];
-        EXPECT_EQ(0, strcmp(extension.name, driverHandlePtr->extensionsSupported[i].first.c_str()));
-        EXPECT_EQ(extension.version, driverHandlePtr->extensionsSupported[i].second);
-    }
-
-    for (size_t j = 0; j < additionalExtensions.size(); j++) {
-        auto extension = extensionProperties[i];
-        EXPECT_EQ(0, strcmp(extension.name, additionalExtensions[j].first.c_str()));
-        EXPECT_EQ(extension.version, additionalExtensions[j].second);
-
-        i++;
+    for (uint32_t i = 0; i < count; i++) {
+        auto expected = std::find_if(expectedExtensions.begin(), expectedExtensions.end(), [&](const auto &extension) { return extension.first == extensionProperties[i].name; });
+        ASSERT_NE(expectedExtensions.end(), expected) << extensionProperties[i].name;
+        EXPECT_EQ(expected->second, extensionProperties[i].version);
     }
 
     delete[] extensionProperties;
@@ -369,7 +413,7 @@ TEST_F(DriverVersionTest, givenExternalAllocatorWhenCallingGetExtensionPropertie
 
     uint32_t count = 0;
     res = driverHandle->getExtensionProperties(&count, nullptr);
-    EXPECT_GT(count, static_cast<uint32_t>(driverHandle->extensionsSupported.size()));
+    EXPECT_GT(count, static_cast<uint32_t>(driverHandle->standardExtensions.size() + driverHandle->experimentalExtensions.size()));
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
     ze_driver_extension_properties_t *extensionProperties = new ze_driver_extension_properties_t[count];
@@ -497,13 +541,13 @@ class MemoryManagerNTHandleMock : public NEO::OsAgnosticMemoryManager {
         }
         auto graphicsAllocation = createMemoryAllocation(properties.allocationType, nullptr, reinterpret_cast<void *>(1), 1,
                                                          4096u, osHandleData.handle, MemoryPool::systemCpuInaccessible,
-                                                         properties.rootDeviceIndex, false, false, false);
+                                                         properties.rootDeviceIndex, false);
         graphicsAllocation->setSharedHandle(osHandleData.handle);
         graphicsAllocation->set32BitAllocation(false);
         GmmRequirements gmmRequirements{};
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
-        graphicsAllocation->setDefaultGmm(new Gmm(executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, {}, gmmRequirements));
+        graphicsAllocation->setDefaultGmm(std::make_unique<Gmm>(executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), nullptr, 1, 0, gmmResourceUsageOclBuffer, StorageInfo{}, gmmRequirements));
         return graphicsAllocation;
     }
 
@@ -533,40 +577,44 @@ class MemoryManagerNTHandleMock : public NEO::OsAgnosticMemoryManager {
 
 using ImportNTHandleWithMockMemoryManager = Test<DeviceFixtureWithCustomMemoryManager<MemoryManagerNTHandleMock>>;
 
-HWTEST_F(ImportNTHandleWithMockMemoryManager, givenCallToImportNTHandleWithHostBufferMemoryAllocationTypeThenHostUnifiedMemoryIsSet) {
+HWTEST_F(ImportNTHandleWithMockMemoryManager, givenCallToImportNTHandleWithHostBufferMemoryAllocationTypeThenHostUnifiedMemoryIsSetInImportedAllocDataAndAllocationIsNotRegisteredInSvmManager) {
     delete driverHandle->svmAllocsManager;
     driverHandle->setMemoryManager(execEnv->memoryManager.get());
     driverHandle->svmAllocsManager = new NEO::SVMAllocsManager(execEnv->memoryManager.get());
 
     uint64_t imageHandle = 0x1;
     NEO::AllocationType allocationType = NEO::AllocationType::bufferHostMemory;
-    void *ptr = driverHandle->importNTHandle(device->toHandle(), &imageHandle, nullptr, NEO::ExternalMemoryType::opaqueWin32, 0u, allocationType, true, 0u, false, 0u).second;
-    EXPECT_NE(ptr, nullptr);
+    NEO::SvmAllocationData importedAllocData(device->getRootDeviceIndex());
+    auto imported = driverHandle->importNTHandle(device->toHandle(), &imageHandle, nullptr, NEO::ExternalMemoryType::opaqueWin32, 0u, allocationType, true, 0u, false, 0u, importedAllocData);
+    ASSERT_NE(nullptr, imported.first);
+    EXPECT_NE(nullptr, imported.second);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_NE(allocData, nullptr);
-    EXPECT_EQ(allocData->memoryType, InternalMemoryType::hostUnifiedMemory);
+    EXPECT_EQ(nullptr, driverHandle->svmAllocsManager->getSVMAlloc(imported.second));
+    EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, importedAllocData.memoryType);
+    EXPECT_TRUE(importedAllocData.isImportedAllocation);
+    EXPECT_EQ(imported.first, importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
 
-    ze_result_t result = context->freeMem(ptr);
-    EXPECT_EQ(result, ZE_RESULT_SUCCESS);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(imported.first);
 }
 
-HWTEST_F(ImportNTHandleWithMockMemoryManager, givenCallToImportNTHandleWithBufferMemoryAllocationTypeThenDeviceUnifiedMemoryIsSet) {
+HWTEST_F(ImportNTHandleWithMockMemoryManager, givenCallToImportNTHandleWithBufferMemoryAllocationTypeThenDeviceUnifiedMemoryIsSetInImportedAllocDataAndAllocationIsNotRegisteredInSvmManager) {
     delete driverHandle->svmAllocsManager;
     driverHandle->setMemoryManager(execEnv->memoryManager.get());
     driverHandle->svmAllocsManager = new NEO::SVMAllocsManager(execEnv->memoryManager.get());
 
     uint64_t imageHandle = 0x1;
     NEO::AllocationType allocationType = NEO::AllocationType::buffer;
-    void *ptr = driverHandle->importNTHandle(device->toHandle(), &imageHandle, nullptr, NEO::ExternalMemoryType::opaqueWin32, 0u, allocationType, false, 0u, false, 0u).second;
-    EXPECT_NE(ptr, nullptr);
+    NEO::SvmAllocationData importedAllocData(device->getRootDeviceIndex());
+    auto imported = driverHandle->importNTHandle(device->toHandle(), &imageHandle, nullptr, NEO::ExternalMemoryType::opaqueWin32, 0u, allocationType, false, 0u, false, 0u, importedAllocData);
+    ASSERT_NE(nullptr, imported.first);
+    EXPECT_NE(nullptr, imported.second);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_NE(allocData, nullptr);
-    EXPECT_EQ(allocData->memoryType, InternalMemoryType::deviceUnifiedMemory);
+    EXPECT_EQ(nullptr, driverHandle->svmAllocsManager->getSVMAlloc(imported.second));
+    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, importedAllocData.memoryType);
+    EXPECT_TRUE(importedAllocData.isImportedAllocation);
+    EXPECT_EQ(imported.first, importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
 
-    ze_result_t result = context->freeMem(ptr);
-    EXPECT_EQ(result, ZE_RESULT_SUCCESS);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(imported.first);
 }
 
 HWTEST_F(ImportNTHandleWithMockMemoryManager, givenNTHandleWhenCreatingDeviceMemoryThenSuccessIsReturned) {
@@ -925,9 +973,11 @@ TEST_F(DriverImpTest, givenDriverImpWhenInitializedThenEnvVariablesAreRead) {
     globalDriverHandles->clear();
 }
 
-TEST_F(DriverImpTest, givenLogKernelDispatchStatsWhenDriverImpIsInitializedThenInitializationSucceeds) {
+TEST_F(DriverImpTest, givenLogKernelDispatchStatsAndStaleReportWhenDriverImpIsInitializedThenStaleReportIsOverwritten) {
     DebugManagerStateRestore restorer;
     NEO::debugManager.flags.LogKernelDispatchStats.set(true);
+    const auto reportFileName = NEO::getKernelDispatchStatsFileName();
+    NEO::writeDataToFile(reportFileName.c_str(), "staleReport", false);
 
     ze_result_t result = ZE_RESULT_ERROR_UNINITIALIZED;
     Driver driver;
@@ -936,9 +986,58 @@ TEST_F(DriverImpTest, givenLogKernelDispatchStatsWhenDriverImpIsInitializedThenI
 
     ASSERT_FALSE(globalDriverHandles->empty());
     auto driverHandle = static_cast<L0::DriverHandle *>((*globalDriverHandles)[0]);
-
     delete driverHandle;
     globalDriverHandles->clear();
+
+    ASSERT_TRUE(virtualFileExists(reportFileName));
+    const auto report = NEO::virtualFileList[reportFileName].str();
+    removeVirtualFile(reportFileName);
+    if (NEO::FileLogger<globalDebugFunctionalityLevel>::enabled()) {
+        EXPECT_TRUE(report.starts_with("kernelName,"));
+    } else {
+        EXPECT_EQ(std::string("staleReport"), report);
+    }
+}
+
+TEST_F(DriverImpTest, givenLogKernelDispatchStatsAndTrackedDispatchesWhenDriverImpIsInitializedThenTrackedDispatchesAreCleared) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.LogKernelDispatchStats.set(true);
+    auto &trackedDispatches = kernelDispatchStatsReporter().getKernelDispatchStats();
+    NEO::KernelDispatchStats stats{};
+    stats.kernelName = "inheritedKernel";
+    trackedDispatches.trackDispatch(stats);
+
+    ze_result_t result = ZE_RESULT_ERROR_UNINITIALIZED;
+    Driver driver;
+    driver.initialize(&result);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_FALSE(globalDriverHandles->empty());
+    auto driverHandle = static_cast<L0::DriverHandle *>((*globalDriverHandles)[0]);
+    delete driverHandle;
+    globalDriverHandles->clear();
+
+    EXPECT_TRUE(trackedDispatches.isEmpty());
+    removeVirtualFile(NEO::getKernelDispatchStatsFileName());
+}
+
+TEST_F(DriverImpTest, givenLogKernelDispatchStatsDisabledWhenDriverImpIsInitializedThenReportIsNotWritten) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.LogKernelDispatchStats.set(false);
+    const auto reportFileName = NEO::getKernelDispatchStatsFileName();
+    removeVirtualFile(reportFileName);
+
+    ze_result_t result = ZE_RESULT_ERROR_UNINITIALIZED;
+    Driver driver;
+    driver.initialize(&result);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+
+    ASSERT_FALSE(globalDriverHandles->empty());
+    auto driverHandle = static_cast<L0::DriverHandle *>((*globalDriverHandles)[0]);
+    delete driverHandle;
+    globalDriverHandles->clear();
+
+    EXPECT_FALSE(virtualFileExists(reportFileName));
 }
 
 TEST(KernelDispatchStatsReporterTest, givenTrackedDispatchesWhenReporterIsDestroyedThenReportWithTrackedDispatchesIsWritten) {
@@ -1750,12 +1849,13 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     using pfnCommandListIsGraphCaptureEnabledExp = decltype(&zeCommandListIsGraphCaptureEnabledExp);
     using pfnGraphIsEmptyExp = decltype(&zeGraphIsEmptyExp);
     using pfnGraphDumpContentsExp = decltype(&zeGraphDumpContentsExp);
-    using pfnGraphVisitExt = decltype(&zeGraphVisitExt);
     using pfnCommandListGetGraphExp = decltype(&zeCommandListGetGraphExp);
     using pfnGraphSetDestructionCallbackExp = decltype(&zeGraphSetDestructionCallbackExp);
-    using pfnGraphPauseCaptureExt = decltype(&zeGraphPauseCaptureExt);
-    using pfnGraphResumeCaptureExt = decltype(&zeGraphResumeCaptureExt);
-    using pfnGraphGetIdExt = decltype(&zeGraphGetIdExt);
+    using pfnGraphGetNodesExp = decltype(&zeGraphGetNodesExp);
+    using pfnGraphNodeGetPropertiesExp = decltype(&zeGraphNodeGetPropertiesExp);
+    using pfnGraphNodesUpdateExp = decltype(&zeGraphNodesUpdateExp);
+    using pfnExecutableGraphNodesUpdateExp = decltype(&zeExecutableGraphNodesUpdateExp);
+    using pfnExecutableGraphUpdateExp = decltype(&zeExecutableGraphUpdateExp);
 
     // memory function types
     using pfnMemGetIpcHandles = decltype(&zexMemGetIpcHandles);
@@ -1765,10 +1865,8 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
 
     // command list function types
     using pfnCommandListSetCleanupCallback = decltype(&zexCommandListSetCleanupCallback);
-    using pfnCommandListVisitExt = decltype(&zeCommandListVisitExt);
 
     // event function types
-    using pfnEventGetCounterBasedFlags = decltype(&zeEventGetCounterBasedFlags);
 
     // driver function addresses
     decltype(&zexDriverImportExternalPointer) expectedImport = L0::zexDriverImportExternalPointer;
@@ -1793,7 +1891,6 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     decltype(&zexCounterBasedEventOpenIpcHandle) expectedCounterBasedEventOpenIpcHandle = L0::zexCounterBasedEventOpenIpcHandle;
     decltype(&zexCounterBasedEventCloseIpcHandle) expectedCounterBasedEventCloseIpcHandle = L0::zexCounterBasedEventCloseIpcHandle;
     decltype(&zexDeviceGetAggregatedCopyOffloadIncrementValue) expectedZexDeviceGetAggregatedCopyOffloadIncrementValueHandle = L0::zexDeviceGetAggregatedCopyOffloadIncrementValue;
-    pfnEventGetCounterBasedFlags expectedEventGetCounterBasedFlags = L0::zeEventGetCounterBasedFlags;
 
     // memory function addresses
     pfnMemGetIpcHandles expectedMemGetIpcHandles = L0::zexMemGetIpcHandles;
@@ -1804,10 +1901,8 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     // command list function addresses
     decltype(&::zexCommandListAppendWaitOnMemory) expectedCommandListAppendWaitOnMemory = L0::zexCommandListAppendWaitOnMemory;
     decltype(&::zexCommandListAppendWriteToMemory) expectedCommandListAppendWriteToMemory = L0::zexCommandListAppendWriteToMemory;
-    decltype(&zeCommandListAppendHostFunction) expectedCommandListAppendHostFunction = L0::zeCommandListAppendHostFunction;
     pfnCommandListSetCleanupCallback expectedCommandListSetCleanupCallback = L0::zexCommandListSetCleanupCallback;
     pfnCommandListVerifyMemory expectedCommandListVerifyMemory = L0::zexCommandListVerifyMemory;
-    pfnCommandListVisitExt expectedCommandListVisitExt = L0::zeCommandListVisitExt;
 
     // mutable command list driver experimental extension function addresses
     pfnCommandListGetVariable expectedCommandListGetVariable = zexCommandListGetVariable;
@@ -1845,12 +1940,13 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     pfnCommandListIsGraphCaptureEnabledExp expectedCommandListIsGraphCaptureEnabledExp = L0::zeCommandListIsGraphCaptureEnabledExp;
     pfnGraphIsEmptyExp expectedGraphIsEmptyExp = L0::zeGraphIsEmptyExp;
     pfnGraphDumpContentsExp expectedGraphDumpContentsExp = L0::zeGraphDumpContentsExp;
-    pfnGraphVisitExt expectedGraphVisitExt = L0::zeGraphVisitExt;
     pfnCommandListGetGraphExp expectedCommandListGetGraphExp = L0::zeCommandListGetGraphExp;
     pfnGraphSetDestructionCallbackExp expectedGraphSetDestructionCallbackExp = L0::zeGraphSetDestructionCallbackExp;
-    pfnGraphPauseCaptureExt expectedGraphPauseCaptureExt = L0::zeGraphPauseCaptureExt;
-    pfnGraphResumeCaptureExt expectedGraphResumeCaptureExt = L0::zeGraphResumeCaptureExt;
-    pfnGraphGetIdExt expectedGraphGetIdExt = L0::zeGraphGetIdExt;
+    pfnGraphGetNodesExp expectedGraphGetNodesExp = L0::zeGraphGetNodesExp;
+    pfnGraphNodeGetPropertiesExp expectedGraphNodeGetPropertiesExp = L0::zeGraphNodeGetPropertiesExp;
+    pfnGraphNodesUpdateExp expectedGraphNodesUpdateExp = L0::zeGraphNodesUpdateExp;
+    pfnExecutableGraphNodesUpdateExp expectedExecutableGraphNodesUpdateExp = L0::zeExecutableGraphNodesUpdateExp;
+    pfnExecutableGraphUpdateExp expectedExecutableGraphUpdateExp = L0::zeExecutableGraphUpdateExp;
 
     // Add EXPECT_EQ tests to verify function pointers
     void *funPtr = nullptr;
@@ -1908,9 +2004,6 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zexDeviceGetAggregatedCopyOffloadIncrementValue", &funPtr));
     EXPECT_EQ(expectedZexDeviceGetAggregatedCopyOffloadIncrementValueHandle, reinterpret_cast<decltype(&zexDeviceGetAggregatedCopyOffloadIncrementValue)>(funPtr));
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeCommandListAppendHostFunction", &funPtr));
-    EXPECT_EQ(expectedCommandListAppendHostFunction, reinterpret_cast<decltype(&zeCommandListAppendHostFunction)>(funPtr));
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zexCommandListSetCleanupCallback", &funPtr));
     EXPECT_EQ(expectedCommandListSetCleanupCallback, reinterpret_cast<pfnCommandListSetCleanupCallback>(funPtr));
@@ -1984,9 +2077,6 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zexCommandListVerifyMemory", &funPtr));
     EXPECT_EQ(expectedCommandListVerifyMemory, reinterpret_cast<pfnCommandListVerifyMemory>(funPtr));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeCommandListVisitExt", &funPtr));
-    EXPECT_EQ(expectedCommandListVisitExt, reinterpret_cast<pfnCommandListVisitExt>(funPtr));
-
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphCreateExp", &funPtr));
     EXPECT_EQ(expectedGraphCreateExp, reinterpret_cast<pfnGraphCreateExp>(funPtr));
 
@@ -2020,20 +2110,26 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphDumpContentsExp", &funPtr));
     EXPECT_EQ(expectedGraphDumpContentsExp, reinterpret_cast<pfnGraphDumpContentsExp>(funPtr));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphVisitExt", &funPtr));
-    EXPECT_EQ(expectedGraphVisitExt, reinterpret_cast<pfnGraphVisitExt>(funPtr));
-
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeCommandListGetGraphExp", &funPtr));
     EXPECT_EQ(expectedCommandListGetGraphExp, reinterpret_cast<pfnCommandListGetGraphExp>(funPtr));
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphSetDestructionCallbackExp", &funPtr));
     EXPECT_EQ(expectedGraphSetDestructionCallbackExp, reinterpret_cast<pfnGraphSetDestructionCallbackExp>(funPtr));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphPauseCaptureExt", &funPtr));
-    EXPECT_EQ(expectedGraphPauseCaptureExt, reinterpret_cast<pfnGraphPauseCaptureExt>(funPtr));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphGetNodesExp", &funPtr));
+    EXPECT_EQ(expectedGraphGetNodesExp, reinterpret_cast<pfnGraphGetNodesExp>(funPtr));
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphResumeCaptureExt", &funPtr));
-    EXPECT_EQ(expectedGraphResumeCaptureExt, reinterpret_cast<pfnGraphResumeCaptureExt>(funPtr));
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphNodeGetPropertiesExp", &funPtr));
+    EXPECT_EQ(expectedGraphNodeGetPropertiesExp, reinterpret_cast<pfnGraphNodeGetPropertiesExp>(funPtr));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphNodesUpdateExp", &funPtr));
+    EXPECT_EQ(expectedGraphNodesUpdateExp, reinterpret_cast<pfnGraphNodesUpdateExp>(funPtr));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeExecutableGraphNodesUpdateExp", &funPtr));
+    EXPECT_EQ(expectedExecutableGraphNodesUpdateExp, reinterpret_cast<pfnExecutableGraphNodesUpdateExp>(funPtr));
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeExecutableGraphUpdateExp", &funPtr));
+    EXPECT_EQ(expectedExecutableGraphUpdateExp, reinterpret_cast<pfnExecutableGraphUpdateExp>(funPtr));
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zexMemGetIpcHandles", &funPtr));
     EXPECT_EQ(expectedMemGetIpcHandles, reinterpret_cast<pfnMemGetIpcHandles>(funPtr));
@@ -2046,12 +2142,15 @@ TEST_F(DriverExperimentalApiTest, whenRetrievingApiFunctionThenExpectProperPoint
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeIntelMemGetHandleForAddressRange", &funPtr));
     EXPECT_EQ(expectedIntelMemGetHandleForAddressRange, reinterpret_cast<pfnIntelMemGetHandleForAddressRange>(funPtr));
+}
 
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeEventGetCounterBasedFlags", &funPtr));
-    EXPECT_EQ(expectedEventGetCounterBasedFlags, reinterpret_cast<pfnEventGetCounterBasedFlags>(funPtr));
-
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDriverGetExtensionFunctionAddress(driverHandle, "zeGraphGetIdExt", &funPtr));
-    EXPECT_EQ(expectedGraphGetIdExt, reinterpret_cast<pfnGraphGetIdExt>(funPtr));
+TEST_F(DriverExperimentalApiTest, givenApiWithDdiTableEntryWhenRetrievingExtensionFunctionAddressThenNoPointerIsReturned) {
+    for (const char *functionName : {"zeCommandListAppendHostFunction", "zeEventGetCounterBasedFlags", "zeGraphPauseCaptureExt",
+                                     "zeGraphResumeCaptureExt", "zeGraphGetIdExt", "zeCommandListVisitExt", "zeGraphVisitExt"}) {
+        void *funPtr = nullptr;
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, zeDriverGetExtensionFunctionAddress(driverHandle, functionName, &funPtr)) << functionName;
+        EXPECT_EQ(nullptr, funPtr) << functionName;
+    }
 }
 
 TEST_F(DriverExperimentalApiTest, givenHostPointerApiExistWhenImportingPtrThenExpectProperBehavior) {
@@ -2470,7 +2569,7 @@ TEST(MultiDriverHandleTest, givenMultiplesDifferentDevicesWhenGetDriverHandleThe
     globalDriverHandles->clear();
 }
 
-TEST_F(DriverExtensionsTest, givenEnableIgcaTargetPropertiesWhenAskingForExtensionsThenDeviceIgcaTargetExtensionIsReturnedOnlyWhenEnabled) {
+TEST_F(DriverExtensionsTest, givenEnableIgcaTargetPropertiesWhenAskingForExtensionsThenIgcaTargetExtensionsAreReturnedOnlyWhenEnabled) {
     auto isExtensionReported = [](const std::vector<ze_driver_extension_properties_t> &extensions, const char *extensionName) {
         return std::any_of(extensions.begin(), extensions.end(), [extensionName](const auto &extension) { return strcmp(extension.name, extensionName) == 0; });
     };
@@ -2486,15 +2585,17 @@ TEST_F(DriverExtensionsTest, givenEnableIgcaTargetPropertiesWhenAskingForExtensi
         EXPECT_EQ(ZE_RESULT_SUCCESS, driverHandle->getExtensionProperties(&count, extensionProperties.data()));
 
         EXPECT_EQ(enableIgcaTargetProperties == 1, isExtensionReported(extensionProperties, ZE_DEVICE_IGCA_TARGET_EXT_NAME));
-        EXPECT_FALSE(isExtensionReported(extensionProperties, ZE_MODULE_IGCA_TARGET_EXT_NAME));
+        EXPECT_EQ(enableIgcaTargetProperties == 1, isExtensionReported(extensionProperties, ZE_MODULE_IGCA_TARGET_EXT_NAME));
     }
     verifyExtensionDefinition(ZE_DEVICE_IGCA_TARGET_EXT_NAME, ZE_DEVICE_IGCA_TARGET_EXT_VERSION_1_0);
+    verifyExtensionDefinition(ZE_MODULE_IGCA_TARGET_EXT_NAME, ZE_MODULE_IGCA_TARGET_EXT_VERSION_1_0);
 }
 
 TEST_F(DriverExtensionsTest, givenDriverHandleWhenAskingForExtensionsThenReturnCorrectVersions) {
 
     // Standard Core Extensions
     verifyExtensionDefinition(ZE_CACHELINE_SIZE_EXT_NAME, ZE_DEVICE_CACHE_LINE_SIZE_EXT_VERSION_CURRENT);
+    verifyExtensionDefinition(ZE_CONTEXT_POWER_SAVING_HINT_EXT_NAME, ZE_POWER_SAVING_HINT_EXT_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME, ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_DEVICE_IP_VERSION_EXT_NAME, ZE_DEVICE_IP_VERSION_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_DEVICE_LUID_EXT_NAME, ZE_DEVICE_LUID_EXT_VERSION_CURRENT);
@@ -2547,6 +2648,7 @@ TEST_F(DriverExtensionsTest, givenDriverHandleWhenAskingForExtensionsThenReturnC
     verifyExtensionDefinition(ZE_INTEL_DEVICE_BLOCK_ARRAY_EXP_NAME, ZE_INTEL_DEVICE_BLOCK_ARRAY_EXP_PROPERTIES_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_INTEL_DEVICE_MODULE_DP_PROPERTIES_EXP_NAME, ZE_INTEL_DEVICE_MODULE_DP_PROPERTIES_EXP_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_INTEL_GET_DRIVER_VERSION_STRING_EXP_NAME, ZE_INTEL_GET_DRIVER_VERSION_STRING_EXP_VERSION_CURRENT);
+    verifyExtensionDefinition(ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_NAME, ZE_INTEL_IMAGE_ALLOCATION_DEVICE_EXP_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_INTEL_KERNEL_GET_PROGRAM_BINARY_EXP_NAME, ZE_INTEL_KERNEL_GET_PROGRAM_BINARY_EXP_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_INTEL_MEM_GET_HANDLE_FOR_ADDRESS_RANGE_EXP_NAME, ZE_INTEL_MEM_GET_HANDLE_FOR_ADDRESS_RANGE_EXP_VERSION_CURRENT);
     verifyExtensionDefinition(ZE_INTEL_XE_DEVICE_PROPERTIES_EXP_NAME, ZE_INTEL_XE_DEVICE_EXP_PROPERTIES_VERSION_CURRENT);

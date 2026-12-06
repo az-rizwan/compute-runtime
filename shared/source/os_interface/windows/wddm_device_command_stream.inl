@@ -14,10 +14,7 @@
 #include "shared/source/direct_submission/dispatchers/blitter_dispatcher.h"
 #include "shared/source/direct_submission/dispatchers/render_dispatcher.h"
 #include "shared/source/direct_submission/windows/wddm_direct_submission.h"
-#include "shared/source/gmm_helper/gmm_callbacks.h"
-#include "shared/source/gmm_helper/page_table_mngr.h"
 #include "shared/source/helpers/flush_stamp.h"
-#include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/os_interface/windows/wddm/wddm.h"
 #include "shared/source/os_interface/windows/wddm/wddm_residency_logger.h"
@@ -88,6 +85,7 @@ SubmissionStatus WddmCommandStreamReceiver<GfxFamily>::flush(BatchBuffer &batchB
 
     auto mustWaitForResidency = this->requiresBlockingResidencyHandling;
     mustWaitForResidency |= !this->executionEnvironment.directSubmissionController.get();
+    mustWaitForResidency |= static_cast<OsContextWin *>(this->osContext)->getPhysicalAdapterIndex() != 0u;
     batchBuffer.pagingFenceSemInfo.requiresBlockingResidencyHandling = mustWaitForResidency;
 
     auto pagingFenceValue = this->wddm->getCurrentPagingFenceValue();
@@ -136,6 +134,7 @@ SubmissionStatus WddmCommandStreamReceiver<GfxFamily>::flush(BatchBuffer &batchB
     submitArgs.contextHandle = osContextWin->getWddmContextHandle();
     submitArgs.hwQueueHandle = osContextWin->getHwQueue().handle;
     submitArgs.monitorFence = &osContextWin->getMonitoredFence();
+    submitArgs.physicalAdapterIndex = osContextWin->getPhysicalAdapterIndex();
     auto status = wddm->submit(commandStreamAddress, batchBuffer.usedSize - batchBuffer.startOffset, commandBufferHeader, submitArgs);
 
     this->flushStamp->setStamp(submitArgs.monitorFence->lastSubmittedFence);
@@ -204,17 +203,8 @@ bool WddmCommandStreamReceiver<GfxFamily>::isTlbFlushRequiredForStateCacheFlush(
 
 template <typename GfxFamily>
 GmmPageTableMngr *WddmCommandStreamReceiver<GfxFamily>::createPageTableManager() {
-    GMM_TRANSLATIONTABLE_CALLBACKS ttCallbacks = {};
-    auto rootDeviceEnvironment = this->executionEnvironment.rootDeviceEnvironments[this->rootDeviceIndex].get();
-    auto hwInfo = rootDeviceEnvironment->getHardwareInfo();
-
-    ttCallbacks.pfWriteL3Adr = writeL3AddressFuncFactory[hwInfo->platform.eRenderCoreFamily];
-
-    void *aubCsrHandle = this->wddm->needsNotifyAubCaptureCallback() ? this : nullptr;
-
-    GmmPageTableMngr *gmmPageTableMngr = GmmPageTableMngr::create(rootDeviceEnvironment->getGmmClientContext(), TT_TYPE::AUXTT, &ttCallbacks, aubCsrHandle);
-    this->pageTableManager.reset(gmmPageTableMngr);
-    return gmmPageTableMngr;
+    this->wddm->initializePageTableManager(this->pageTableManager, this);
+    return this->pageTableManager.get();
 }
 
 template <typename GfxFamily>
@@ -264,7 +254,7 @@ template <typename GfxFamily>
 void WddmCommandStreamReceiver<GfxFamily>::addToEvictionContainer(GraphicsAllocation &gfxAllocation) {
     // Eviction allocations are shared with trim callback thread.
     auto lock = static_cast<OsContextWin *>(this->osContext)->getResidencyController().acquireLock();
-    static_cast<OsContextWin *>(this->osContext)->getResidencyController().getEvictionAllocations().push_back(&gfxAllocation);
+    static_cast<OsContextWin *>(this->osContext)->getResidencyController().addToEvictionAllocations(static_cast<WddmAllocation &>(gfxAllocation));
 }
 
 template <typename GfxFamily>

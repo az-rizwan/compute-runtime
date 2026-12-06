@@ -5,15 +5,17 @@
  *
  */
 
+#include "shared/source/helpers/hw_info.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
-#include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_device.h"
-#include "shared/test/common/mocks/mock_product_helper.h"
 #include "shared/test/common/test_macros/test.h"
 
+#include "level_zero/api/opencl/source/api/leo_api.h"
 #include "level_zero/api/opencl/source/platform/leo_platform.h"
 #include "level_zero/api/opencl/test/common/fixtures/ocl_fixture.h"
+#include "level_zero/core/source/driver/driver.h"
+#include "level_zero/core/test/unit_tests/mocks/mock_driver.h"
 
 #include "CL/cl.h"
 
@@ -70,6 +72,20 @@ TEST(GetExtensionFunctionAddressTests, givenUnknownExtensionNameThenReturnsNull)
     EXPECT_EQ(nullptr, ptr);
 }
 
+TEST(GetExtensionFunctionAddressTests, givenPeerAccessFlagDefaultWhenGettingPeerInfoAddressThenNullIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableClIntelPeerAccess.set(-1);
+    EXPECT_EQ(nullptr, clGetExtensionFunctionAddress("clGetDevicePeerInfoINTEL"));
+    EXPECT_EQ(nullptr, clGetExtensionFunctionAddressForPlatform(nullptr, "clGetDevicePeerInfoINTEL"));
+}
+
+TEST(GetExtensionFunctionAddressTests, givenPeerAccessFlagEnabledWhenGettingPeerInfoAddressThenEntryPointIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableClIntelPeerAccess.set(1);
+    EXPECT_EQ(reinterpret_cast<void *>(clGetDevicePeerInfoINTEL), clGetExtensionFunctionAddress("clGetDevicePeerInfoINTEL"));
+    EXPECT_EQ(reinterpret_cast<void *>(clGetDevicePeerInfoINTEL), clGetExtensionFunctionAddressForPlatform(nullptr, "clGetDevicePeerInfoINTEL"));
+}
+
 struct GetPlatformIDsWithDeviceTests : public Test<OclFixture> {
     void SetUp() override {
         Test<OclFixture>::SetUp();
@@ -107,22 +123,19 @@ struct LeoExposedDriverTests : public Test<OclFixture> {
 };
 
 TEST_F(LeoExposedDriverTests, givenProductSupportingLeoThenDriverIsExposed) {
-    RAIIProductHelperFactory<MockProductHelper> raiiProductHelper{neoDevice->getRootDeviceEnvironmentRef()};
-    raiiProductHelper.mockProductHelper->isLEOSupportedResult = true;
+    neoDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->caps.leoSupported = true;
     EXPECT_TRUE(isLeoExposedDriver(driverHandle->toHandle()));
 }
 
 TEST_F(LeoExposedDriverTests, givenProductNotSupportingLeoThenDriverIsStripped) {
-    RAIIProductHelperFactory<MockProductHelper> raiiProductHelper{neoDevice->getRootDeviceEnvironmentRef()};
-    raiiProductHelper.mockProductHelper->isLEOSupportedResult = false;
+    neoDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->caps.leoSupported = false;
     EXPECT_FALSE(isLeoExposedDriver(driverHandle->toHandle()));
 }
 
 TEST_F(LeoExposedDriverTests, givenEnableLeoForcedOnThenDriverIsExposedEvenWhenProductDoesNotSupportLeo) {
     debugManager.flags.EnableLEO.set(1);
 
-    RAIIProductHelperFactory<MockProductHelper> raiiProductHelper{neoDevice->getRootDeviceEnvironmentRef()};
-    raiiProductHelper.mockProductHelper->isLEOSupportedResult = false;
+    neoDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->caps.leoSupported = false;
     EXPECT_TRUE(isLeoExposedDriver(driverHandle->toHandle()));
 }
 
@@ -136,6 +149,41 @@ TEST_F(LeoExposedDriverTests, whenPlatformIsBuiltThenItAdvertisesClKhrIcd) {
     std::string extensions(extensionsSize, '\0');
     EXPECT_EQ(CL_SUCCESS, platform->getInfo(CL_PLATFORM_EXTENSIONS, extensionsSize, extensions.data(), nullptr));
     EXPECT_NE(std::string::npos, extensions.find("cl_khr_icd"));
+}
+
+struct GetPlatformIDsDriverInitTests : public Test<OclFixture> {
+    void SetUp() override {
+        Test<OclFixture>::SetUp();
+        driverHandles.push_back(driverHandle->toHandle());
+    }
+
+    void TearDown() override {
+        platforms.clear();
+        Test<OclFixture>::TearDown();
+    }
+
+    L0::ult::Mock<L0::ult::Driver> driver;
+    std::vector<_ze_driver_handle_t *> driverHandles;
+    std::vector<std::unique_ptr<Platform>> platforms;
+    VariableBackup<decltype(L0::globalDriverHandles)> globalDriverHandlesBackup{&L0::globalDriverHandles, &driverHandles};
+    VariableBackup<bool> levelZeroDriverInitializedBackup{&L0::levelZeroDriverInitialized, false};
+    VariableBackup<bool> levelZeroDriverInitializedByLeoBackup{&L0::levelZeroDriverInitializedByLeo, false};
+    VariableBackup<decltype(platformsImpl)> platformsBackup{&platformsImpl, &platforms};
+    VariableBackup<bool> platformsInitAttemptedBackup{&platformsInitAttempted, false};
+};
+
+TEST_F(GetPlatformIDsDriverInitTests, givenNotInitializedDriverWhenGetPlatformIDsInitializesDriverThenDriverIsMarkedAsInitializedByLeo) {
+    cl_uint numPlatforms = 0;
+    EXPECT_EQ(CL_SUCCESS, clGetPlatformIDs(0, nullptr, &numPlatforms));
+    EXPECT_TRUE(L0::levelZeroDriverInitialized);
+    EXPECT_TRUE(L0::levelZeroDriverInitializedByLeo);
+}
+
+TEST_F(GetPlatformIDsDriverInitTests, givenDriverInitFailureWhenGetPlatformIDsThenDriverIsNotMarkedAsInitializedByLeo) {
+    driver.failInitDriver = true;
+    cl_uint numPlatforms = 0;
+    EXPECT_NE(CL_SUCCESS, clGetPlatformIDs(0, nullptr, &numPlatforms));
+    EXPECT_FALSE(L0::levelZeroDriverInitializedByLeo);
 }
 
 } // namespace ult

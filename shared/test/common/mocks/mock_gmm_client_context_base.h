@@ -8,6 +8,7 @@
 #pragma once
 #include "shared/source/gmm_helper/client_context/gmm_client_context.h"
 
+#include <atomic>
 #include <optional>
 
 namespace NEO {
@@ -30,6 +31,8 @@ class MockGmmClientContextBase : public GmmClientContext {
     uint8_t getMediaSurfaceStateCompressionFormat(GMM_RESOURCE_FORMAT format) override;
     uint64_t mapGpuVirtualAddress(MapGpuVirtualAddressGmm *pMapGpuVa) override;
     uint64_t freeGpuVirtualAddress(FreeGpuVirtualAddressGmm *pMapGpuVa) override;
+    uint64_t reserveGpuVirtualAddress(ReserveGpuVirtualAddressGmm *pReserveGpuVa) override;
+    uint64_t freeReservedGpuVirtualAddress(FreeReservedGpuVirtualAddressGmm *pFreeReservedGpuVa) override;
 
     GMM_RESOURCE_FORMAT capturedFormat = GMM_FORMAT_INVALID;
     bool passedWrite = false;
@@ -39,6 +42,11 @@ class MockGmmClientContextBase : public GmmClientContext {
     uint32_t getMediaSurfaceStateCompressionFormatCalled = 0u;
     uint32_t mapGpuVirtualAddressCalled = 0u;
     uint32_t freeGpuVirtualAddressCalled = 0u;
+    uint64_t freeGpuVirtualAddressStatusToReturn = 0u;
+    uint64_t freeGpuVirtualAddressBaseAddressPassed = 0u;
+    bool freeGpuVirtualAddressExplicitFreeRequiredPassed = false;
+    uint32_t reserveGpuVirtualAddressCalled = 0u;
+    uint32_t freeReservedGpuVirtualAddressCalled = 0u;
     uint32_t initializeCalled = 0u;
     bool returnErrorOnPatIndexQuery = false;
 
@@ -47,6 +55,9 @@ class MockGmmClientContextBase : public GmmClientContext {
     std::optional<GmmResourceUsageType> passedUsageTypeForGetPatIndexQuery;
     GMM_RESOURCE_INFO *passedResourceInfoForGetPatIndexQuery = nullptr;
     uint32_t getPatIndexQueryCalled = 0u;
+
+    std::atomic<GmmResourceUsageType> passedUsageTypeForGetMemoryObjectQuery = GMM_RESOURCE_USAGE_UNKNOWN;
+    std::atomic<GMM_RESOURCE_INFO *> passedResourceInfoForGetMemoryObjectQuery = nullptr;
 
   protected:
     using GmmClientContext::GmmClientContext;

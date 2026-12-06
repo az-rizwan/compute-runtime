@@ -47,7 +47,6 @@ class CommandEncodeStatesFixture : public DeviceFixture {
             .cpuPayloadBuffer = nullptr,
             .outImplicitArgsPtr = nullptr,
             .outImplicitArgsGpuVa = 0,
-            .additionalCommands = nullptr,
             .extendedArgs = nullptr,
             .postSyncArgs = {
                 .eventPacketSize = 32,
@@ -62,7 +61,6 @@ class CommandEncodeStatesFixture : public DeviceFixture {
                 .tsNode = nullptr,
                 .dcFlushEnable = false,
                 .interruptEvent = false,
-                .isCounterBasedEvent = false,
                 .isFlushL3ForExternalAllocationRequired = false,
                 .isFlushL3ForHostUsmRequired = false,
                 .isHostScopeSignalEvent = false,

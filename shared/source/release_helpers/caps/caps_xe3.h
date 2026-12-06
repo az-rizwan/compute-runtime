@@ -45,7 +45,6 @@ struct CapsXe3Core {
     static constexpr bool cacheFlushPriorToImageReadRequired = true;
     static constexpr bool deviceConfigStringTileCountIncluded = true;
     static constexpr bool dotProductAccumulateSystolicSupported = true;
-    static constexpr bool exposingSubdevicesAllowed = true;
     static constexpr bool globalBindlessAllocatorEnabled = true;
     static constexpr bool latePreemptionStartSupported = true;
     static constexpr bool misalignedUserPtr2WayCoherent = true;
@@ -55,7 +54,6 @@ struct CapsXe3Core {
     static constexpr bool preImageReadFlushRequired = true;
     static constexpr bool rcsExposureDisabled = true;
     static constexpr bool scratchSpaceBasePointerInGrf = true;
-    static constexpr bool sharingWith3dOrMediaAllowed = true;
 };
 
 struct CapsPtlH : CapsXe3Core {
@@ -80,10 +78,12 @@ struct CapsWcl : CapsXe3Core {
 
 struct CapsNvlS : CapsXe3Core {
     static constexpr bool ftrXe2Compression = true;
+    static constexpr bool leoSupported = true;
 };
 
 struct CapsNvlU : CapsXe3Core {
     static constexpr bool ftrXe2Compression = true;
+    static constexpr bool leoSupported = true;
     static constexpr bool rayTracingSupported = true;
 };
 

@@ -21,13 +21,14 @@ class SysmanProductHelperHw : public SysmanProductHelper {
     ~SysmanProductHelperHw() override = default;
 
     // Temperature
-    ze_result_t getSensorTemperature(double *pTemperature, zes_temp_sensors_t type, WddmSysmanImp *pWddmSysmanImp) override;
+    ze_result_t getSensorTemperature(double *pTemperature, zes_temp_sensors_t type, uint32_t sensorIndex, WddmSysmanImp *pWddmSysmanImp) override;
     bool isTempModuleSupported(zes_temp_sensors_t type, WddmSysmanImp *pWddmSysmanImp) override;
     void getSupportedSensors(std::map<zes_temp_sensors_t, uint32_t> &supportedSensorTypeMap) override;
 
     // Pci
     ze_result_t getPciStats(zes_pci_stats_t *pStats, WddmSysmanImp *pWddmSysmanImp) override;
     ze_result_t getPciProperties(zes_pci_properties_t *properties) override;
+    ze_result_t getPciConfigState(zes_intel_pci_config_exp_state_t *pState, WddmSysmanImp *pWddmSysmanImp) override;
 
     // Memory
     ze_result_t getMemoryBandWidth(zes_mem_bandwidth_t *pBandwidth, WddmSysmanImp *pWddmSysmanImp) override;
@@ -42,6 +43,7 @@ class SysmanProductHelperHw : public SysmanProductHelper {
 
     // Pmt
     std::map<unsigned long, std::map<std::string, uint32_t>> *getGuidToKeyOffsetMap() override;
+    uint32_t getPmtMaxInterfaces() override;
 
     // init
     bool isZesInitSupported() override;

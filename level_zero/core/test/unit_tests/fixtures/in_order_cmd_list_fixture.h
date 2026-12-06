@@ -8,7 +8,9 @@
 #pragma once
 
 #include "shared/source/command_stream/transfer_direction.h"
+#include "shared/source/helpers/engine_node_helper.h"
 #include "shared/source/helpers/in_order_cmd_helpers.h"
+#include "shared/source/os_interface/product_helper.h"
 #include "shared/test/common/cmd_parse/gen_cmd_parse.h"
 #include "shared/test/common/helpers/engine_descriptor_helper.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
@@ -42,6 +44,7 @@ struct InOrderFixtureMockEvent : public EventImp<uint32_t> {
     using EventImp<uint32_t>::Event::isTimestampEvent;
     using EventImp<uint32_t>::Event::cbEventWithProfiling;
     using EventImp<uint32_t>::Event::inOrderExecHelper;
+    using EventImp<uint32_t>::Event::isCbIpcCommunicationUpdateNeeded;
     using EventImp<uint32_t>::isTimestampPopulated;
     using EventImp<uint32_t>::eventPoolAllocation;
     using EventImp<uint32_t>::maxPacketCount;
@@ -94,6 +97,8 @@ class WhiteboxInOrderExecEventHelper : public InOrderExecEventHelper {
     using InOrderExecEventHelper::imported2WayCounterOffset;
     using InOrderExecEventHelper::imported2WayDeviceCounterHandle;
     using InOrderExecEventHelper::imported2WayExportedPid;
+    using InOrderExecEventHelper::imported2WayHostCounterHandle;
+    using InOrderExecEventHelper::imported2WayHostCounterOffset;
     using InOrderExecEventHelper::inOrderExecInfo;
     using InOrderExecEventHelper::sharableEventDataHelper;
     using InOrderExecEventHelper::timestampNodes;
@@ -115,6 +120,7 @@ struct InOrderCmdListFixture : public ::Test<ModuleFixture> {
     void SetUp() override {
         NEO::debugManager.flags.ForcePreemptionMode.set(static_cast<int32_t>(NEO::PreemptionMode::Disabled));
         NEO::debugManager.flags.ResolveDependenciesViaPipeControls.set(0u);
+        NEO::debugManager.flags.ProgramQueueSwitchPointAfterBlit.set(0);
 
         ::Test<ModuleFixture>::SetUp();
         createKernel();
@@ -236,6 +242,13 @@ struct InOrderCmdListFixture : public ::Test<ModuleFixture> {
         if (copyOffloadEnabled) {
             cmdList->enableCopyOperationOffload();
             cmdList->copyOperationFenceSupported = device->getProductHelper().isDeviceToHostCopySignalingFenceRequired();
+            if (inOrderExecution && preallocateCopyOffloadHostCounterSlots && cmdList->inOrderExecInfo->isHostStorageDuplicated()) {
+                for (size_t queueIndex = 0; queueIndex < DualStreamCopyOffload::numCopyOffloadQueues; queueIndex++) {
+                    if (cmdList->cmdQImmediateCopyOffload[queueIndex]) {
+                        cmdList->inOrderExecInfo->addHostCounterSlot(DualStreamCopyOffload::getHostCounterSlot(queueIndex), device->getHostInOrderCounterAllocator()->getTag());
+                    }
+                }
+            }
         }
 
         if (inOrderExecution) {
@@ -250,10 +263,15 @@ struct InOrderCmdListFixture : public ::Test<ModuleFixture> {
     template <GFXCORE_FAMILY gfxCoreFamily, typename CmdListT>
     void completeHostAddress(CmdListT *cmdList) {
         uint64_t maxValue = std::numeric_limits<uint64_t>::max();
-        void *hostAddress = ptrOffset(cmdList->inOrderExecInfo->getBaseHostAddress(), cmdList->inOrderExecInfo->getAllocationOffset());
-        for (uint32_t i = 0; i < cmdList->inOrderExecInfo->getNumHostPartitionsToWait(); i++) {
-            memcpy(hostAddress, &maxValue, sizeof(maxValue));
-            hostAddress = ptrOffset(hostAddress, device->getL0GfxCoreHelper().getImmediateWritePostSyncOffset());
+        for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+            if ((hostCounterSlot > 0) && !cmdList->inOrderExecInfo->hasHostCounterSlot(hostCounterSlot)) {
+                continue;
+            }
+            void *hostAddress = ptrOffset(cmdList->inOrderExecInfo->getBaseHostAddress(hostCounterSlot), cmdList->inOrderExecInfo->getAllocationOffset());
+            for (uint32_t i = 0; i < cmdList->inOrderExecInfo->getNumHostPartitionsToWait(); i++) {
+                memcpy(hostAddress, &maxValue, sizeof(maxValue));
+                hostAddress = ptrOffset(hostAddress, device->getL0GfxCoreHelper().getImmediateWritePostSyncOffset());
+            }
         }
     }
 
@@ -334,6 +352,7 @@ struct InOrderCmdListFixture : public ::Test<ModuleFixture> {
     ze_group_count_t groupCount = {3, 2, 1};
     CmdListKernelLaunchParams launchParams = {};
     CmdListMemoryCopyParams copyParams = {};
+    bool preallocateCopyOffloadHostCounterSlots = true;
 };
 
 template <typename GfxFamily>
@@ -396,9 +415,7 @@ typename GfxFamily::PIPE_CONTROL *InOrderCmdListFixture::findInOrderCounterSigna
             continue;
         }
 
-        uint64_t address = pcCmd->getAddressHigh();
-        address <<= 32;
-        address |= pcCmd->getAddress();
+        uint64_t address = pcCmd->getAddress();
 
         if (address == deviceSyncVa) {
             return pcCmd;
@@ -453,10 +470,12 @@ struct AggregatedBcsSplitTests : public ::testing::Test {
     void SetUp() override {
         debugManager.flags.SplitBcsAggregatedEventsMode.set(useAggregatedEventsMode() ? 1 : 0);
         debugManager.flags.SplitBcsCopy.set(1);
+        debugManager.flags.SplitBcsCopyOffloadOnly.set(0);
         debugManager.flags.SplitBcsRequiredTileCount.set(expectedTileCount);
         debugManager.flags.SplitBcsRequiredEnginesCount.set(expectedEnginesCount);
         debugManager.flags.SplitBcsMask.set(0b11110);
         debugManager.flags.SplitBcsTransferDirectionMask.set(transferDirectionMask);
+        debugManager.flags.SkipHpBcsInitialization.set(skipHpBcsInitialization);
 
         createDevice();
         context = Context::fromHandle(driverHandle->getDefaultContext());
@@ -518,7 +537,17 @@ struct AggregatedBcsSplitTests : public ::testing::Test {
                                                                                          copyOnly ? NEO::EngineGroupType::copy : NEO::EngineGroupType::compute,
                                                                                          returnValue));
 
-        *commandList->getInOrderExecInfo()->getBaseHostAddress() = std::numeric_limits<uint64_t>::max();
+        auto &inOrderExecInfo = commandList->getInOrderExecInfo();
+        if (inOrderExecInfo->isHostStorageDuplicated() && commandList->isDualStreamCopyOffloadOperation(true)) {
+            for (size_t queueIndex = 0; queueIndex < DualStreamCopyOffload::numCopyOffloadQueues; queueIndex++) {
+                inOrderExecInfo->addHostCounterSlot(DualStreamCopyOffload::getHostCounterSlot(queueIndex), device->getHostInOrderCounterAllocator()->getTag());
+            }
+        }
+        for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+            if ((hostCounterSlot == 0) || inOrderExecInfo->hasHostCounterSlot(hostCounterSlot)) {
+                *inOrderExecInfo->getBaseHostAddress(hostCounterSlot) = std::numeric_limits<uint64_t>::max();
+            }
+        }
 
         return commandList;
     }
@@ -569,6 +598,7 @@ struct AggregatedBcsSplitTests : public ::testing::Test {
 
     uint32_t expectedTileCount = 1;
     uint32_t expectedEnginesCount = 4;
+    int32_t skipHpBcsInitialization = 0;
     uint32_t expectedNumRootDevices = 1;
 };
 
@@ -576,15 +606,27 @@ struct CopyOffloadInOrderFixture : public InOrderCmdListFixture {
     void SetUp() override {
         debugManager.flags.EnableLocalMemory.set(1);
         debugManager.flags.EnableBlitterForEnqueueOperations.set(1);
+        debugManager.flags.SkipHpBcsInitialization.set(skipHpBcsInitialization);
         backupHwInfo = std::make_unique<VariableBackup<NEO::HardwareInfo>>(defaultHwInfo.get());
         defaultHwInfo->capabilityTable.blitterOperationsSupported = true;
-        defaultHwInfo->featureTable.ftrBcsInfo = 0b111;
+        defaultHwInfo->featureTable.ftrBcsInfo = bcsInfoMask;
         InOrderCmdListFixture::SetUp();
     }
 
     template <GFXCORE_FAMILY gfxCoreFamily>
     DestroyableZeUniquePtr<WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>> createImmCmdListWithOffload() {
         return createImmCmdListImpl<gfxCoreFamily, WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>>(true);
+    }
+
+    template <GFXCORE_FAMILY gfxCoreFamily>
+    DestroyableZeUniquePtr<WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>> createImmCmdListWithOffloadHint(ze_command_queue_priority_t priority) {
+        ze_command_queue_desc_t queueDesc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
+        queueDesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER | ZE_COMMAND_QUEUE_FLAG_COPY_OFFLOAD_HINT;
+        queueDesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        queueDesc.priority = priority;
+        ze_command_list_handle_t cmdListHandle = nullptr;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, zeCommandListCreateImmediate(context->toHandle(), device->toHandle(), &queueDesc, &cmdListHandle));
+        return DestroyableZeUniquePtr<WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>>>(static_cast<WhiteBox<L0::CommandListCoreFamilyImmediate<gfxCoreFamily>> *>(CommandList::fromHandle(cmdListHandle)));
     }
 
     template <GFXCORE_FAMILY gfxCoreFamily>
@@ -603,6 +645,37 @@ struct CopyOffloadInOrderFixture : public InOrderCmdListFixture {
     uint32_t copyData2 = 0;
     const CopyOffloadMode nonDualStreamMode = CopyOffloadModes::dualStream + 1;
     std::unique_ptr<VariableBackup<NEO::HardwareInfo>> backupHwInfo;
+    NEO::BcsInfoMask bcsInfoMask = 0b111;
+    int32_t skipHpBcsInitialization = 0;
+};
+
+struct CopyOffloadWriteEngineInOrderFixture : public CopyOffloadInOrderFixture {
+    void SetUp() override {
+        debugManager.flags.OverrideCopyOffloadMode.set(CopyOffloadModes::dualStream);
+        debugManager.flags.EnableCopyWithStagingBuffers.set(0);
+        debugManager.flags.CopyOffloadWriteEngine.set(1);
+        bcsInfoMask = 0b1111;
+        CopyOffloadInOrderFixture::SetUp();
+    }
+};
+
+struct CopyOffloadWriteEngineWithoutHpCopyEngineInOrderFixture : public CopyOffloadWriteEngineInOrderFixture {
+    void SetUp() override {
+        skipHpBcsInitialization = 1;
+        CopyOffloadWriteEngineInOrderFixture::SetUp();
+    }
+};
+
+struct CopyOffloadWriteEngineSingleCopyEngineInOrderFixture : public CopyOffloadInOrderFixture {
+    void SetUp() override {
+        debugManager.flags.OverrideCopyOffloadMode.set(CopyOffloadModes::dualStream);
+        debugManager.flags.EnableCopyWithStagingBuffers.set(0);
+        debugManager.flags.CopyOffloadWriteEngine.set(1);
+        const auto productHelper = NEO::ProductHelper::create(defaultHwInfo->platform.eProductFamily);
+        bcsInfoMask = 0;
+        bcsInfoMask.set(NEO::EngineHelpers::getBcsIndex(productHelper->getDefaultCopyEngine()));
+        CopyOffloadInOrderFixture::SetUp();
+    }
 };
 
 } // namespace ult

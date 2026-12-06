@@ -8,9 +8,12 @@
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/helpers/hw_info.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
+#include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_device.h"
+#include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/test.h"
+#include "shared/test/common/utilities/base_object_utils.h"
 
 #include "level_zero/api/opencl/source/api/leo_api.h"
 #include "level_zero/api/opencl/source/cl_device/leo_cl_device.h"
@@ -26,6 +29,9 @@
 #include "level_zero/api/opencl/test/common/fixtures/fill_image_builtin_kernel_lib.h"
 #include "level_zero/api/opencl/test/common/fixtures/leo_capture_fixture.h"
 #include "level_zero/api/opencl/test/common/fixtures/ocl_fixture.h"
+#include "level_zero/core/source/context/context.h"
+#include "level_zero/core/source/driver/driver_handle.h"
+#include "level_zero/core/source/image/image_imp.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_kernel.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_module.h"
 
@@ -234,7 +240,7 @@ TEST_F(LeoCommandBufferTest, givenInOrderQueueWhenCreatingCommandBufferThenRecor
     EXPECT_EQ(CL_SUCCESS, clReleaseCommandBufferKHR(commandBuffer));
 }
 
-TEST_F(LeoCommandBufferTest, givenOutOfOrderQueueWhenCreatingCommandBufferThenRecordedListIsOutOfOrderWithoutPatchPreamble) {
+TEST_F(LeoCommandBufferTest, givenOutOfOrderQueueWhenCreatingCommandBufferThenRecordedListIsOutOfOrderWithPatchPreamble) {
     cl_int errcode = CL_SUCCESS;
     cl_queue_properties properties[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 0};
     auto oooQueue = clCreateCommandQueueWithProperties(clContext, clDeviceId, properties, &errcode);
@@ -247,7 +253,7 @@ TEST_F(LeoCommandBufferTest, givenOutOfOrderQueueWhenCreatingCommandBufferThenRe
 
     auto pCommandBuffer = castToObject<CommandBuffer>(commandBuffer);
     EXPECT_FALSE(L0::CommandList::fromHandle(pCommandBuffer->getL0Handle())->isInOrderExecutionEnabled());
-    EXPECT_FALSE(L0::CommandList::fromHandle(pCommandBuffer->getL0Handle())->isPatchPreambleEnabled());
+    EXPECT_TRUE(L0::CommandList::fromHandle(pCommandBuffer->getL0Handle())->isPatchPreambleEnabled());
 
     EXPECT_EQ(CL_SUCCESS, clReleaseCommandBufferKHR(commandBuffer));
     EXPECT_EQ(CL_SUCCESS, clReleaseCommandQueue(oooQueue));
@@ -639,7 +645,7 @@ TEST_F(LeoCommandBufferCaptureTest, givenQueueOrdinalWhenCreatingCommandBufferTh
     EXPECT_EQ(CL_SUCCESS, clReleaseCommandBufferKHR(commandBuffer));
 }
 
-TEST_F(LeoCommandBufferCaptureTest, givenOutOfOrderQueueWhenCreatingCommandBufferThenRecordedListIsNotInOrder) {
+TEST_F(LeoCommandBufferCaptureTest, givenOutOfOrderQueueWhenCreatingCommandBufferThenRecordedListIsNotInOrderAndUsesPatchPreamble) {
     CommandListCreateHook createHook{};
     CapturingCommandList recordedCmdList{};
     createHook.cmdListToReturn = recordedCmdList.toHandle();
@@ -653,7 +659,7 @@ TEST_F(LeoCommandBufferCaptureTest, givenOutOfOrderQueueWhenCreatingCommandBuffe
 
     ASSERT_EQ(1u, createHook.requestedDescs.size());
     EXPECT_EQ(static_cast<ze_command_list_flags_t>(ZE_COMMAND_LIST_FLAG_COPY_OFFLOAD_HINT), createHook.requestedDescs[0].flags);
-    EXPECT_FALSE(recordedCmdList.isPatchPreambleEnabled());
+    EXPECT_TRUE(recordedCmdList.isPatchPreambleEnabled());
 
     EXPECT_EQ(CL_SUCCESS, clReleaseCommandBufferKHR(commandBuffer));
 }
@@ -797,6 +803,7 @@ struct LeoCommandBufferRecordTest : public LeoCommandBufferCaptureTest {
     }
 
     void TearDown() override {
+        EXPECT_FALSE(recordedCmdList.anyAppendUsedEvents());
         releaseCommandBuffer();
         LeoCommandBufferCaptureTest::TearDown();
     }
@@ -1221,8 +1228,8 @@ struct LeoCommandBufferImageTest : public LeoCommandBufferRecordTest {
     }
 
     size_t countImageAppends() const {
-        return recordedCmdList.appendImageCopyRegionCalled + recordedCmdList.appendImageCopyToMemoryCalled +
-               recordedCmdList.appendImageCopyFromMemoryCalled + recordedCmdList.appendLaunchKernelArgs.count();
+        return recordedCmdList.appendImageCopyRegionArgs.count() + recordedCmdList.appendImageCopyToMemoryArgs.count() +
+               recordedCmdList.appendImageCopyFromMemoryArgs.count() + recordedCmdList.appendLaunchKernelArgs.count();
     }
 
     static constexpr size_t imageWidth = 8u;
@@ -1252,7 +1259,7 @@ TEST_F(LeoCommandBufferImageTest, givenImagesWhenRecordingCopyImageThenImageCopy
     cl_sync_point_khr syncPoint = 7u;
     EXPECT_EQ(CL_SUCCESS, clCommandCopyImageKHR(commandBuffer, nullptr, nullptr, srcImage, dstImage, origin, origin, region, 0u, nullptr, &syncPoint, nullptr));
     EXPECT_EQ(0u, syncPoint);
-    EXPECT_EQ(1u, recordedCmdList.appendImageCopyRegionCalled);
+    EXPECT_EQ(1u, recordedCmdList.appendImageCopyRegionArgs.count());
     EXPECT_EQ(srcRefCount + 1, pSrcImage->getRefInternalCount());
     EXPECT_EQ(dstRefCount + 1, pDstImage->getRefInternalCount());
 
@@ -1275,8 +1282,8 @@ TEST_F(LeoCommandBufferImageTest, givenImageAndBufferWhenRecordingCopiesBetweenT
     EXPECT_EQ(0u, syncPoints[0]);
     EXPECT_EQ(1u, syncPoints[1]);
 
-    EXPECT_EQ(1u, recordedCmdList.appendImageCopyToMemoryCalled);
-    EXPECT_EQ(1u, recordedCmdList.appendImageCopyFromMemoryCalled);
+    EXPECT_EQ(1u, recordedCmdList.appendImageCopyToMemoryArgs.count());
+    EXPECT_EQ(1u, recordedCmdList.appendImageCopyFromMemoryArgs.count());
     EXPECT_EQ((std::vector<bool>{false, false}), recordedCmdList.imageCopyOffloadAllowedAtImageCopy);
     EXPECT_EQ(srcRefCount + 1, pSrcImage->getRefInternalCount());
     EXPECT_EQ(dstRefCount + 1, pDstImage->getRefInternalCount());
@@ -1314,13 +1321,13 @@ TEST_F(LeoCommandBufferImageTest, givenImageFromBufferWhenRecordingFillImageThen
     desc.image_width = imageWidth;
     desc.mem_object = buffer;
     cl_int errcode = CL_INVALID_VALUE;
-    auto imageFromBuffer = clCreateImage(clContext, CL_MEM_READ_WRITE, &rgbaFormat, &desc, nullptr, &errcode);
+    auto imageFromBuffer = clUniquePtr(castToObject<Image>(clCreateImage(clContext, CL_MEM_READ_WRITE, &rgbaFormat, &desc, nullptr, &errcode)));
     ASSERT_EQ(CL_SUCCESS, errcode);
-    auto l0Image = castToObject<Image>(imageFromBuffer)->getL0Object();
+    auto l0Image = imageFromBuffer->getL0Object();
     const size_t fillOrigin[3] = {2u, 0u, 0u};
     const size_t fillRegion[3] = {3u, 1u, 1u};
 
-    EXPECT_EQ(CL_SUCCESS, clCommandFillImageKHR(commandBuffer, nullptr, nullptr, imageFromBuffer, fillColor, fillOrigin, fillRegion, 0u, nullptr, nullptr, nullptr));
+    EXPECT_EQ(CL_SUCCESS, clCommandFillImageKHR(commandBuffer, nullptr, nullptr, imageFromBuffer.get(), fillColor, fillOrigin, fillRegion, 0u, nullptr, nullptr, nullptr));
 
     ASSERT_EQ(1u, recordedCmdList.appendMemoryFillArgs.count());
     const auto &args = recordedCmdList.appendMemoryFillArgs[0];
@@ -1332,7 +1339,43 @@ TEST_F(LeoCommandBufferImageTest, givenImageFromBufferWhenRecordingFillImageThen
     EXPECT_EQ(0u, recordedCmdList.appendLaunchKernelArgs.count());
 
     releaseCommandBuffer();
+}
+
+TEST_F(LeoCommandBufferImageTest, givenFillRegionOutsideImageFromBufferWhenRecordingFillImageThenInvalidValueIsReturnedAndNothingIsRecorded) {
+    cl_image_desc desc{};
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    desc.image_width = imageWidth;
+    desc.mem_object = buffer;
+    cl_int errcode = CL_INVALID_VALUE;
+    auto imageFromBuffer = clCreateImage(clContext, CL_MEM_READ_WRITE, &rgbaFormat, &desc, nullptr, &errcode);
+    ASSERT_EQ(CL_SUCCESS, errcode);
+    auto pImage = castToObject<Image>(imageFromBuffer);
+    const auto refCount = pImage->getRefInternalCount();
+    const size_t fillOrigin[3] = {imageWidth - 1u, 0u, 0u};
+    const size_t fillRegion[3] = {2u, 1u, 1u};
+
+    cl_sync_point_khr syncPoint = 7u;
+    EXPECT_EQ(CL_INVALID_VALUE, clCommandFillImageKHR(commandBuffer, nullptr, nullptr, imageFromBuffer, fillColor, fillOrigin, fillRegion, 0u, nullptr, &syncPoint, nullptr));
+    EXPECT_EQ(7u, syncPoint);
+    EXPECT_EQ(0u, recordedCmdList.appendMemoryFillArgs.count());
+    EXPECT_EQ(0u, recordedCmdList.appendLaunchKernelArgs.count());
+    EXPECT_EQ(refCount, pImage->getRefInternalCount());
+
+    releaseCommandBuffer();
     clReleaseMemObject(imageFromBuffer);
+}
+
+TEST_F(LeoCommandBufferImageTest, givenFillRegionOutsideImageWhenRecordingFillImageThenInvalidValueIsReturnedAndNothingIsRecorded) {
+    auto pDstImage = castToObject<Image>(dstImage);
+    const auto refCount = pDstImage->getRefInternalCount();
+    const size_t fillOrigin[3] = {0u, imageHeight - 1u, 0u};
+    const size_t fillRegion[3] = {1u, 2u, 1u};
+
+    cl_sync_point_khr syncPoint = 7u;
+    EXPECT_EQ(CL_INVALID_VALUE, clCommandFillImageKHR(commandBuffer, nullptr, nullptr, dstImage, fillColor, fillOrigin, fillRegion, 0u, nullptr, &syncPoint, nullptr));
+    EXPECT_EQ(7u, syncPoint);
+    EXPECT_EQ(0u, recordedCmdList.appendLaunchKernelArgs.count());
+    EXPECT_EQ(refCount, pDstImage->getRefInternalCount());
 }
 
 TEST_F(LeoCommandBufferImageTest, givenAppendFailureWhenRecordingImageCommandsThenErrorIsReturnedAndObjectsAreNotRetained) {
@@ -1487,8 +1530,8 @@ struct LeoCommandBufferKernelTest : public LeoCommandBufferRecordTest {
         LeoCommandBufferRecordTest::TearDown();
     }
 
-    static std::unique_ptr<WhiteBoxLeoKernel> createKernel(Program &program, L0::ult::Mock<L0::KernelImp> *&l0KernelOut) {
-        auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+    std::unique_ptr<WhiteBoxLeoKernel> createKernel(Program &program, L0::ult::Mock<L0::KernelImp> *&l0KernelOut) {
+        auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0KernelMock->privateState.groupSize[0] = 16u;
         l0KernelMock->privateState.groupSize[1] = 2u;
         l0KernelMock->privateState.groupSize[2] = 1u;
@@ -1531,6 +1574,34 @@ TEST_F(LeoCommandBufferKernelTest, givenKernelWhenRecordingNDRangeKernelThenLaun
     EXPECT_EQ(refCount, kernel->getRefInternalCount());
 }
 
+TEST_F(LeoCommandBufferKernelTest, givenSvmPtrsSetOnKernelWhenEnqueuedOrRecordedThenListedAllocationIsInCommandListResidency) {
+    constexpr uint64_t gpuAddress = 0x1000u;
+    void *svmPtr = reinterpret_cast<void *>(gpuAddress);
+    NEO::MockGraphicsAllocation svmAllocation(svmPtr, gpuAddress, 0x1000u);
+    NEO::SvmAllocationData allocData(0u);
+    allocData.size = 0x1000u;
+    allocData.gpuAllocations.addAllocation(&svmAllocation);
+    auto svmAllocsManager = context->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    svmAllocsManager->insertSVMAlloc(allocData);
+    ASSERT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr));
+    const NEO::ResidencyContainer expectedResidency{&svmAllocation};
+
+    capturingCmdList.getCmdContainer().clearResidencyContainer();
+    EXPECT_EQ(CL_SUCCESS, clEnqueueNDRangeKernel(getCommandQueue(), kernel.get(), 2u, nullptr, globalWorkSize, localWorkSize, 0u, nullptr, nullptr));
+    EXPECT_EQ(expectedResidency, capturingCmdList.getCmdContainer().getResidencyContainer());
+
+    const size_t workgroupCount[3] = {4u, 2u, 1u};
+    capturingCmdList.getCmdContainer().clearResidencyContainer();
+    EXPECT_EQ(CL_SUCCESS, clEnqueueNDCountKernelINTEL(getCommandQueue(), kernel.get(), 2u, nullptr, workgroupCount, localWorkSize, 0u, nullptr, nullptr));
+    EXPECT_EQ(expectedResidency, capturingCmdList.getCmdContainer().getResidencyContainer());
+
+    recordedCmdList.getCmdContainer().clearResidencyContainer();
+    EXPECT_EQ(CL_SUCCESS, recordKernel(globalWorkSize, localWorkSize, nullptr));
+    EXPECT_EQ(expectedResidency, recordedCmdList.getCmdContainer().getResidencyContainer());
+
+    svmAllocsManager->removeSVMAlloc(allocData);
+}
+
 TEST_F(LeoCommandBufferKernelTest, givenLaunchAppendFailureWhenRecordingNDRangeKernelThenErrorIsReturnedAndKernelIsNotRetained) {
     const auto refCount = kernel->getRefInternalCount();
     recordedCmdList.appendLaunchKernelResult = ZE_RESULT_ERROR_INVALID_ARGUMENT;
@@ -1558,6 +1629,17 @@ TEST_F(LeoCommandBufferKernelTest, givenLocalSizeNotDividingGlobalSizeWhenRecord
     EXPECT_EQ(refCount, kernel->getRefInternalCount());
 }
 
+TEST_F(LeoCommandBufferKernelTest, givenZeroLocalWorkSizeDimensionWhenRecordingNDRangeKernelThenInvalidWorkGroupSizeIsReturned) {
+    const size_t zeroLocalWorkSizes[][3] = {{0u, 2u, 1u}, {16u, 0u, 1u}, {0u, 0u, 1u}};
+    const auto refCount = kernel->getRefInternalCount();
+
+    for (const auto &zeroLocalWorkSize : zeroLocalWorkSizes) {
+        EXPECT_EQ(CL_INVALID_WORK_GROUP_SIZE, recordKernel(globalWorkSize, zeroLocalWorkSize, nullptr));
+    }
+    EXPECT_EQ(0u, recordedCmdList.totalCalls());
+    EXPECT_EQ(refCount, kernel->getRefInternalCount());
+}
+
 TEST_F(LeoCommandBufferKernelTest, givenInvalidWorkDimWhenRecordingNDRangeKernelThenInvalidWorkDimensionIsReturned) {
     EXPECT_EQ(CL_INVALID_WORK_DIMENSION, clCommandNDRangeKernelKHR(commandBuffer, nullptr, nullptr, kernel.get(), 0u, nullptr, globalWorkSize, localWorkSize, 0u, nullptr, nullptr, nullptr));
     EXPECT_EQ(CL_INVALID_WORK_DIMENSION, clCommandNDRangeKernelKHR(commandBuffer, nullptr, nullptr, kernel.get(), 4u, nullptr, globalWorkSize, localWorkSize, 0u, nullptr, nullptr, nullptr));
@@ -1572,7 +1654,7 @@ TEST_F(LeoCommandBufferKernelTest, givenInvalidArgumentsWhenRecordingNDRangeKern
 }
 
 TEST_F(LeoCommandBufferKernelTest, givenKernelWithUnsetArgsWhenRecordingNDRangeKernelThenInvalidKernelArgsIsReturned) {
-    auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+    auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
     l0KernelMock->privateState.kernelArgHandlers.resize(1u);
     std::map<uint32_t, ze_kernel_handle_t> kernelHandles{{0u, l0KernelMock.release()->toHandle()}};
     auto kernelWithUnsetArg = std::make_unique<Kernel>(std::move(kernelHandles), program.get());
@@ -1627,7 +1709,7 @@ struct LeoCommandBufferClonedKernelTest : public LeoCommandBufferKernelTest {
         LeoCommandBufferKernelTest::SetUp();
         l0Module = std::make_unique<L0::ult::Mock<L0::ult::Module>>(clDevice->getL0Object(), nullptr);
 
-        auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        auto l0KernelMock = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0KernelMock->setModule(l0Module.get());
         l0KernelMock->privateState.groupSize[0] = 16u;
         l0KernelMock->privateState.groupSize[1] = 2u;

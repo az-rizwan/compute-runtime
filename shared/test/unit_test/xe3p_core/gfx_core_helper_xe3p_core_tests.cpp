@@ -15,6 +15,8 @@
 #include "shared/source/helpers/ray_tracing_helper.h"
 #include "shared/source/helpers/simd_helper.h"
 #include "shared/source/release_helpers/release_helper/release_helper.h"
+#include "shared/source/xe3p_core/hw_cmds_base.h"
+#include "shared/source/xe3p_core/hw_info_xe3p_core.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
 #include "shared/test/common/fixtures/device_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
@@ -22,9 +24,10 @@
 #include "shared/test/common/mocks/mock_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
-#include "shared/test/common/test_macros/hw_test.h"
+#include "shared/test/common/mocks/mock_execution_environment.h"
 
 #include "metrics_library_api_1_0.h"
+#include "per_product_test_definitions.h"
 
 using GfxCoreHelperTestsXe3pCore = GfxCoreHelperTest;
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, whenGettingMetricsLibraryGenIdThenXe3pIsReturned) {
@@ -127,6 +130,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, whenGetGpgpuEnginesThenReturnTwoCccs
 
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenOneCcsEnabledWhenGetEnginesCalledThenCreateOnlyOneCcs) {
     DebugManagerStateRestore restorer;
+    debugManager.flags.SkipHpBcsInitialization.set(0);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
     HardwareInfo hwInfo = *defaultHwInfo;
     hwInfo.featureTable.flags.ftrCCSNode = true;
@@ -144,7 +148,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenOneCcsEnabledWh
 
     size_t numEngines = isBCS0Enabled ? 15 : 14;
     if (isBCSLowPriorityEnabled) {
-        numEngines++;
+        numEngines += isBCS0Enabled ? 8 : 7;
     }
 
     bool renderCommandStreamerEnabled = EngineHelpers::isRcsExposed(device->getRootDeviceEnvironment());
@@ -167,8 +171,10 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenOneCcsEnabledWh
         EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_CCCS, EngineUsage::regular));
     }
 
+    const uint32_t expectedLowPriorityBcsCount = isBCSLowPriorityEnabled ? 1u : 0u;
     if (isBCS0Enabled) {
         EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_BCS, EngineUsage::regular));
+        EXPECT_EQ(expectedLowPriorityBcsCount, getEngineCount(aub_stream::ENGINE_BCS, EngineUsage::lowPriority));
     }
 
     for (uint32_t idx = 1; idx < hwInfo.featureTable.ftrBcsInfo.size(); idx++) {
@@ -176,12 +182,10 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenOneCcsEnabledWh
             EXPECT_EQ(1u, getEngineCount(EngineHelpers::getBcsEngineAtIdx(idx), EngineUsage::highPriority));
         } else {
             EXPECT_EQ(1u, getEngineCount(EngineHelpers::getBcsEngineAtIdx(idx), EngineUsage::regular));
+            EXPECT_EQ(expectedLowPriorityBcsCount, getEngineCount(EngineHelpers::getBcsEngineAtIdx(idx), EngineUsage::lowPriority));
         }
     }
     EXPECT_EQ(1u, getEngineCount(productHelper.getDefaultCopyEngine(), EngineUsage::internal));
-    if (gfxCoreHelper.areSecondaryContextsSupported()) {
-        EXPECT_EQ(1u, getEngineCount(productHelper.getDefaultCopyEngine(), EngineUsage::lowPriority));
-    }
 
     EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_BCS3, EngineUsage::internal));
     EXPECT_TRUE(allEnginesChecked());
@@ -189,6 +193,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenOneCcsEnabledWh
 
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenNotAllCopyEnginesWhenSettingEngineTableThenDontAddUnsupported) {
     DebugManagerStateRestore restorer;
+    debugManager.flags.SkipHpBcsInitialization.set(0);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
     HardwareInfo hwInfo = *defaultHwInfo;
     hwInfo.featureTable.flags.ftrCCSNode = true;
@@ -210,7 +215,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenNotAllCopyEngin
 
     size_t numEngines = isBCS0Enabled ? 10 : 11;
     if (isBCSLowPriorityEnabled) {
-        numEngines++;
+        numEngines += 4;
     }
 
     bool renderCommandStreamerEnabled = EngineHelpers::isRcsExposed(device->getRootDeviceEnvironment());
@@ -237,7 +242,9 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCoreWithEnginesCheck, givenNotAllCopyEngin
         EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_BCS1, EngineUsage::internal));
     }
     if (isBCSLowPriorityEnabled) {
-        EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_BCS1, EngineUsage::lowPriority));
+        for (auto lowPriorityBcs : {aub_stream::ENGINE_BCS1, aub_stream::ENGINE_BCS3, aub_stream::ENGINE_BCS4, aub_stream::ENGINE_BCS5}) {
+            EXPECT_EQ(1u, getEngineCount(lowPriorityBcs, EngineUsage::lowPriority));
+        }
     }
 
     EXPECT_EQ(1u, getEngineCount(aub_stream::ENGINE_BCS1, EngineUsage::regular));
@@ -345,7 +352,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenDebugFlagDisablingContextGroupW
 }
 
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenContextGroupWhenQueryingEnginesThenLowPriorityHighPriorityAndInternalEngineIsReturned) {
-    constexpr size_t numEngines = 9;
+    constexpr size_t numEngines = 10;
 
     DebugManagerStateRestore restore;
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
@@ -382,6 +389,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenContextGroupWhenQueryingEngines
         {aub_stream::ENGINE_BCS, false, false, true, false},
         {aub_stream::ENGINE_BCS, false, true, false, false},
         {aub_stream::ENGINE_BCS1, true, false, false, false},
+        {aub_stream::ENGINE_BCS1, false, true, false, false},
         {aub_stream::ENGINE_BCS1, false, false, true, false},
         {aub_stream::ENGINE_BCS2, false, false, false, true},
     }};
@@ -398,6 +406,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenContextGroupWhenQueryingEngines
 
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenContextGroupWhenQueryingInternalCopyEngineThenCorrectEngineIsReturned) {
     DebugManagerStateRestore restore;
+    debugManager.flags.SkipHpBcsInitialization.set(0);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(0);
     debugManager.flags.ContextGroupSize.set(4);
 
@@ -430,6 +439,35 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenContextGroupWhenQueryingInterna
 
         EXPECT_EQ(aub_stream::ENGINE_BCS1, internalBcs);
         EXPECT_NE(nullptr, device->tryGetEngine(internalBcs, EngineUsage::internal));
+    }
+}
+
+XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenSparseCopyEngineMaskWhenQueryingInternalCopyEngineIndexThenEnabledEngineOtherThanDedicatedHpCopyEngineIsReturned) {
+    struct InternalCopyEngineConfig {
+        uint64_t bcsMask;
+        int32_t skipHpBcsInitialization;
+        uint32_t expectedInternalCopyEngineIndex;
+    };
+    const InternalCopyEngineConfig configs[] = {
+        {0b10110, 1, 2u},
+        {0b1110000, 1, 6u},
+        {0b1110, 0, 2u},
+        {0b1110000, 0, 5u},
+    };
+
+    HardwareInfo hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+
+    for (const auto &config : configs) {
+        DebugManagerStateRestore restore;
+        debugManager.flags.ContextGroupSize.set(4);
+        debugManager.flags.SkipHpBcsInitialization.set(config.skipHpBcsInitialization);
+        hwInfo.featureTable.ftrBcsInfo = config.bcsMask;
+
+        MockExecutionEnvironment executionEnvironment(&hwInfo);
+        auto &gfxCoreHelper = executionEnvironment.rootDeviceEnvironments[0]->getHelper<GfxCoreHelper>();
+
+        EXPECT_EQ(config.expectedInternalCopyEngineIndex, gfxCoreHelper.getInternalCopyEngineIndex(hwInfo)) << config.bcsMask;
     }
 }
 
@@ -714,6 +752,21 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, whenSetExtraPropertiesThenFlushLSC) 
     EXPECT_TRUE(pipeControl.getUnTypedDataPortCacheFlush());
 }
 
+XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenWalkerWithProfilingEnqueuedWhenSetExtraPropertiesThenGoSyncWithWalkerPostSyncIsEnsured) {
+    using PIPE_CONTROL = typename FamilyType::PIPE_CONTROL;
+
+    for (auto isWalkerWithProfilingEnqueued : {false, true}) {
+        PIPE_CONTROL pipeControl = FamilyType::cmdInitPipeControl;
+        PipeControlArgs args = {};
+        args.isWalkerWithProfilingEnqueued = isWalkerWithProfilingEnqueued;
+        MemorySynchronizationCommands<FamilyType>::setSingleBarrier(&pipeControl, args);
+
+        auto expected = isWalkerWithProfilingEnqueued ? PIPE_CONTROL::DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_ENSURE_GO_WITH_WALKER_POST_SYNC
+                                                      : PIPE_CONTROL::DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_IGNORE_GO_WITH_WALKER_POST_SYNC;
+        EXPECT_EQ(expected, pipeControl.getDisableGoSyncWithWalkerPostSync());
+    }
+}
+
 XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenXe3pCoreWhenSetStallOnlyBarrierThenResourceBarrierProgrammed) {
     using RESOURCE_BARRIER = typename FamilyType::RESOURCE_BARRIER;
     constexpr static auto bufferSize = sizeof(RESOURCE_BARRIER);
@@ -735,7 +788,7 @@ XE3P_CORETEST_F(GfxCoreHelperTestsXe3pCore, givenXe3pCoreWhenSetStallOnlyBarrier
     EXPECT_EQ(RESOURCE_BARRIER::SIGNAL_STAGE::SIGNAL_STAGE_GPGPU, resourceBarrier->getSignalStage());
     EXPECT_FALSE(resourceBarrier->getL1DataportCacheInvalidate());
     EXPECT_FALSE(resourceBarrier->getL1DataportUavFlush());
-    EXPECT_FALSE(resourceBarrier->getDisableGoSyncWithWalkerPostSync());
+    EXPECT_EQ(RESOURCE_BARRIER::DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_ENSURE_GO_WITH_WALKER_POST_SYNC, resourceBarrier->getDisableGoSyncWithWalkerPostSync());
 }
 
 struct GfxCoreHelperTestsXe3pCoreResourceBarrier : public GfxCoreHelperTestsXe3pCore,

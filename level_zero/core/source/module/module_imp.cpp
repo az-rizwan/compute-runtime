@@ -92,6 +92,45 @@ NEO::ConstStringRef enableFP64GenEmu = "-ze-fp64-gen-emu";
 NEO::ConstStringRef registerFileSize = "-ze-exp-register-file-size";
 } // namespace BuildOptions
 
+namespace {
+IgcaTarget getIgcaTarget(IGC::CodeType::CodeType_t intermediateType, ArrayRef<const uint8_t> intermediateRepresentation) {
+    if (false == Device::isIgcaTargetPropertiesEnabled()) {
+        return {};
+    }
+    if (IGC::CodeType::spirV == intermediateType) {
+        return ProductConfigHelper::parseIgcaTarget(NEO::getIgcaTargetFromSpirv(intermediateRepresentation));
+    }
+    if (NEO::pisaCodeType == intermediateType) {
+        return ProductConfigHelper::parseIgcaTarget(NEO::getIgcaTargetFromPisa(intermediateRepresentation));
+    }
+    return {};
+}
+
+IgcaTarget getIgcaTarget(NEO::ConstStringRef zeInfo) {
+    if (false == Device::isIgcaTargetPropertiesEnabled()) {
+        return {};
+    }
+    return ProductConfigHelper::parseIgcaTarget(NEO::Zebin::ZeInfo::decodeZeInfoIgcaTargetValue(zeInfo));
+}
+
+IgcaTarget getCommonIgcaTarget(const std::vector<IgcaTarget> &igcaTargets) {
+    if (igcaTargets.empty() || std::ranges::any_of(igcaTargets, [&](const auto &igcaTarget) { return igcaTarget != igcaTargets.front(); })) {
+        return {};
+    }
+    return igcaTargets.front();
+}
+
+ze_module_igca_target_ext_properties_t *getIgcaTargetProperties(ze_module_properties_t *moduleProperties) {
+    for (auto extendedProperties = static_cast<ze_base_properties_t *>(moduleProperties->pNext); nullptr != extendedProperties;
+         extendedProperties = static_cast<ze_base_properties_t *>(extendedProperties->pNext)) {
+        if (ZE_STRUCTURE_TYPE_MODULE_IGCA_TARGET_EXT_PROPERTIES == static_cast<uint32_t>(extendedProperties->stype)) {
+            return reinterpret_cast<ze_module_igca_target_ext_properties_t *>(extendedProperties);
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
 ModuleTranslationUnit::ModuleTranslationUnit(L0::Device *device)
     : device(device) {
 }
@@ -113,11 +152,11 @@ void ModuleTranslationUnit::freeGlobalBufferAllocation(std::unique_ptr<NEO::Shar
 
     auto gpuAddress = reinterpret_cast<void *>(globalBuffer->getGpuAddress());
 
-    if (NEO::UsmMemAllocPool::freeIfOwned(device->getNEODevice()->getUsmConstantSurfaceAllocPool(), gpuAddress, NEO::FreePolicyType::none)) {
+    if (NEO::UsmMemAllocPool::freeIfOwned(device->getNEODevice()->getUsmConstantSurfaceAllocPool(), gpuAddress, NEO::FreePolicyType::defer)) {
         return;
     }
 
-    if (NEO::UsmMemAllocPool::freeIfOwned(device->getNEODevice()->getUsmGlobalSurfaceAllocPool(), gpuAddress, NEO::FreePolicyType::none)) {
+    if (NEO::UsmMemAllocPool::freeIfOwned(device->getNEODevice()->getUsmGlobalSurfaceAllocPool(), gpuAddress, NEO::FreePolicyType::defer)) {
         return;
     }
 
@@ -331,6 +370,13 @@ ze_result_t ModuleTranslationUnit::staticLinkSpirVAndLlvmBc(const std::vector<co
     }
 
     std::string internalOptions = this->generateCompilerOptions(buildOptions, internalBuildOptions);
+    // LLVM bitcode inputs have no IGCA target.
+    std::vector<IgcaTarget> inputIgcaTargets(inputLlvmBcs.size());
+    for (size_t i = 0; i < inputSpirVs.size(); i++) {
+        inputIgcaTargets.push_back(getIgcaTarget(IGC::CodeType::spirV, ArrayRef<const uint8_t>(reinterpret_cast<const uint8_t *>(inputSpirVs[i]), inputModuleSizes[i])));
+    }
+    this->igcaTarget = getCommonIgcaTarget(inputIgcaTargets);
+
     std::vector<NEO::specConstValuesMap> inputSpecConstantsValues(specConstants.size());
     for (uint32_t i = 0; i < static_cast<uint32_t>(specConstants.size()); i++) {
         auto specConstantResult = this->processSpecConstantInfo(compilerInterface, specConstants[i], inputSpirVs[i], inputModuleSizes[i], IGC::CodeType::spirV, inputSpecConstantsValues[i]);
@@ -459,6 +505,7 @@ ze_result_t ModuleTranslationUnit::buildFromIntermediate(IGC::CodeType::CodeType
     }
 
     std::string internalOptions = this->generateCompilerOptions(buildOptions, internalBuildOptions);
+    this->igcaTarget = getIgcaTarget(intermediateType, ArrayRef<const uint8_t>(reinterpret_cast<const uint8_t *>(input), inputSize));
 
     NEO::TranslationInput inputArgs = {intermediateType, IGC::CodeType::oclGenBin};
 
@@ -468,7 +515,7 @@ ze_result_t ModuleTranslationUnit::buildFromIntermediate(IGC::CodeType::CodeType
     return this->compileGenBinary(inputArgs, CompilationMode::build);
 }
 
-ze_result_t ModuleTranslationUnit::createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions, const ze_module_constants_t *pConstants) {
+ze_result_t ModuleTranslationUnit::createFromNativeBinary(const char *input, size_t inputSize, const char *internalBuildOptions) {
     UNRECOVERABLE_IF((nullptr == device) || (nullptr == device->getNEODevice()));
     auto productAbbreviation = NEO::hardwarePrefix[device->getNEODevice()->getHardwareInfo().platform.eProductFamily];
 
@@ -527,27 +574,6 @@ ze_result_t ModuleTranslationUnit::createFromNativeBinary(const char *input, siz
             }
         }
 
-        if (pConstants && pConstants->numConstants > 0) {
-            if (this->irBinarySize == 0) {
-                driverHandle->clearErrorDescription();
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            auto compilerInterface = device->getNEODevice()->getCompilerInterface();
-            if (!compilerInterface) {
-                driverHandle->clearErrorDescription();
-                return ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE;
-            }
-            auto requestedSpecConstantsValues = this->specConstantsValues;
-            if (!this->processSpecConstantInfo(compilerInterface, pConstants, this->irBinary.get(), static_cast<uint32_t>(this->irBinarySize), this->irCodeType, requestedSpecConstantsValues)) {
-                driverHandle->clearErrorDescription();
-                return ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-            }
-            if (requestedSpecConstantsValues != this->specConstantsValues) {
-                this->specConstantsValues = std::move(requestedSpecConstantsValues);
-                rebuild = true;
-            }
-        }
-
         if (rebuild && irBinarySize == 0) {
             driverHandle->clearErrorDescription();
             return ZE_RESULT_ERROR_INVALID_NATIVE_BINARY;
@@ -562,6 +588,13 @@ ze_result_t ModuleTranslationUnit::createFromNativeBinary(const char *input, siz
             } else {
                 this->packedDeviceBinary = makeCopy<char>(reinterpret_cast<const char *>(archive.begin()), archive.size());
                 this->packedDeviceBinarySize = archive.size();
+            }
+            // IR taken from generic_ir is only for rebuilding, the device binary was not necessarily compiled from it.
+            if (false == singleDeviceBinary.isIntermediateRepresentationFromGenericIr) {
+                this->igcaTarget = getIgcaTarget(this->irCodeType, singleDeviceBinary.intermediateRepresentation);
+            }
+            if (0u == this->igcaTarget.target) {
+                this->igcaTarget = getIgcaTarget(singleDeviceBinary.zeInfo);
             }
         }
     }
@@ -1012,7 +1045,7 @@ inline ze_result_t ModuleImp::initializeTranslationUnit(const ze_module_desc_t *
             this->isFunctionSymbolExportEnabled = true;
             this->isGlobalSymbolExportEnabled = true;
             this->precompiled = true;
-            return this->translationUnit->createFromNativeBinary(reinterpret_cast<const char *>(desc->pInputModule), desc->inputSize, internalBuildOptions.c_str(), desc->pConstants);
+            return this->translationUnit->createFromNativeBinary(reinterpret_cast<const char *>(desc->pInputModule), desc->inputSize, internalBuildOptions.c_str());
         } else if (desc->format == ZE_MODULE_FORMAT_IL_SPIRV) {
             this->builtFromSpirv = true;
             if (oclExtensionsInternalOptions != nullptr) {
@@ -1660,13 +1693,19 @@ bool ModuleImp::linkInternalRequiredLibsModule() {
 }
 
 ze_result_t ModuleImp::getProperties(ze_module_properties_t *pModuleProperties) {
-    if (isModuleIgcaTargetQueried(pModuleProperties)) {
+    auto igcaTargetProperties = getIgcaTargetProperties(pModuleProperties);
+    if ((nullptr != igcaTargetProperties) && (false == Device::isIgcaTargetPropertiesEnabled())) {
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
     pModuleProperties->flags = 0;
 
     if (!unresolvedExternalsInfo.empty()) {
         pModuleProperties->flags |= ZE_MODULE_PROPERTY_FLAG_IMPORTS;
+    }
+
+    if (nullptr != igcaTargetProperties) {
+        igcaTargetProperties->target = this->translationUnit->igcaTarget.target;
+        igcaTargetProperties->featureSets = this->translationUnit->igcaTarget.featureSets;
     }
 
     return ZE_RESULT_SUCCESS;
@@ -2046,17 +2085,6 @@ StackVec<NEO::GraphicsAllocation *, 32> ModuleImp::getModuleAllocations() {
     return allocs;
 }
 
-bool isModuleIgcaTargetQueried(const ze_module_properties_t *pModuleProperties) {
-    auto extendedProperties = static_cast<const ze_base_properties_t *>(pModuleProperties->pNext);
-    while (extendedProperties) {
-        if (static_cast<uint32_t>(extendedProperties->stype) == ZE_STRUCTURE_TYPE_MODULE_IGCA_TARGET_EXT_PROPERTIES) {
-            return true;
-        }
-        extendedProperties = static_cast<const ze_base_properties_t *>(extendedProperties->pNext);
-    }
-    return false;
-}
-
 bool moveBuildOption(std::string &dstOptionsSet, std::string &srcOptionSet, NEO::ConstStringRef dstOptionName, NEO::ConstStringRef srcOptionName) {
     auto optInSrcPos = srcOptionSet.find(srcOptionName.begin());
     if (std::string::npos == optInSrcPos) {
@@ -2129,9 +2157,6 @@ ze_result_t ModulesPackage::initialize(const ze_module_desc_t *desc, NEO::Device
     L0::PNextRange exts{desc->pNext};
     auto moduleProgamExt = exts.get<ze_module_program_exp_desc_t>(ZE_STRUCTURE_TYPE_MODULE_PROGRAM_EXP_DESC);
     if (nullptr == moduleProgamExt) {
-        if (desc->pConstants && desc->pConstants->numConstants > 0) {
-            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-        }
         // native modules package binary
         std::string decodeWarings;
         std::string decodeErrors;
@@ -2151,6 +2176,10 @@ ze_result_t ModulesPackage::initialize(const ze_module_desc_t *desc, NEO::Device
         }
         this->setNativeBinary(std::span(desc->pInputModule, desc->inputSize));
     } else {
+        if (ZE_MODULE_FORMAT_NATIVE == desc->format && moduleProgamExt->pConstants) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+
         for (decltype(moduleProgamExt->count) i = 0, e = moduleProgamExt->count; i != e; ++i) {
             auto baseDesc = *desc;
             baseDesc.pBuildFlags = nullptr;
@@ -2204,6 +2233,31 @@ ze_result_t ModulesPackage::initialize(const ze_module_desc_t *desc, NEO::Device
     }
 
     return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t ModulesPackage::getProperties(ze_module_properties_t *pModuleProperties) {
+    auto igcaTargetProperties = getIgcaTargetProperties(pModuleProperties);
+    if ((nullptr != igcaTargetProperties) && (false == Device::isIgcaTargetPropertiesEnabled())) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+    pModuleProperties->flags = 0;
+    std::vector<IgcaTarget> moduleIgcaTargets;
+    auto ret = allModulesUnless<ReturnsFailure>([&](Module &mod) {
+        ze_module_igca_target_ext_properties_t unitIgcaTargetProperties = {ZE_STRUCTURE_TYPE_MODULE_IGCA_TARGET_EXT_PROPERTIES};
+        ze_module_properties_t unitProperties = {ZE_STRUCTURE_TYPE_MODULE_PROPERTIES, igcaTargetProperties ? &unitIgcaTargetProperties : nullptr};
+        auto ret = mod.getProperties(&unitProperties);
+        pModuleProperties->flags |= unitProperties.flags;
+        DEBUG_BREAK_IF((pModuleProperties->flags != 0) && (pModuleProperties->flags != ZE_MODULE_PROPERTY_FLAG_IMPORTS));
+        moduleIgcaTargets.push_back({unitIgcaTargetProperties.target, unitIgcaTargetProperties.featureSets});
+        return ret;
+    });
+
+    if ((ZE_RESULT_SUCCESS == ret) && (nullptr != igcaTargetProperties)) {
+        const auto igcaTarget = getCommonIgcaTarget(moduleIgcaTargets);
+        igcaTargetProperties->target = igcaTarget.target;
+        igcaTargetProperties->featureSets = igcaTarget.featureSets;
+    }
+    return ret;
 }
 
 ze_result_t ModulesPackage::getIrBinary(size_t *pSize, uint8_t *pModuleIrBinary) {

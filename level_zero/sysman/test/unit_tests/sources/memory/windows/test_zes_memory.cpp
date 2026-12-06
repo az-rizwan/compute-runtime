@@ -5,6 +5,10 @@
  *
  */
 
+#include "shared/source/helpers/constants.h"
+#include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/windows/mock_sys_calls.h"
+
 #include "level_zero/sysman/test/unit_tests/sources/memory/windows/mock_memory.h"
 #include "level_zero/zes_intel_gpu_sysman.h"
 
@@ -98,7 +102,7 @@ TEST_F(SysmanDeviceMemoryFixture, GivenValidMemoryHandleWhenCallingGettingProper
         EXPECT_EQ(properties.subdeviceId, 0u);
         if (defaultHwInfo->capabilityTable.isIntegratedDevice) {
             EXPECT_EQ(properties.location, ZES_MEM_LOC_SYSTEM);
-            EXPECT_GT(properties.physicalSize, 0u);
+            EXPECT_EQ(properties.physicalSize, NEO::SysCalls::physicallyInstalledSystemMemoryInKilobytes * MemoryConstants::kiloByte);
             EXPECT_EQ(properties.numChannels, -1);
             EXPECT_EQ(properties.busWidth, -1);
         } else {
@@ -111,11 +115,52 @@ TEST_F(SysmanDeviceMemoryFixture, GivenValidMemoryHandleWhenCallingGettingProper
     }
 }
 
+TEST_F(SysmanDeviceMemoryFixture, GivenIntegratedDeviceWhenGettingPropertiesThenPhysicalSizeIsInstalledSystemMemory) {
+    VariableBackup<ULONGLONG> installedMemoryBackup(&NEO::SysCalls::physicallyInstalledSystemMemoryInKilobytes, 12345678u);
+    pSysmanDeviceImp->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.isIntegratedDevice = true;
+    auto pWddmMemoryImp = std::make_unique<WddmMemoryImp>(pOsSysman, false, 0);
+
+    zes_mem_properties_t properties{};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, pWddmMemoryImp->getProperties(&properties));
+    EXPECT_EQ(ZES_MEM_LOC_SYSTEM, properties.location);
+    EXPECT_EQ(12345678u * MemoryConstants::kiloByte, properties.physicalSize);
+}
+
+TEST_F(SysmanDeviceMemoryFixture, GivenIntegratedDeviceAndInstalledSystemMemoryQueryFailsWhenGettingPropertiesThenPhysicalSizeIsZero) {
+    VariableBackup<BOOL> installedMemoryRetValBackup(&NEO::SysCalls::getPhysicallyInstalledSystemMemoryRetVal, FALSE);
+    pSysmanDeviceImp->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.isIntegratedDevice = true;
+    auto pWddmMemoryImp = std::make_unique<WddmMemoryImp>(pOsSysman, false, 0);
+
+    zes_mem_properties_t properties{};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, pWddmMemoryImp->getProperties(&properties));
+    EXPECT_EQ(ZES_MEM_LOC_SYSTEM, properties.location);
+    EXPECT_EQ(0u, properties.physicalSize);
+}
+
 TEST_F(SysmanDeviceMemoryFixture, GivenValidOsMemoryObjectWhenGettingExtensionPropertiesThenUnsupportedFeatureIsReturnedForNonNullPNextAndSuccessOtherwise) {
     std::unique_ptr<WddmMemoryImp> pWddmMemoryImp = std::make_unique<WddmMemoryImp>(pOsSysman, false, 0);
     zes_mem_bandwidth_t extension{};
     EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pWddmMemoryImp->getExtensionProperties(&extension));
     EXPECT_EQ(ZE_RESULT_SUCCESS, pWddmMemoryImp->getExtensionProperties(nullptr));
+}
+
+TEST_F(SysmanDeviceMemoryFixture, GivenValidMemoryHandleWhenCallingMemoryBandwidthSampleApisThenUnsupportedFeatureIsReturned) {
+    pKmdSysManager->mockMemoryDomains = 1;
+    clearMemHandleListAndReinit();
+
+    uint32_t count = 0;
+    EXPECT_EQ(zesDeviceEnumMemoryModules(pSysmanDevice->toHandle(), &count, nullptr), ZE_RESULT_SUCCESS);
+    EXPECT_EQ(count, 1u);
+    std::vector<zes_mem_handle_t> handles(count, nullptr);
+    EXPECT_EQ(zesDeviceEnumMemoryModules(pSysmanDevice->toHandle(), &count, handles.data()), ZE_RESULT_SUCCESS);
+
+    zes_intel_mem_bandwidth_exp_t bandwidth = {ZES_INTEL_STRUCTURE_TYPE_MEM_BANDWIDTH_EXP};
+    uint8_t sample[64] = {};
+    for (auto handle : handles) {
+        ASSERT_NE(nullptr, handle);
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelMemoryBandwidthSampleGetExp(handle, sizeof(sample), sample));
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, zesIntelMemoryBandwidthSampleCalculateExp(handle, sizeof(sample), sample, sample, &bandwidth));
+    }
 }
 
 TEST_F(SysmanDeviceMemoryFixture, DISABLED_GivenValidMemoryHandleWhenGettingStateThenCallSucceeds) {
@@ -207,7 +252,7 @@ TEST_F(SysmanDeviceMemoryFixture, GivenMockedComponentCountZeroWhenEnumeratingMe
             EXPECT_EQ(properties.location, ZES_MEM_LOC_SYSTEM);
             EXPECT_FALSE(properties.onSubdevice);
             EXPECT_EQ(properties.subdeviceId, 0u);
-            EXPECT_GT(properties.physicalSize, 0u);
+            EXPECT_EQ(properties.physicalSize, NEO::SysCalls::physicallyInstalledSystemMemoryInKilobytes * MemoryConstants::kiloByte);
         }
     } else {
         EXPECT_EQ(count, 0u);

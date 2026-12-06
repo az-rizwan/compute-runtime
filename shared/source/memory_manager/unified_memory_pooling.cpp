@@ -20,6 +20,7 @@
 #include "shared/source/memory_manager/usm_pool_params.h"
 #include "shared/source/utilities/heap_allocator.h"
 
+#include <algorithm>
 #include <optional>
 
 namespace NEO {
@@ -73,6 +74,7 @@ bool UsmMemAllocPool::initialize(SVMAllocsManager *svmMemoryManager, void *ptr, 
     this->poolInfo.maxServicedSize = maxServicedSize;
     this->poolInfo.poolSize = svmData->size;
     this->device = svmData->device;
+    this->storageOwnerRootDeviceIndex = svmData->gpuAllocations.getDefaultGraphicsAllocation()->getRootDeviceIndex();
     if (nullptr != device) {
         allocation = svmData->gpuAllocations.getGraphicsAllocation(device->getRootDeviceIndex());
     }
@@ -212,6 +214,10 @@ bool UsmMemAllocPool::isInPoolRange(const void *ptr) const {
 bool UsmMemAllocPool::isEmpty() const {
     std::unique_lock<std::mutex> lock(mtx);
     return this->isEmptyImpl();
+}
+
+bool UsmMemAllocPool::isMemoryBackingGuaranteed() const {
+    return nullptr == this->allocation || this->device->getMemoryManager()->isMemoryBackingGuaranteed(*this->allocation);
 }
 
 bool UsmMemAllocPool::isEmptyImpl() const {
@@ -493,6 +499,10 @@ void *UsmMemAllocPoolsManager::createUnifiedMemoryAllocation(size_t size, const 
     if (!canBePooled(size, memoryProperties)) {
         return nullptr;
     }
+    std::optional<uint32_t> preferredStorageOwnerRootDeviceIndex;
+    if (InternalMemoryType::hostUnifiedMemory == this->poolMemoryType) {
+        preferredStorageOwnerRootDeviceIndex = this->svmMemoryManager->getMemoryManager()->getRootDeviceIndexClosestToPreferredNumaNode(this->poolMemoryProperties.rootDeviceIndices);
+    }
     for (const auto &poolInfo : getPoolInfos()) {
         if (size <= poolInfo.maxServicedSize) {
             {
@@ -502,6 +512,9 @@ void *UsmMemAllocPoolsManager::createUnifiedMemoryAllocation(size_t size, const 
                     return nullptr;
                 }
                 for (auto &pool : this->pools[poolInfo]) {
+                    if (preferredStorageOwnerRootDeviceIndex && pool->getStorageOwnerRootDeviceIndex() != *preferredStorageOwnerRootDeviceIndex) {
+                        continue;
+                    }
                     if (auto ptr = pool->createUnifiedMemoryAllocation(size, memoryProperties)) {
                         return ptr;
                     }
@@ -552,7 +565,7 @@ bool UsmMemAllocPoolsManager::canBePooled(size_t size, const UnifiedMemoryProper
            UsmMemAllocPool::flagsAreAllowed(memoryProperties);
 }
 
-void UsmMemAllocPoolsManager::trimEmptyPools(PoolInfo poolInfo) {
+void UsmMemAllocPoolsManager::trimEmptyPools(PoolInfo poolInfo, size_t maxEmptyPools) {
     std::vector<std::unique_ptr<UsmMemAllocPool>> poolsToCleanup;
     {
         std::lock_guard lock(mtx);
@@ -566,15 +579,16 @@ void UsmMemAllocPoolsManager::trimEmptyPools(PoolInfo poolInfo) {
         auto firstEmptyPoolIt = std::partition(bucket.begin(), bucket.end(), [](std::unique_ptr<UsmMemAllocPool> &pool) {
             return !pool->isEmpty();
         });
-        const auto emptyPoolsCount = static_cast<size_t>(std::distance(firstEmptyPoolIt, bucket.end()));
-        if (emptyPoolsCount > maxEmptyPoolsPerBucket) {
-            std::advance(firstEmptyPoolIt, maxEmptyPoolsPerBucket);
-            poolsToCleanup.reserve(std::distance(firstEmptyPoolIt, bucket.end()));
-            for (auto it = firstEmptyPoolIt; it != bucket.end(); ++it) {
+        StackVec<uint32_t, maxRootDeviceIndices> keptEmptyPoolsStorageOwners;
+        for (auto it = firstEmptyPoolIt; it != bucket.end(); ++it) {
+            const auto storageOwner = (*it)->getStorageOwnerRootDeviceIndex();
+            if (static_cast<size_t>(std::ranges::count(keptEmptyPoolsStorageOwners, storageOwner)) < maxEmptyPools) {
+                keptEmptyPoolsStorageOwners.push_back(storageOwner);
+            } else {
                 poolsToCleanup.push_back(std::move(*it));
             }
-            bucket.erase(firstEmptyPoolIt, bucket.end());
         }
+        std::erase(bucket, nullptr);
     }
     // customCleanup reaches into the API layer and takes its locks, so cleanup must run unlocked
     for (auto &pool : poolsToCleanup) {
@@ -589,9 +603,29 @@ bool UsmMemAllocPoolsManager::freeSVMAlloc(const void *ptr, FreePolicyType polic
     }
     const auto freeResult = lookupResult.pool->freeSVMAlloc(ptr, policy);
     if (freeResult.poolNowEmpty) {
-        trimEmptyPools(lookupResult.poolInfo);
+        trimEmptyPools(lookupResult.poolInfo, maxEmptyPoolsPerBucket);
     }
     return freeResult.freeSucceeded;
+}
+
+void UsmMemAllocPoolsManager::trimAllEmptyPools() {
+    for (const auto &poolInfo : getPoolInfos()) {
+        trimEmptyPools(poolInfo, noEmptyPoolsKept);
+    }
+}
+
+size_t UsmMemAllocPoolsManager::getEmptyPoolsSize() {
+    std::lock_guard lock(mtx);
+    size_t emptyPoolsSize = 0u;
+    for (const auto &[_, bucket] : this->pools) {
+        for (const auto &pool : bucket) {
+            pool->reclaimDeferredFreeChunks();
+            if (pool->isEmpty() && pool->isMemoryBackingGuaranteed()) {
+                emptyPoolsSize += pool->getPoolSize();
+            }
+        }
+    }
+    return emptyPoolsSize;
 }
 
 UsmPoolLookupResult UsmMemAllocPoolsManager::getPoolContainingAlloc(const void *ptr) {
@@ -692,6 +726,16 @@ bool UsmMemAllocPoolsFacade::freeSVMAlloc(const void *ptr, FreePolicyType policy
         return this->pool->freeSVMAlloc(ptr, policy).freeSucceeded;
     }
     return false;
+}
+
+void UsmMemAllocPoolsFacade::trimAllEmptyPools() {
+    if (this->poolManager) {
+        this->poolManager->trimAllEmptyPools();
+    }
+}
+
+size_t UsmMemAllocPoolsFacade::getEmptyPoolsSize() {
+    return this->poolManager ? this->poolManager->getEmptyPoolsSize() : 0u;
 }
 
 size_t UsmMemAllocPoolsFacade::getPooledAllocationSize(const void *ptr) {

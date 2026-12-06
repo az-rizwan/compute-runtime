@@ -9,11 +9,16 @@
 
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/execution_environment/root_device_environment.h"
+#include "shared/source/gmm_helper/cache_settings_helper.h"
 #include "shared/source/gmm_helper/client_context/gmm_client_context.h"
+#include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/basic_math.h"
+#include "shared/source/helpers/constants.h"
 #include "shared/source/helpers/debug_helpers.h"
 #include "shared/source/helpers/gfx_core_helper.h"
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/memory_manager/definitions/storage_info.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/os_interface/product_helper.h"
 
@@ -34,14 +39,14 @@ const RootDeviceEnvironment &GmmHelper::getRootDeviceEnvironment() const {
 }
 
 void GmmHelper::initMocsDefaults() {
-    mocsL1Enabled = getMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER_CONST);
-    mocsL3Enabled = getMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER);
-    mocsUncached = getMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER_CACHELINE_MISALIGNED);
+    this->mocsL1Enabled = this->getDefaultMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER_CONST);
+    this->mocsL3Enabled = this->getDefaultMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER);
+    this->mocsUncached = this->getDefaultMOCS(GMM_RESOURCE_USAGE_OCL_BUFFER_CACHELINE_MISALIGNED);
     rootDeviceEnvironment.getHelper<GfxCoreHelper>().initCommandLevelMocsDefaults(*this);
 }
 
-uint32_t GmmHelper::getMOCS(uint32_t type) const {
-    if (allResourcesUncached || (debugManager.flags.ForceAllResourcesUncached.get() == true)) {
+uint32_t GmmHelper::getMOCS(const Gmm &gmm, GmmResourceUsageType type) const {
+    if (this->allResourcesUncached || (debugManager.flags.ForceAllResourcesUncached.get() == true)) {
         type = GMM_RESOURCE_USAGE_OCL_BUFFER_CACHELINE_MISALIGNED;
     }
 
@@ -49,9 +54,38 @@ uint32_t GmmHelper::getMOCS(uint32_t type) const {
         return 0u;
     }
 
-    MEMORY_OBJECT_CONTROL_STATE mocs = gmmClientContext->cachePolicyGetMemoryObject(nullptr, static_cast<GMM_RESOURCE_USAGE_TYPE>(type));
+    MEMORY_OBJECT_CONTROL_STATE mocs = this->gmmClientContext->cachePolicyGetMemoryObject(gmm.gmmResourceInfo->peekGmmResourceInfo(), type);
 
     return static_cast<uint32_t>(mocs.DwordValue);
+}
+
+uint32_t GmmHelper::getDefaultMOCS(GmmResourceUsageType usageType) {
+    if (this->rootDeviceEnvironment.getProductHelper().deferMOCSToPatIndex(this->rootDeviceEnvironment.isWddmOnLinux())) {
+        return 0u;
+    }
+    constexpr bool isSystemMemory = true;
+    const auto queryGmm = this->createBufferGmm(usageType, !CacheSettingsHelper::isUncachedType(usageType), isSystemMemory, MemoryConstants::pageSize);
+    return this->getMOCS(*queryGmm, usageType);
+}
+
+std::unique_ptr<Gmm> GmmHelper::createBufferGmm(GmmResourceUsageType usageType, bool cpuCacheable, bool isSystemMemory, size_t size) {
+    StorageInfo storageInfo{};
+    storageInfo.systemMemoryPlacement = isSystemMemory;
+    storageInfo.isLockable = true;
+
+    GmmRequirements gmmRequirements{};
+    gmmRequirements.allowLargePages = true;
+    gmmRequirements.preferCompressed = false;
+    gmmRequirements.overriderCpuCacheable = {true, cpuCacheable};
+    gmmRequirements.overriderPreferNoCpuAccess = {true, false};
+
+    constexpr size_t alignment = 0u;
+    return std::make_unique<Gmm>(this, nullptr, size, alignment, usageType, storageInfo, gmmRequirements);
+}
+
+std::unique_ptr<Gmm> GmmHelper::createBufferGmm(AllocationType allocationType, bool forceUncached, bool isSystemMemory, size_t size) {
+    const auto usageType = CacheSettingsHelper::getGmmUsageType(allocationType, forceUncached, this->rootDeviceEnvironment.getProductHelper(), *this->rootDeviceEnvironment.getHardwareInfo());
+    return this->createBufferGmm(usageType, !CacheSettingsHelper::isUncachedType(usageType), isSystemMemory, size);
 }
 
 uint32_t GmmHelper::getL1EnabledMOCS() const {
@@ -64,6 +98,11 @@ uint32_t GmmHelper::getL3EnabledMOCS() const {
 
 uint32_t GmmHelper::getUncachedMOCS() const {
     return mocsUncached;
+}
+
+uint32_t GmmHelper::getHeapMOCS() const {
+    const auto heapUsageType = CacheSettingsHelper::getGmmUsageType(AllocationType::internalHeap, debugManager.flags.DisableCachingForHeaps.get(), this->rootDeviceEnvironment.getProductHelper(), *this->rootDeviceEnvironment.getHardwareInfo());
+    return CacheSettingsHelper::isUncachedType(heapUsageType) ? this->getUncachedMOCS() : this->getL3EnabledMOCS();
 }
 
 void GmmHelper::applyMocsEncryptionBit(uint32_t &index) {

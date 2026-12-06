@@ -429,22 +429,19 @@ HWTEST_F(MidThreadPreemptionTests, givenMidThreadPreemptionWhenFailingOnCsrSurfa
       public:
         FailingMemoryManager(ExecutionEnvironment &executionEnvironment) : OsAgnosticMemoryManager(executionEnvironment) {}
 
-        GraphicsAllocation *allocateGraphicsMemoryWithAlignment(const AllocationData &allocationData) override {
+        GraphicsAllocation *allocateSystemMemoryWithAlignment(const AllocationData &allocationData) override {
             auto &gfxCoreHelper = executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->template getHelper<GfxCoreHelper>();
 
             if (++allocateGraphicsMemoryCount > gfxCoreHelper.getGpgpuEngineInstances(*executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]).size() - 1) {
                 return nullptr;
             }
-            return OsAgnosticMemoryManager::allocateGraphicsMemoryWithAlignment(allocationData);
+            return OsAgnosticMemoryManager::allocateSystemMemoryWithAlignment(allocationData);
         }
 
         uint32_t allocateGraphicsMemoryCount = 0;
     };
     ExecutionEnvironment *executionEnvironment = MockDevice::prepareExecutionEnvironment(nullptr, 0u);
     executionEnvironment->memoryManager = std::make_unique<FailingMemoryManager>(*executionEnvironment);
-    if (executionEnvironment->memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
 
     std::unique_ptr<MockDevice> mockDevice(MockDevice::create<MockDevice>(executionEnvironment, 0));
     EXPECT_EQ(nullptr, mockDevice.get());

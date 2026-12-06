@@ -28,7 +28,9 @@
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/libult/linux/directory_linux.h"
 #include "shared/test/common/libult/linux/drm_mock.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/linux/mock_drm_allocation.h"
 #include "shared/test/common/mocks/linux/mock_drm_memory_manager.h"
 #include "shared/test/common/mocks/linux/mock_ioctl_helper.h"
@@ -52,7 +54,6 @@ using namespace NEO;
 namespace NEO {
 extern bool returnEmptyFilesVector;
 extern int setErrno;
-extern std::map<std::string, std::vector<std::string>> directoryFilesMap;
 } // namespace NEO
 
 std::string getLinuxDevicesPath(const char *file) {
@@ -151,6 +152,24 @@ TEST(DrmTest, GivenValidSysfsNodeWhenGetDeviceMemoryMaxClockRateInMhzIsCalledThe
         return 4;
     });
     EXPECT_EQ(800u, drm.getDeviceMemoryMaxClockRateInMhz(0));
+}
+
+TEST(DrmTest, GivenValidSysfsNodeWhenGetDeviceMemoryMaxBandwidthInMbpsIsCalledThenReturnSuccess) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    DrmMock drm{*executionEnvironment->rootDeviceEnvironments[0]};
+    drm.ioctlHelper = std::make_unique<MockIoctlHelper>(drm);
+
+    drm.setPciPath("device");
+    VariableBackup<decltype(SysCalls::sysCallsOpen)> mockOpen(&SysCalls::sysCallsOpen, [](const char *pathname, int flags) -> int {
+        return 1;
+    });
+
+    VariableBackup<decltype(SysCalls::sysCallsPread)> mockPread(&SysCalls::sysCallsPread, [](int fd, void *buf, size_t count, off_t offset) -> ssize_t {
+        const std::string testData("800");
+        memcpy(buf, testData.data(), testData.length() + 1);
+        return 4;
+    });
+    EXPECT_EQ(800u, drm.getDeviceMemoryMaxBandwidthInMbps(0));
 }
 
 TEST(DrmTest, givenFailedProductHelperSetupHardwareInfoWhenDrmSetupHardwareInfoCalledThenFailureIsReturned) {
@@ -313,6 +332,67 @@ TEST(DrmTest, givenSysfsNodeReadFailsWithImproperDataWhenGetDeviceMemoryMaxClock
         return 4;
     });
     EXPECT_EQ(0u, drm.getDeviceMemoryMaxClockRateInMhz(0));
+}
+
+TEST(DrmTest, givenSysfsFileOpenFailsWhenGetDeviceMemoryMaxBandwidthInMbpsIsCalledThenZeroIsReturned) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    DrmMock drm{*executionEnvironment->rootDeviceEnvironments[0]};
+    drm.ioctlHelper = std::make_unique<MockIoctlHelper>(drm);
+
+    drm.setPciPath("device");
+    VariableBackup<decltype(SysCalls::sysCallsOpen)> mockOpen(&SysCalls::sysCallsOpen, [](const char *pathname, int flags) -> int {
+        return -1;
+    });
+
+    EXPECT_EQ(0u, drm.getDeviceMemoryMaxBandwidthInMbps(0));
+}
+
+TEST(DrmTest, givenErrnoSetAfterSysfsReadWhenGetDeviceMemoryMaxBandwidthInMbpsIsCalledThenZeroIsReturned) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    DrmMock drm{*executionEnvironment->rootDeviceEnvironments[0]};
+    drm.ioctlHelper = std::make_unique<MockIoctlHelper>(drm);
+
+    drm.setPciPath("device");
+    VariableBackup<decltype(SysCalls::sysCallsOpen)> mockOpen(&SysCalls::sysCallsOpen, [](const char *pathname, int flags) -> int {
+        return 1;
+    });
+
+    VariableBackup<decltype(SysCalls::sysCallsPread)> mockPread(&SysCalls::sysCallsPread, [](int fd, void *buf, size_t count, off_t offset) -> ssize_t {
+        const std::string testData("800");
+        memcpy(buf, testData.data(), testData.length() + 1);
+        errno = 1;
+        return 4;
+    });
+    EXPECT_EQ(0u, drm.getDeviceMemoryMaxBandwidthInMbps(0));
+}
+
+TEST(DrmTest, givenSysfsNodeReadFailsWithImproperDataWhenGetDeviceMemoryMaxBandwidthInMbpsIsCalledThenReturnError) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    DrmMock drm{*executionEnvironment->rootDeviceEnvironments[0]};
+    drm.ioctlHelper = std::make_unique<MockIoctlHelper>(drm);
+
+    drm.setPciPath("device");
+    VariableBackup<decltype(SysCalls::sysCallsOpen)> mockOpen(&SysCalls::sysCallsOpen, [](const char *pathname, int flags) -> int {
+        return 1;
+    });
+
+    VariableBackup<decltype(SysCalls::sysCallsPread)> mockPread(&SysCalls::sysCallsPread, [](int fd, void *buf, size_t count, off_t offset) -> ssize_t {
+        const std::string testData("abc");
+        memcpy(buf, testData.data(), testData.length() + 1);
+        return 4;
+    });
+    EXPECT_EQ(0u, drm.getDeviceMemoryMaxBandwidthInMbps(0));
+}
+
+TEST(DrmTest, givenEmptySysfsFilePathWhenGetDeviceMemoryMaxBandwidthInMbpsIsCalledThenReturnErrorWithoutOpeningFile) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    DrmMock drm{*executionEnvironment->rootDeviceEnvironments[0]};
+
+    drm.setPciPath("device");
+    VariableBackup<decltype(SysCalls::openFuncCalled)> openCounter(&SysCalls::openFuncCalled, 0u);
+
+    EXPECT_EQ(0u, drm.getDeviceMemoryMaxBandwidthInMbps(0));
+    EXPECT_EQ(0u, SysCalls::openFuncCalled);
 }
 
 TEST(DrmTest, WhenGettingRevisionIdThenCorrectIdIsReturned) {
@@ -660,6 +740,25 @@ TEST(HwDeviceId, whenHwDeviceIdIsDestroyedThenFileDescriptorIsClosed) {
     }
     EXPECT_EQ(1u, SysCalls::closeFuncCalled);
     EXPECT_EQ(fileDescriptor, SysCalls::closeFuncArgPassed);
+}
+
+TEST(HwDeviceId, givenInvalidFileDescriptorWhenHwDeviceIdIsDestroyedThenCloseIsNotCalled) {
+    SysCalls::closeFuncCalled = 0;
+    {
+        HwDeviceIdDrm hwDeviceId(-1, "");
+    }
+    EXPECT_EQ(0u, SysCalls::closeFuncCalled);
+}
+
+TEST(HwDeviceId, givenReleasedFileDescriptorWhenHwDeviceIdIsDestroyedThenReleasedFileDescriptorIsNotClosed) {
+    SysCalls::closeFuncCalled = 0;
+    const int fileDescriptor = 0x1234;
+    {
+        HwDeviceIdDrm hwDeviceId(fileDescriptor, "");
+        EXPECT_EQ(fileDescriptor, hwDeviceId.releaseFileDescriptor());
+        EXPECT_EQ(-1, hwDeviceId.getFileDescriptor());
+    }
+    EXPECT_EQ(0u, SysCalls::closeFuncCalled);
 }
 
 TEST(DrmTest, givenDrmWhenCreatingOsContextThenCreateDrmContextWithVmId) {

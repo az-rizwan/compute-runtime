@@ -270,6 +270,26 @@ bool Drm::readSysFsAsString(const std::string &relativeFilePath, std::string &re
     return true;
 }
 
+bool Drm::readSysFsAsUint32(const std::string &relativeFilePath, uint32_t &readValue) {
+    if (relativeFilePath.empty()) {
+        return false;
+    }
+
+    std::string readString(64, '\0');
+    errno = 0;
+    if (readSysFsAsString(relativeFilePath, readString) == false) {
+        return false;
+    }
+
+    char *endPtr = nullptr;
+    const uint32_t value = static_cast<uint32_t>(std::strtoul(readString.data(), &endPtr, 10));
+    if ((endPtr == readString.data()) || (errno != 0)) {
+        return false;
+    }
+    readValue = value;
+    return true;
+}
+
 int Drm::queryGttSize(uint64_t &gttSizeOutput, bool alignUpToFullRange) {
     GemContextParam contextParam = {0};
     contextParam.param = ioctlHelper->getDrmParamValue(DrmParam::contextParamGttSize);
@@ -554,14 +574,22 @@ void Drm::destroyDrmContext(uint32_t drmContextId) {
     GemContextDestroy destroy{};
     destroy.contextId = drmContextId;
     auto retVal = ioctlHelper->ioctl(DrmIoctl::gemContextDestroy, &destroy);
-    UNRECOVERABLE_IF((retVal != 0) && (errno != ENODEV) && (errno != ENOTTY));
+    if (retVal != 0) {
+        auto err = getErrno();
+        PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "ioctl(GEM_CONTEXT_DESTROY) failed with %d. errno=%d(%s)\n", retVal, err, strerror(err));
+        DEBUG_BREAK_IF((err != ENODEV) && (err != ENOTTY) && (err != ECANCELED));
+    }
 }
 
 void Drm::destroyDrmVirtualMemory(uint32_t drmVmId) {
     GemVmControl ctl = {};
     ctl.vmId = drmVmId;
     auto ret = ioctlHelper->ioctl(DrmIoctl::gemVmDestroy, &ctl);
-    UNRECOVERABLE_IF((ret != 0) && (errno != ENODEV) && (errno != ENOTTY));
+    if (ret != 0) {
+        auto err = getErrno();
+        PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "ioctl(GEM_VM_DESTROY) failed with %d. errno=%d(%s)\n", ret, err, strerror(err));
+        DEBUG_BREAK_IF((err != ENODEV) && (err != ENOTTY) && (err != ECANCELED));
+    }
 }
 
 int Drm::queryVmId(uint32_t drmContextId, uint32_t &vmId) {
@@ -1202,19 +1230,19 @@ int Drm::getMaxGpuFrequency(HardwareInfo &hwInfo, int &maxGpuFrequency) {
 }
 
 uint32_t Drm::getDeviceMemoryMaxClockRateInMhz(uint32_t tileId) {
-    const std::string relativefilePath = ioctlHelper->getFileForMaxMemoryFrequencyOfSubDevice(tileId);
-    std::string readString(64, '\0');
-    errno = 0;
-    if (readSysFsAsString(relativefilePath, readString) == false) {
-        return 0u;
-    }
-
-    char *endPtr = nullptr;
-    const uint32_t clkRate = static_cast<uint32_t>(std::strtoul(readString.data(), &endPtr, 10));
-    if ((endPtr == readString.data()) || (errno != 0)) {
+    uint32_t clkRate = 0u;
+    if (readSysFsAsUint32(ioctlHelper->getFileForMaxMemoryFrequencyOfSubDevice(tileId), clkRate) == false) {
         return 0u;
     }
     return clkRate;
+}
+
+uint32_t Drm::getDeviceMemoryMaxBandwidthInMbps(uint32_t tileId) {
+    uint32_t maxBandwidthInMbps = 0u;
+    if (readSysFsAsUint32(ioctlHelper->getFileForMaxMemoryBandwidthOfSubDevice(tileId), maxBandwidthInMbps) == false) {
+        return 0u;
+    }
+    return maxBandwidthInMbps;
 }
 
 uint64_t Drm::getDeviceMemoryPhysicalSizeInBytes(uint32_t tileId) {
@@ -1336,6 +1364,9 @@ bool Drm::queryMemoryInfo() {
 
 bool Drm::queryEngineInfo(bool isSysmanEnabled) {
     this->engineInfo = ioctlHelper->createEngineInfo(isSysmanEnabled);
+    if (this->engineInfo && ioctlHelper->isCcsModeReflectedInEngineQuery()) {
+        rootDeviceEnvironment.setNumberOfCcsExposedByKmd(rootDeviceEnvironment.getNumberOfCcs());
+    }
     if (this->engineInfo && (this->engineInfo->hasEngines() == false)) {
         PRINT_STRING(debugManager.flags.PrintDebugMessages.get(), stderr, "%s", "FATAL: Engine info size is equal to 0.\n");
     }
@@ -1484,7 +1515,11 @@ unsigned int Drm::bindDrmContext(uint32_t drmContextId, uint32_t deviceIndex, au
     auto numberOfCCS = rootDeviceEnvironment.getHardwareInfo()->gtSystemInfo.CCSInfo.NumberOfCCSEnabled;
     constexpr uint32_t maxEngines = 9u;
 
-    bool useVirtualEnginesForBcs = EngineHelpers::isBcsVirtualEngineEnabled(engineType);
+    const auto &gfxCoreHelper = rootDeviceEnvironment.getHelper<GfxCoreHelper>();
+    const auto hpCopyEngineType = gfxCoreHelper.getDefaultHpCopyEngine(*rootDeviceEnvironment.getHardwareInfo());
+
+    const bool useVirtualEnginesForBcs = EngineHelpers::isBcsVirtualEngineEnabled(engineType, *rootDeviceEnvironment.getHardwareInfo()) &&
+                                         engineType != hpCopyEngineType;
     auto numberOfBCS = rootDeviceEnvironment.getHardwareInfo()->featureTable.ftrBcsInfo.count();
 
     if (debugManager.flags.LimitEngineCountForVirtualBcs.get() != -1) {
@@ -1501,9 +1536,6 @@ unsigned int Drm::bindDrmContext(uint32_t drmContextId, uint32_t deviceIndex, au
     ContextEnginesLoadBalance<maxEngines> balancer{};
 
     ioctlHelper->insertEngineToContextParams(contextEngines, 0u, engine, deviceIndex, false);
-
-    const auto &gfxCoreHelper = rootDeviceEnvironment.getHelper<GfxCoreHelper>();
-    const auto hpCopyEngineType = gfxCoreHelper.getDefaultHpCopyEngine(*rootDeviceEnvironment.getHardwareInfo());
 
     bool setupVirtualEngines = false;
     unsigned int engineCount = static_cast<unsigned int>(numberOfCCS);
@@ -1663,7 +1695,11 @@ bool Drm::isVmBindAvailable() {
     return bindAvailable;
 }
 
-uint64_t Drm::getPatIndex(Gmm *gmm, AllocationType allocationType, CacheRegion cacheRegion, CachePolicy cachePolicy, bool closEnabled, bool isSystemMemory, bool forceCoherent) const {
+std::optional<uint64_t> Drm::getOverriddenPatIndex(AllocationType allocationType, bool isSystemMemory) const {
+    if (!this->vmBindPatIndexProgrammingSupported) {
+        return CommonConstants::unsupportedPatIndex;
+    }
+
     if ((debugManager.flags.OverridePatIndexForSystemMemory.get() != -1) && isSystemMemory) {
         return static_cast<uint64_t>(debugManager.flags.OverridePatIndexForSystemMemory.get());
     }
@@ -1682,12 +1718,10 @@ uint64_t Drm::getPatIndex(Gmm *gmm, AllocationType allocationType, CacheRegion c
         }
     }
 
-    auto &productHelper = rootDeviceEnvironment.getProductHelper();
-    auto &releaseHelper = rootDeviceEnvironment.getReleaseHelper();
-    const bool forceUncached = (cachePolicy == CachePolicy::uncached);
-    GmmResourceUsageType usageType = CacheSettingsHelper::getGmmUsageType(allocationType, forceUncached, productHelper, *getHardwareInfo());
-    auto isUncachedType = CacheSettingsHelper::isUncachedType(usageType);
+    return std::nullopt;
+}
 
+std::optional<uint64_t> Drm::getOverriddenPatIndexForCacheability(bool isUncachedType) const {
     if (isUncachedType && debugManager.flags.OverridePatIndexForUncachedTypes.get() != -1) {
         return static_cast<uint64_t>(debugManager.flags.OverridePatIndexForUncachedTypes.get());
     }
@@ -1696,12 +1730,40 @@ uint64_t Drm::getPatIndex(Gmm *gmm, AllocationType allocationType, CacheRegion c
         return static_cast<uint64_t>(debugManager.flags.OverridePatIndexForCachedTypes.get());
     }
 
-    if (!this->vmBindPatIndexProgrammingSupported) {
-        return CommonConstants::unsupportedPatIndex;
+    return std::nullopt;
+}
+
+GmmResourceUsageType Drm::getPatIndexUsageType(AllocationType allocationType, CachePolicy cachePolicy) const {
+    const bool forceUncached = (cachePolicy == CachePolicy::uncached);
+    return CacheSettingsHelper::getGmmUsageType(allocationType, forceUncached, rootDeviceEnvironment.getProductHelper(), *getHardwareInfo());
+}
+
+uint64_t Drm::getClosPatIndex(AllocationType allocationType, CacheRegion cacheRegion, CachePolicy cachePolicy, bool isSystemMemory) const {
+    if (auto overriddenPatIndex = this->getOverriddenPatIndex(allocationType, isSystemMemory)) {
+        return *overriddenPatIndex;
+    }
+    if (auto overriddenPatIndex = this->getOverriddenPatIndexForCacheability(CacheSettingsHelper::isUncachedType(this->getPatIndexUsageType(allocationType, cachePolicy)))) {
+        return *overriddenPatIndex;
+    }
+    return rootDeviceEnvironment.getProductHelper().getPatIndex(cacheRegion, cachePolicy);
+}
+
+uint64_t Drm::getPatIndex(Gmm *gmm, AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, bool forceCoherent) const {
+    if (auto overriddenPatIndex = this->getOverriddenPatIndex(allocationType, isSystemMemory)) {
+        return *overriddenPatIndex;
     }
 
+    GmmResourceUsageType usageType = this->getPatIndexUsageType(allocationType, cachePolicy);
+    const bool isUncachedType = CacheSettingsHelper::isUncachedType(usageType);
+    if (auto overriddenPatIndex = this->getOverriddenPatIndexForCacheability(isUncachedType)) {
+        return *overriddenPatIndex;
+    }
+
+    auto &productHelper = rootDeviceEnvironment.getProductHelper();
+    auto &releaseHelper = rootDeviceEnvironment.getReleaseHelper();
+
     GMM_RESOURCE_INFO *resourceInfo = nullptr;
-    bool cpuCacheable = !CacheSettingsHelper::isUncachedType(usageType);
+    bool cpuCacheable = !isUncachedType;
     bool compressed = false;
 
     if (gmm) {
@@ -1726,20 +1788,28 @@ uint64_t Drm::getPatIndex(Gmm *gmm, AllocationType allocationType, CacheRegion c
         patIndex = releaseHelper.overrideSystemMemoryPatIndex(patIndex);
     }
 
-    if (debugManager.flags.ClosEnabled.get() != -1) {
-        closEnabled = !!debugManager.flags.ClosEnabled.get();
-    }
-
-    if (closEnabled) {
-        patIndex = productHelper.getPatIndex(cacheRegion, cachePolicy);
-    }
-
     return patIndex;
 }
 
 uint64_t Drm::getDecompressPatIndex(Gmm &gmm) const {
     constexpr bool compressed = false;
     return rootDeviceEnvironment.getGmmClientContext()->cachePolicyGetPATIndex(gmm.gmmResourceInfo->peekGmmResourceInfo(), gmm.getResourceUsageType(), compressed, gmm.gmmResourceInfo->isCacheable());
+}
+
+std::unique_ptr<Gmm> Drm::createBufferGmm(AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, size_t size) const {
+    const bool forceUncached = (cachePolicy == CachePolicy::uncached);
+    return rootDeviceEnvironment.getGmmHelper()->createBufferGmm(allocationType, forceUncached, isSystemMemory, size);
+}
+
+std::unique_ptr<Gmm> Drm::createBufferGmm(GmmResourceUsageType usageType, bool cpuCacheable, bool isSystemMemory, size_t size) const {
+    return rootDeviceEnvironment.getGmmHelper()->createBufferGmm(usageType, cpuCacheable, isSystemMemory, size);
+}
+
+std::unique_ptr<Gmm> Drm::createBufferGmmIfPatIndexProgrammingSupported(AllocationType allocationType, CachePolicy cachePolicy, bool isSystemMemory, size_t size) const {
+    if (!this->isVmBindPatIndexProgrammingSupported()) {
+        return nullptr;
+    }
+    return this->createBufferGmm(allocationType, cachePolicy, isSystemMemory, size);
 }
 
 void programUserFence(Drm *drm, OsContext *osContext, BufferObject *bo, VmBindExtUserFenceT &vmBindExtUserFence, uint32_t vmHandleId, uint64_t nextExtension, bool isAsyncFence) {
@@ -2012,6 +2082,7 @@ int Drm::createDrmVirtualMemory(uint32_t &drmVmId) {
             vmBind.sharedSystemUsmEnabled = true;
             vmBind.sharedSystemUsmBind = true;
             vmBind.patIndex = rootDeviceEnvironment.getProductHelper().getSharedSystemPatIndex();
+            UNRECOVERABLE_IF(vmBind.patIndex == CommonConstants::unsupportedPatIndex);
             VmBindExtUserFenceT vmBindExtUserFence{};
             ioctlHelper->fillVmBindExtUserFence(vmBindExtUserFence,
                                                 castToUint64(ioctlHelper->getPagingFenceAddress(0, nullptr)),
@@ -2282,6 +2353,10 @@ uint64_t Drm::getSharedSystemBindFlags() {
 
 uint32_t Drm::getAggregatedProcessCount() const {
     return ioctlHelper->getNumProcesses();
+}
+
+bool Drm::isLowPriorityContextGroupSupported() const {
+    return ioctlHelper->isLowPriorityContextGroupSupported();
 }
 
 uint32_t Drm::getVmIdForContext(OsContext &osContext, uint32_t vmHandleId) const {

@@ -431,8 +431,7 @@ HWCMDTEST_F(IGFX_GEN12LP_CORE, CommandEncodeStatesTest, giveNumSamplersOneWhenDi
 
     auto interfaceDescriptorData = static_cast<INTERFACE_DESCRIPTOR_DATA *>(cmdContainer->getIddBlock());
 
-    auto borderColorOffsetInDsh = usedBefore;
-    samplerState.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+    EncodeStates<FamilyType>::setSamplerStateBorderColorOffset(&samplerState, static_cast<uint32_t>(usedBefore));
 
     auto samplerStateOffset = interfaceDescriptorData->getSamplerStatePointer();
 
@@ -467,8 +466,7 @@ HWCMDTEST_F(IGFX_GEN12LP_CORE, CommandEncodeStatesTest, giveNumSamplersZeroWhenD
 
     auto interfaceDescriptorData = static_cast<INTERFACE_DESCRIPTOR_DATA *>(cmdContainer->getIddBlock());
 
-    auto borderColorOffsetInDsh = usedBefore;
-    samplerState.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+    EncodeStates<FamilyType>::setSamplerStateBorderColorOffset(&samplerState, static_cast<uint32_t>(usedBefore));
 
     auto samplerStateOffset = interfaceDescriptorData->getSamplerStatePointer();
 
@@ -877,8 +875,7 @@ HWCMDTEST_F(IGFX_GEN12LP_CORE, CommandEncodeStatesTest, giveNumSamplersOneWhenHe
 
     auto interfaceDescriptorData = static_cast<INTERFACE_DESCRIPTOR_DATA *>(cmdContainer->getIddBlock());
 
-    auto borderColorOffsetInDsh = 0;
-    samplerState.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+    EncodeStates<FamilyType>::setSamplerStateBorderColorOffset(&samplerState, 0u);
 
     auto samplerStateOffset = interfaceDescriptorData->getSamplerStatePointer();
 
@@ -933,8 +930,7 @@ HWCMDTEST_F(IGFX_GEN12LP_CORE, CommandEncodeStatesTest, giveNumSamplersOneAndNex
 
     auto interfaceDescriptorData = static_cast<INTERFACE_DESCRIPTOR_DATA *>(cmdContainer->getIddBlock());
 
-    auto borderColorOffsetInDsh = usedBefore;
-    samplerState.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+    EncodeStates<FamilyType>::setSamplerStateBorderColorOffset(&samplerState, static_cast<uint32_t>(usedBefore));
 
     auto samplerStateOffset = interfaceDescriptorData->getSamplerStatePointer();
 
@@ -951,12 +947,11 @@ HWTEST_F(CommandEncodeStatesTest, givenPauseOnEnqueueSetToNeverWhenEncodingWalke
 
     uint32_t dims[] = {1, 1, 1};
     bool requiresUncachedMocs = false;
-    std::list<void *> cmdsToPatch;
     EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, requiresUncachedMocs);
-    dispatchArgs.additionalCommands = &cmdsToPatch;
     EncodeDispatchKernel<FamilyType>::template encode<DefaultWalkerType>(*cmdContainer.get(), dispatchArgs);
 
-    EXPECT_EQ(cmdsToPatch.size(), 0u);
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseBeforeWorkloadPtr);
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseAfterWorkloadPtr);
 }
 
 HWTEST_F(CommandEncodeStatesTest, givenPauseOnEnqueueSelectedInArgsWhenEncodingWalkerThenZeroedPauseSpaceIsReserved) {
@@ -968,18 +963,52 @@ HWTEST_F(CommandEncodeStatesTest, givenPauseOnEnqueueSelectedInArgsWhenEncodingW
 
     uint32_t dims[] = {1, 1, 1};
     bool requiresUncachedMocs = false;
-    std::list<void *> cmdsToPatch;
     EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, requiresUncachedMocs);
-    dispatchArgs.additionalCommands = &cmdsToPatch;
     dispatchArgs.pauseOnEnqueue = {.beforeWorkload = true, .afterWorkload = true};
     EncodeDispatchKernel<FamilyType>::template encode<DefaultWalkerType>(*cmdContainer.get(), dispatchArgs);
 
-    ASSERT_EQ(cmdsToPatch.size(), 2u);
+    ASSERT_NE(nullptr, dispatchArgs.outPauseBeforeWorkloadPtr);
+    ASSERT_NE(nullptr, dispatchArgs.outPauseAfterWorkloadPtr);
+    EXPECT_NE(dispatchArgs.outPauseBeforeWorkloadPtr, dispatchArgs.outPauseAfterWorkloadPtr);
     const auto pauseSize = EncodeDebugPause<FamilyType>::getSize(pDevice->getRootDeviceEnvironment(), false);
-    for (auto pauseCommands : cmdsToPatch) {
+    for (auto pauseCommands : {dispatchArgs.outPauseBeforeWorkloadPtr, dispatchArgs.outPauseAfterWorkloadPtr}) {
         auto bytes = static_cast<const uint8_t *>(pauseCommands);
         EXPECT_TRUE(std::all_of(bytes, bytes + pauseSize, [](uint8_t value) { return value == 0; }));
     }
+}
+
+HWTEST_F(CommandEncodeStatesTest, givenOnlyPauseBeforeWorkloadSelectedInArgsWhenEncodingWalkerThenOnlyBeforeWorkloadPauseSpaceIsReserved) {
+    using DefaultWalkerType = typename FamilyType::DefaultWalkerType;
+    DebugManagerStateRestore restorer;
+    debugManager.flags.PauseOnEnqueue.set(-2);
+
+    std::unique_ptr<MockDispatchKernelEncoder> dispatchInterface(new MockDispatchKernelEncoder());
+
+    uint32_t dims[] = {1, 1, 1};
+    bool requiresUncachedMocs = false;
+    EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, requiresUncachedMocs);
+    dispatchArgs.pauseOnEnqueue = {.beforeWorkload = true, .afterWorkload = false};
+    EncodeDispatchKernel<FamilyType>::template encode<DefaultWalkerType>(*cmdContainer.get(), dispatchArgs);
+
+    EXPECT_NE(nullptr, dispatchArgs.outPauseBeforeWorkloadPtr);
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseAfterWorkloadPtr);
+}
+
+HWTEST_F(CommandEncodeStatesTest, givenOnlyPauseAfterWorkloadSelectedInArgsWhenEncodingWalkerThenOnlyAfterWorkloadPauseSpaceIsReserved) {
+    using DefaultWalkerType = typename FamilyType::DefaultWalkerType;
+    DebugManagerStateRestore restorer;
+    debugManager.flags.PauseOnEnqueue.set(-2);
+
+    std::unique_ptr<MockDispatchKernelEncoder> dispatchInterface(new MockDispatchKernelEncoder());
+
+    uint32_t dims[] = {1, 1, 1};
+    bool requiresUncachedMocs = false;
+    EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, requiresUncachedMocs);
+    dispatchArgs.pauseOnEnqueue = {.beforeWorkload = false, .afterWorkload = true};
+    EncodeDispatchKernel<FamilyType>::template encode<DefaultWalkerType>(*cmdContainer.get(), dispatchArgs);
+
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseBeforeWorkloadPtr);
+    EXPECT_NE(nullptr, dispatchArgs.outPauseAfterWorkloadPtr);
 }
 
 HWTEST_F(CommandEncodeStatesTest, givenPauseOnEnqueueFlagWithoutSelectionInArgsWhenEncodingWalkerThenPauseSpaceIsNotReserved) {
@@ -991,12 +1020,11 @@ HWTEST_F(CommandEncodeStatesTest, givenPauseOnEnqueueFlagWithoutSelectionInArgsW
 
     uint32_t dims[] = {1, 1, 1};
     bool requiresUncachedMocs = false;
-    std::list<void *> cmdsToPatch;
     EncodeDispatchKernelArgs dispatchArgs = createDefaultDispatchKernelArgs(pDevice, dispatchInterface.get(), dims, requiresUncachedMocs);
-    dispatchArgs.additionalCommands = &cmdsToPatch;
     EncodeDispatchKernel<FamilyType>::template encode<DefaultWalkerType>(*cmdContainer.get(), dispatchArgs);
 
-    EXPECT_EQ(cmdsToPatch.size(), 0u);
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseBeforeWorkloadPtr);
+    EXPECT_EQ(nullptr, dispatchArgs.outPauseAfterWorkloadPtr);
 }
 
 template <typename FamilyType>
@@ -1427,6 +1455,19 @@ HWCMDTEST_F(IGFX_GEN12LP_CORE, WalkerThreadTest, WhenThreadPerThreadGroupNotZero
     EXPECT_EQ(0xffffffffu, walkerCmd.getBottomExecutionMask());
 }
 
+HWCMDTEST_F(IGFX_GEN12LP_CORE, WalkerThreadTest, givenSimd1AndMoreThan64WorkItemsInGroupWhenEncodingThreadDataThenDoNotAbort) {
+    using DefaultWalkerType = typename FamilyType::DefaultWalkerType;
+
+    DefaultWalkerType walkerCmd = FamilyType::cmdInitGpgpuWalker;
+    MockExecutionEnvironment executionEnvironment{};
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    simd = 1u;
+    workGroupSizes[0] = 112u;
+
+    EXPECT_NO_THROW(EncodeDispatchKernel<FamilyType>::encodeThreadData(walkerCmd, startWorkGroup, numWorkGroups, workGroupSizes, simd, localIdDimensions,
+                                                                       0, 0, true, false, false, requiredWorkGroupOrder, rootDeviceEnvironment));
+}
+
 HWCMDTEST_F(IGFX_GEN12LP_CORE, WalkerThreadTest, WhenExecutionMaskNotZeroThenExpectOverrideExecutionMaskCalculation) {
     using DefaultWalkerType = typename FamilyType::DefaultWalkerType;
 
@@ -1633,7 +1674,7 @@ HWTEST2_F(NgenGeneratorDispatchKernelEncodeTest, givenBindfulKernelAndIsNotGener
 
 HWTEST_F(CommandEncodeStatesTest, givenKernelInfoWhenGettingRequiredDshSpaceThenReturnCorrectValues) {
     using INTERFACE_DESCRIPTOR_DATA = typename EncodeStates<FamilyType>::INTERFACE_DESCRIPTOR_DATA;
-    using SAMPLER_STATE = typename FamilyType::SAMPLER_STATE;
+    constexpr size_t samplerStateSize = EncodeStates<FamilyType>::getSamplerStateSize();
 
     size_t additionalSize = UnitTestHelper<FamilyType>::getAdditionalDshSize(cmdContainer->getNumIddPerBlock());
     size_t expectedSize = alignUp(additionalSize, EncodeStates<FamilyType>::alignInterfaceDescriptorData);
@@ -1649,7 +1690,7 @@ HWTEST_F(CommandEncodeStatesTest, givenKernelInfoWhenGettingRequiredDshSpaceThen
     kernelInfo.kernelDescriptor.payloadMappings.samplerTable.borderColor = 0;
 
     // align samplers
-    size_t alignedSamplers = alignUp(2 * sizeof(SAMPLER_STATE), InterfaceDescriptorTraits<INTERFACE_DESCRIPTOR_DATA>::samplerStatePointerAlignSize);
+    size_t alignedSamplers = alignUp(2 * samplerStateSize, InterfaceDescriptorTraits<INTERFACE_DESCRIPTOR_DATA>::samplerStatePointerAlignSize);
 
     // additional IDD for requiring platforms
     if (additionalSize > 0) {
@@ -1666,7 +1707,7 @@ HWTEST_F(CommandEncodeStatesTest, givenKernelInfoWhenGettingRequiredDshSpaceThen
     kernelInfo.kernelDescriptor.payloadMappings.samplerTable.tableOffset = 32;
 
     // align border color state and samplers
-    alignedSamplers = alignUp(alignUp(32, FamilyType::cacheLineSize) + 3 * sizeof(SAMPLER_STATE), InterfaceDescriptorTraits<INTERFACE_DESCRIPTOR_DATA>::samplerStatePointerAlignSize);
+    alignedSamplers = alignUp(alignUp(32, FamilyType::cacheLineSize) + 3 * samplerStateSize, InterfaceDescriptorTraits<INTERFACE_DESCRIPTOR_DATA>::samplerStatePointerAlignSize);
 
     // additional IDD for requiring platforms
     if (additionalSize > 0) {
@@ -1711,6 +1752,19 @@ HWTEST_F(CommandEncodeStatesTest, givenKernelInfoOfBindlessKernelWhenGettingRequ
 
     size = EncodeDispatchKernel<FamilyType>::getSizeRequiredSsh(kernelInfo);
     EXPECT_EQ(expectedSize, size);
+}
+
+HWTEST_F(CommandEncodeStatesTest, givenKernelInfoOfBindlessKernelWithBindlessImagesWhenGettingRequiredSshSpaceThenImageSurfaceStatesAreIncluded) {
+    using RENDER_SURFACE_STATE = typename FamilyType::RENDER_SURFACE_STATE;
+
+    kernelInfo.kernelDescriptor.kernelAttributes.bufferAddressingMode = NEO::KernelDescriptor::BindlessAndStateless;
+    kernelInfo.kernelDescriptor.kernelAttributes.imageAddressingMode = NEO::KernelDescriptor::Bindless;
+    kernelInfo.heapInfo.surfaceStateHeapSize = 0;
+    kernelInfo.kernelDescriptor.kernelAttributes.numArgsStateful = 2;
+    kernelInfo.kernelDescriptor.kernelAttributes.numBindlessImages = 1;
+
+    const size_t expectedSize = alignUp(3 * sizeof(RENDER_SURFACE_STATE), EncodeDispatchKernel<FamilyType>::getDefaultSshAlignment());
+    EXPECT_EQ(expectedSize, EncodeDispatchKernel<FamilyType>::getSizeRequiredSsh(kernelInfo));
 }
 
 HWTEST_F(CommandEncodeStatesTest, givenCommandContainerWhenIsKernelDispatchedFromImmediateCmdListTrueThenGetHeapWithRequiredSizeAndAlignmentCalled) {

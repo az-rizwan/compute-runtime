@@ -38,6 +38,19 @@
 
 namespace NEO {
 
+static bool isAllocatedOnDevice(const SvmAllocationData &svmData, const Device &device) {
+    return svmData.device == &device || (svmData.device != nullptr && svmData.device->getRootDevice() == &device);
+}
+
+static size_t getRecyclableSize(const MemoryManager &memoryManager, const GraphicsAllocation &graphicsAllocation, size_t size) {
+    return memoryManager.isMemoryBackingGuaranteed(graphicsAllocation) ? size : 0u;
+}
+
+static bool isUsmCompressionSupported(const Device &device) {
+    return CompressionSelector::isUsmCompressionAllowed() &&
+           device.getGfxCoreHelper().usmCompressionSupported(device.getHardwareInfo());
+}
+
 uint32_t UnifiedMemoryProperties::getRootDeviceIndex() const {
     if (device) {
         return device->getRootDeviceIndex();
@@ -86,6 +99,7 @@ bool SVMAllocsManager::SvmAllocationCache::insert(size_t size, void *ptr, SvmAll
         svmData->isImportedAllocation ||
         svmData->isExportedAllocation ||
         svmData->isExternalMemmapAllocation ||
+        svmData->isAtomicAccessSet ||
         svmData->allocationFlagsProperty.hostptr != 0u) {
 
         return false;
@@ -97,7 +111,7 @@ bool SVMAllocsManager::SvmAllocationCache::insert(size_t size, void *ptr, SvmAll
         svmAllocsManager->waitForPeerAllocationsCompletion(ptr);
     }
     std::unique_lock<std::mutex> lock(this->mtx);
-    if (svmData->device ? svmData->device->shouldLimitAllocationsReuse() : memoryManager->shouldLimitAllocationsReuse()) {
+    if (this->shouldLimitAllocationsReuse(*svmData)) {
         return false;
     }
     if (svmData->isSavedForReuse) {
@@ -135,6 +149,14 @@ bool SVMAllocsManager::SvmAllocationCache::insert(size_t size, void *ptr, SvmAll
     }
 
     return isSuccess;
+}
+
+bool SVMAllocsManager::SvmAllocationCache::shouldLimitAllocationsReuse(const SvmAllocationData &svmData) const {
+    if (nullptr == svmData.device) {
+        return this->memoryManager->shouldLimitAllocationsReuse();
+    }
+    return svmData.device->shouldLimitAllocationsReuse() ||
+           (this->usesSharedUsmReuseInfo && this->memoryManager->shouldLimitAllocationsReuse());
 }
 
 bool SVMAllocsManager::SvmAllocationCache::allocUtilizationAllows(size_t requestedSize, size_t reuseCandidateSize) {
@@ -200,12 +222,17 @@ void *SVMAllocsManager::SvmAllocationCache::get(size_t size, const UnifiedMemory
             return !storageOwnerRootDeviceIndex ||
                    allocationIter->svmData->gpuAllocations.getDefaultGraphicsAllocation()->getRootDeviceIndex() == *storageOwnerRootDeviceIndex;
         };
+        auto isLockableWhenRequired = [&]() {
+            return !unifiedMemoryProperties.makeDeviceBufferLockable ||
+                   allocationIter->svmData->gpuAllocations.getDefaultGraphicsAllocation()->storageInfo.isLockable;
+        };
         if (allocationIter->svmData->device == unifiedMemoryProperties.device &&
             allocationIter->svmData->allocationFlagsProperty.allFlags == unifiedMemoryProperties.allocationFlags.allFlags &&
             allocationIter->svmData->allocationFlagsProperty.allAllocFlags == unifiedMemoryProperties.allocationFlags.allAllocFlags &&
             alignmentAllows(allocationIter->allocation, unifiedMemoryProperties.alignment) &&
             hasAllRootDeviceMappings() &&
             hasStorageOwner() &&
+            isLockableWhenRequired() &&
             false == isInUse(*allocationIter)) {
             {
                 auto &usmReuseInfo = getUsmReuseInfo(*allocationIter->svmData);
@@ -220,6 +247,7 @@ void *SVMAllocsManager::SvmAllocationCache::get(size_t size, const UnifiedMemory
                                    .isSuccess = true});
             }
             allocationIter->svmData->size = size;
+            allocationIter->svmData->ipcHandleTypeFlags = unifiedMemoryProperties.ipcHandleTypeFlags;
             allocationIter->svmData->isSavedForReuse = false;
             allocationIter->svmData->gpuAllocations.getDefaultGraphicsAllocation()->setAubWritable(true, std::numeric_limits<uint32_t>::max());
             allocationIter->svmData->gpuAllocations.getDefaultGraphicsAllocation()->setTbxWritable(true, std::numeric_limits<uint32_t>::max());
@@ -286,6 +314,17 @@ void SVMAllocsManager::SvmAllocationCache::trim(bool keepAllocationsWithPeerWork
     }
 }
 
+size_t SVMAllocsManager::SvmAllocationCache::getSavedSize(const Device &device) {
+    std::lock_guard<std::mutex> lock(this->mtx);
+    size_t savedSize = 0u;
+    for (const auto &cachedAllocationInfo : this->allocations) {
+        if (isAllocatedOnDevice(*cachedAllocationInfo.svmData, device)) {
+            savedSize += getRecyclableSize(*this->memoryManager, *cachedAllocationInfo.svmData->gpuAllocations.getDefaultGraphicsAllocation(), cachedAllocationInfo.allocationSize);
+        }
+    }
+    return savedSize;
+}
+
 void SVMAllocsManager::SvmAllocationCache::cleanup() {
     DEBUG_BREAK_IF(nullptr == this->memoryManager);
     if (auto usmReuseCleaner = this->memoryManager->peekExecutionEnvironment().unifiedMemoryReuseCleaner.get()) {
@@ -337,7 +376,8 @@ void SVMAllocsManager::SvmAllocationCache::logCacheOperation(const SvmAllocation
                                                                           isSuccessString);
 }
 
-void SVMAllocsManager::SvmAllocationCache::trimOldAllocs(std::chrono::high_resolution_clock::time_point trimTimePoint, bool trimAll) {
+template <typename ShouldTrimT>
+void SVMAllocsManager::SvmAllocationCache::trimOldAllocsIf(std::chrono::high_resolution_clock::time_point trimTimePoint, bool trimAll, const ShouldTrimT &shouldTrim) {
     std::unique_lock<std::mutex> lock(this->mtx);
     std::vector<SvmCacheAllocationInfo> allocationsToFree;
     auto allocCleanCandidateIndex = allocations.size();
@@ -347,6 +387,9 @@ void SVMAllocsManager::SvmAllocationCache::trimOldAllocs(std::chrono::high_resol
             continue;
         }
         DEBUG_BREAK_IF(nullptr == allocCleanCandidate.svmData);
+        if (false == shouldTrim(*allocCleanCandidate.svmData)) {
+            continue;
+        }
         {
             auto &usmReuseInfo = getUsmReuseInfo(*allocCleanCandidate.svmData);
             auto lock = usmReuseInfo.obtainAllocationsReuseLock();
@@ -375,6 +418,20 @@ void SVMAllocsManager::SvmAllocationCache::trimOldAllocs(std::chrono::high_resol
     for (auto &allocationToFree : allocationsToFree) {
         svmAllocsManager->freeSVMAllocImpl(allocationToFree.allocation, FreePolicyType::defer, allocationToFree.svmData);
     }
+}
+
+void SVMAllocsManager::SvmAllocationCache::trimOldAllocs(std::chrono::high_resolution_clock::time_point trimTimePoint, bool trimAll) {
+    this->trimOldAllocsIf(trimTimePoint, trimAll, [](const SvmAllocationData &) { return true; });
+}
+
+void SVMAllocsManager::SvmAllocationCache::trimAllocsOfRootDevice(uint32_t rootDeviceIndex) {
+    this->trimOldAllocsIf(std::chrono::high_resolution_clock::now(), true, [rootDeviceIndex](const SvmAllocationData &svmData) {
+        return svmData.device->getRootDeviceIndex() == rootDeviceIndex;
+    });
+}
+
+void SVMAllocsManager::SvmAllocationCache::trimOldAllocsUnderMemoryPressure(std::chrono::high_resolution_clock::time_point trimTimePoint) {
+    this->trimOldAllocsIf(trimTimePoint, true, [this](const SvmAllocationData &svmData) { return this->shouldLimitAllocationsReuse(svmData); });
 }
 
 SvmAllocationData *SVMAllocsManager::MapBasedAllocationTracker::get(const void *ptr) {
@@ -536,17 +593,12 @@ void *SVMAllocsManager::createHostUnifiedMemoryAllocation(size_t size,
     unifiedMemoryProperties.flags.ipcSupportedAllocationByDefault = memoryProperties.allocationFlags.flags.ipcSupportedAllocationByDefault;
     unifiedMemoryProperties.flags.isUSMHostAllocation = true;
     unifiedMemoryProperties.flags.isHostInaccessibleAllocation = false;
+    unifiedMemoryProperties.flags.readOnly = memoryProperties.allocationFlags.flags.readOnly;
     unifiedMemoryProperties.cacheRegion = MemoryPropertiesHelper::getCacheRegion(memoryProperties.allocationFlags);
 
     if (this->usmHostAllocationsCache) {
         void *allocationFromCache = this->usmHostAllocationsCache->get(size, memoryProperties, numaRootDeviceIndex);
         if (allocationFromCache) {
-            if (memoryProperties.ipcHandleTypeFlags & NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible) {
-                auto svmData = getSVMAlloc(allocationFromCache);
-                if (svmData) {
-                    svmData->ipcHandleTypeFlags |= NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible;
-                }
-            }
             return allocationFromCache;
         }
     }
@@ -594,8 +646,13 @@ void *SVMAllocsManager::createUnifiedMemoryAllocation(size_t size,
 
     bool preferCompressed = true;
     if (compressionEnabled && memoryProperties.device && !memoryProperties.allocationFlags.flags.compressedHint) {
-        if (not memoryProperties.device->getExecutionEnvironment()->isResourceDecompressionEnabled() &&
-            memoryProperties.device->hasAnyPeerAccess().value_or(false)) {
+        const auto executionEnvironment = memoryProperties.device->getExecutionEnvironment();
+        const auto peerAccess = memoryProperties.device->hasAnyPeerAccess();
+        // Devices hidden by the affinity mask may belong to other processes that import this allocation through IPC.
+        const bool peerAccessPossible = peerAccess.value_or(false) ||
+                                        (peerAccess.has_value() && executionEnvironment->isResourceDecompressionSupportQueried() &&
+                                         executionEnvironment->areRootDevicesHiddenByAffinityMask());
+        if (not executionEnvironment->isResourceDecompressionEnabled() && peerAccessPossible) {
             preferCompressed = false;
         }
     }
@@ -616,11 +673,13 @@ void *SVMAllocsManager::createUnifiedMemoryAllocation(size_t size,
     unifiedMemoryProperties.cacheRegion = MemoryPropertiesHelper::getCacheRegion(memoryProperties.allocationFlags);
     unifiedMemoryProperties.flags.uncacheable = memoryProperties.allocationFlags.flags.locallyUncachedResource;
     unifiedMemoryProperties.flags.preferCompressed = compressionEnabled || memoryProperties.allocationFlags.flags.compressedHint;
+    unifiedMemoryProperties.flags.preferCompressed &= CompressionSelector::isUsmCompressionAllowed();
     unifiedMemoryProperties.flags.preferCompressed &= memoryManager->isCompressionSupportedForShareable(memoryProperties.allocationFlags.flags.shareable);
     unifiedMemoryProperties.flags.preferCompressed &= preferCompressed;
     unifiedMemoryProperties.flags.resource48Bit = memoryProperties.allocationFlags.flags.resource48Bit;
     unifiedMemoryProperties.flags.readOnly = memoryProperties.allocationFlags.flags.readOnly;
     unifiedMemoryProperties.ipcHandleTypeFlags = memoryProperties.ipcHandleTypeFlags;
+    unifiedMemoryProperties.makeDeviceBufferLockable = memoryProperties.makeDeviceBufferLockable;
 
     if (memoryProperties.memoryType == InternalMemoryType::deviceUnifiedMemory) {
         unifiedMemoryProperties.flags.isHostInaccessibleAllocation = true;
@@ -628,13 +687,10 @@ void *SVMAllocsManager::createUnifiedMemoryAllocation(size_t size,
             false == memoryProperties.isInternalAllocation) {
             void *allocationFromCache = this->usmDeviceAllocationsCache->get(size, memoryProperties);
             if (allocationFromCache) {
-                if (memoryProperties.ipcHandleTypeFlags & NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible) {
-                    auto svmData = getSVMAlloc(allocationFromCache);
-                    if (svmData) {
-                        svmData->ipcHandleTypeFlags |= NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible;
-                    }
-                }
                 return allocationFromCache;
+            }
+            if (memoryProperties.device->shouldLimitAllocationsReuse(alignedSize)) {
+                this->usmDeviceAllocationsCache->trimAllocsOfRootDevice(rootDeviceIndex);
             }
         }
     } else if (memoryProperties.memoryType == InternalMemoryType::hostUnifiedMemory) {
@@ -1002,8 +1058,8 @@ void SVMAllocsManager::applyIndirectAccessTaskCountFloor(SvmAllocationData *allo
 }
 
 void SVMAllocsManager::freeSVMAllocImpl(void *ptr, FreePolicyType policy, SvmAllocationData *svmData) {
-    auto allowNonBlockingFree = policy == FreePolicyType::none;
-    this->prepareIndirectAllocationForDestruction(svmData, allowNonBlockingFree);
+    auto isOwnTaskCountFinal = policy == FreePolicyType::none || svmData->isSavedForReuse;
+    this->prepareIndirectAllocationForDestruction(svmData, isOwnTaskCountFinal);
 
     if (policy == FreePolicyType::blocking) {
         this->waitForEnginesCompletion(svmData);
@@ -1129,6 +1185,24 @@ void SVMAllocsManager::trimUSMDeviceAllocCache() {
     this->usmDeviceAllocationsCache->trim();
 }
 
+void SVMAllocsManager::trimUSMDeviceAllocCacheOfRootDevice(uint32_t rootDeviceIndex) {
+    if (this->usmDeviceAllocationsCache) {
+        this->usmDeviceAllocationsCache->trimAllocsOfRootDevice(rootDeviceIndex);
+    }
+}
+
+size_t SVMAllocsManager::getRecycledDeviceMemorySize(const Device &device) {
+    size_t recycledSize = this->usmDeviceAllocationsCache ? this->usmDeviceAllocationsCache->getSavedSize(device) : 0u;
+    ContainerReadLockType lock(mtx);
+    for (const auto &[_, svmData] : svmDeferFreeAllocs.allocations) {
+        if (svmData.memoryType == InternalMemoryType::deviceUnifiedMemory && !svmData.isImportedAllocation && isAllocatedOnDevice(svmData, device)) {
+            const auto &graphicsAllocation = *svmData.gpuAllocations.getDefaultGraphicsAllocation();
+            recycledSize += getRecyclableSize(*this->memoryManager, graphicsAllocation, graphicsAllocation.getUnderlyingBufferSize());
+        }
+    }
+    return recycledSize;
+}
+
 void SVMAllocsManager::trimUSMHostAllocCache() {
     this->usmHostAllocationsCache->trim();
 }
@@ -1218,9 +1292,7 @@ void *SVMAllocsManager::createUnifiedAllocationWithDeviceStorage(size_t size, co
     gpuProperties.alignment = alignment;
     auto compressionSupported = false;
     if (unifiedMemoryProperties.device) {
-        auto &gfxCoreHelper = unifiedMemoryProperties.device->getGfxCoreHelper();
-        auto &hwInfo = unifiedMemoryProperties.device->getHardwareInfo();
-        compressionSupported = gfxCoreHelper.usmCompressionSupported(hwInfo);
+        compressionSupported = isUsmCompressionSupported(*unifiedMemoryProperties.device);
         compressionSupported &= memoryManager->isCompressionSupportedForShareable(unifiedMemoryProperties.allocationFlags.flags.shareable);
     }
     gpuProperties.flags.preferCompressed = compressionSupported;
@@ -1299,16 +1371,11 @@ void SVMAllocsManager::initUsmSharedAllocationsCache(Device &device) {
 }
 
 void SVMAllocsManager::initUsmAllocationsCaches(Device &device) {
-    this->initUsmAllocationsCaches(device, true);
-}
-
-void SVMAllocsManager::initUsmAllocationsCaches(Device &device, bool enabledByDefault) {
     const auto &hwInfo = device.getHardwareInfo();
     const bool debuggerEnabled = nullptr != device.getDebugger();
     const bool isHwModeSelected = NEO::DeviceFactory::isHwModeSelected();
     const bool requireUpdatingAllocsForIndirectAccess = debugManager.flags.SetCommandStreamReceiver.get() > 0;
-    bool usmDeviceAllocationsCacheEnabled = enabledByDefault &&
-                                            NEO::ApiSpecificConfig::isDeviceAllocationCacheEnabled() &&
+    bool usmDeviceAllocationsCacheEnabled = NEO::ApiSpecificConfig::isDeviceAllocationCacheEnabled() &&
                                             device.getProductHelper().isDeviceUsmAllocationReuseSupported() &&
                                             !debuggerEnabled &&
                                             isHwModeSelected;
@@ -1321,8 +1388,7 @@ void SVMAllocsManager::initUsmAllocationsCaches(Device &device, bool enabledByDe
         this->usmDeviceAllocationsCache->requireUpdatingAllocsForIndirectAccess = requireUpdatingAllocsForIndirectAccess;
     }
 
-    bool usmHostAllocationsCacheEnabled = enabledByDefault &&
-                                          NEO::ApiSpecificConfig::isHostAllocationCacheEnabled() &&
+    bool usmHostAllocationsCacheEnabled = NEO::ApiSpecificConfig::isHostAllocationCacheEnabled() &&
                                           device.getProductHelper().isHostUsmAllocationReuseSupported() &&
                                           !debuggerEnabled &&
                                           isHwModeSelected;
@@ -1335,8 +1401,7 @@ void SVMAllocsManager::initUsmAllocationsCaches(Device &device, bool enabledByDe
         this->usmHostAllocationsCache->requireUpdatingAllocsForIndirectAccess = requireUpdatingAllocsForIndirectAccess;
     }
 
-    bool usmSharedAllocationsCacheEnabled = enabledByDefault &&
-                                            hwInfo.caps.sharedUsmAllocationReuseSupported &&
+    bool usmSharedAllocationsCacheEnabled = hwInfo.caps.sharedUsmAllocationReuseSupported &&
                                             !debuggerEnabled &&
                                             isHwModeSelected;
     if (debugManager.flags.ExperimentalEnableSharedAllocationCache.get() != -1) {
@@ -1401,7 +1466,7 @@ void SVMAllocsManager::makeIndirectAllocationsResident(CommandStreamReceiver &co
     }
 }
 
-void SVMAllocsManager::prepareIndirectAllocationForDestruction(SvmAllocationData *allocationData, bool isNonBlockingFree) {
+void SVMAllocsManager::prepareIndirectAllocationForDestruction(SvmAllocationData *allocationData, bool isOwnTaskCountFinal) {
     ContainerReadWriteLockType lock(mtx);
     if (this->indirectAllocationsResidency.size() > 0u) {
         for (auto &internalAllocationsHandling : this->indirectAllocationsResidency) {
@@ -1411,10 +1476,9 @@ void SVMAllocsManager::prepareIndirectAllocationForDestruction(SvmAllocationData
                 continue;
             }
 
-            // If this is non blocking free, we will wait for latest known usage of this allocation.
-            // However, if this is blocking free, we must select "safest" task count to wait for.
+            // Own task count bounds every legal use after a non-blocking free (application guarantee) or a cache insert (task count floor).
             TaskCountType desiredTaskCount = std::max(internalAllocationsHandling.second.latestSentTaskCount, gpuAllocation->getTaskCount(commandStreamReceiver->getOsContext().getContextId()));
-            if (isNonBlockingFree) {
+            if (isOwnTaskCountFinal) {
                 desiredTaskCount = gpuAllocation->getTaskCount(commandStreamReceiver->getOsContext().getContextId());
             }
             if (gpuAllocation->isAlwaysResident(commandStreamReceiver->getOsContext().getContextId())) {
@@ -1456,9 +1520,7 @@ AllocationType SVMAllocsManager::getGraphicsAllocationTypeAndCompressionPreferen
             allocationType = AllocationType::writeCombined;
         } else {
             UNRECOVERABLE_IF(nullptr == unifiedMemoryProperties.device);
-            auto &gfxCoreHelper = unifiedMemoryProperties.device->getGfxCoreHelper();
-            auto &hwInfo = unifiedMemoryProperties.device->getHardwareInfo();
-            if (gfxCoreHelper.usmCompressionSupported(hwInfo) && !unifiedMemoryProperties.allocationFlags.allocFlags.rtAllocation &&
+            if (isUsmCompressionSupported(*unifiedMemoryProperties.device) && !unifiedMemoryProperties.allocationFlags.allocFlags.rtAllocation &&
                 !unifiedMemoryProperties.allocationFlags.flags.uncompressedHint) {
                 compressionEnabled = true;
             }

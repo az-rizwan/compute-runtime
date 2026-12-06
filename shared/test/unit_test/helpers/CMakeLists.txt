@@ -38,6 +38,7 @@ target_sources(neo_shared_tests PRIVATE
                ${CMAKE_CURRENT_SOURCE_DIR}/heap_assigner_shared_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/hw_aot_config_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/hw_info_tests.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/image_helper_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_default_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/gpu_page_fault_helper_tests.cpp
@@ -52,13 +53,17 @@ target_sources(neo_shared_tests PRIVATE
                ${CMAKE_CURRENT_SOURCE_DIR}/product_config_helper_tests.h
                ${CMAKE_CURRENT_SOURCE_DIR}/ptr_math_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/ray_tracing_helper_tests.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/read_debug_settings_from_config_fixture.h
                ${CMAKE_CURRENT_SOURCE_DIR}/required_libs_helpers_tests.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/simd_helper_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/state_base_address_tests.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/stream_capture_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/string_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/string_to_hash_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/test_debug_variables.inl
                ${CMAKE_CURRENT_SOURCE_DIR}/timestamp_packet_tests.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/topology_tests.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/ult_main_helpers_tests.cpp
 )
 
 if(MSVC OR COMPILER_SUPPORTS_SSE42)
@@ -83,7 +88,6 @@ endif()
 if(TESTS_PVC_AND_LATER)
   target_sources(neo_shared_tests PRIVATE
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_blit_commands_helper_pvc_and_later.cpp
-                 ${CMAKE_CURRENT_SOURCE_DIR}/simd_helper_tests_pvc_and_later.inl
                  ${CMAKE_CURRENT_SOURCE_DIR}/gfx_core_helper_tests_pvc_and_later.cpp
   )
 endif()

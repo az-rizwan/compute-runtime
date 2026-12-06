@@ -5,6 +5,9 @@
  *
  */
 
+// GENERATED FILE - do not edit.
+// Generator 0.8.2+gdf9fab3d7, BXML r78859.
+
 #pragma pack(1)
 
 typedef struct tagMEM_COPY {
@@ -202,22 +205,72 @@ typedef struct tagMEM_COPY {
 STATIC_ASSERT(40 == sizeof(MEM_COPY));
 
 typedef struct tagMI_MATH {
-    union _DW0 {
-        struct _BitField {
+    union tagTheStructure {
+        struct tagCommon {
+            // DWORD 0
             uint32_t DwordLength : BITFIELD_RANGE(0, 7);
-            uint32_t MemoryObjectControlState : BITFIELD_RANGE(8, 14);
-            uint32_t Reserved : BITFIELD_RANGE(15, 22);
-            uint32_t InstructionOpcode : BITFIELD_RANGE(23, 28);
-            uint32_t InstructionType : BITFIELD_RANGE(29, 31);
-        } BitField;
-        uint32_t Value;
-    } DW0;
+            uint32_t EncryptedData : BITFIELD_RANGE(8, 8);
+            uint32_t IndexToMocsTables : BITFIELD_RANGE(9, 14);
+            uint32_t PredicationEnable : BITFIELD_RANGE(15, 15);
+            uint32_t Reserved_16 : BITFIELD_RANGE(16, 22);
+            uint32_t MiCommandOpcode : BITFIELD_RANGE(23, 28);
+            uint32_t CommandType : BITFIELD_RANGE(29, 31);
+        } Common;
+        uint32_t RawData[1];
+    } TheStructure;
     typedef enum tagMI_COMMAND_OPCODE {
-        MI_COMMAND_OPCODE_MI_MATH = 0x1A,
+        MI_COMMAND_OPCODE_MI_MATH = 0x1a,
     } MI_COMMAND_OPCODE;
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_MI_COMMAND = 0x0,
     } COMMAND_TYPE;
+    inline void init() {
+        memset(&TheStructure, 0, sizeof(TheStructure));
+        TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_MATH;
+    }
+    static tagMI_MATH sInit() {
+        MI_MATH state;
+        state.init();
+        return state;
+    }
+    inline uint32_t &getRawData(const uint32_t index) {
+        UNRECOVERABLE_IF(index >= 1);
+        return TheStructure.RawData[index];
+    }
+    inline void setDwordLength(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0xffu);
+        TheStructure.Common.DwordLength = value;
+    }
+    inline uint32_t getDwordLength() const {
+        return TheStructure.Common.DwordLength;
+    }
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.IndexToMocsTables = value >> 1;
+        TheStructure.Common.EncryptedData = value & 1;
+    }
+    inline uint32_t getMemoryObjectControlState() const {
+        return (TheStructure.Common.IndexToMocsTables << 1) | TheStructure.Common.EncryptedData;
+    }
+    inline void setPredicationEnable(const bool value) {
+        TheStructure.Common.PredicationEnable = value;
+    }
+    inline bool getPredicationEnable() const {
+        return TheStructure.Common.PredicationEnable;
+    }
+    inline void setMiCommandOpcode(const MI_COMMAND_OPCODE value) {
+        TheStructure.Common.MiCommandOpcode = value;
+    }
+    inline MI_COMMAND_OPCODE getMiCommandOpcode() const {
+        return static_cast<MI_COMMAND_OPCODE>(TheStructure.Common.MiCommandOpcode);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
 } MI_MATH;
 
 typedef struct tagMI_MATH_ALU_INST_INLINE {
@@ -239,9 +292,9 @@ typedef struct tagPIPE_CONTROL {
             uint32_t PredicateEnable : BITFIELD_RANGE(8, 8);
             uint32_t DataportFlush : BITFIELD_RANGE(9, 9);
             uint32_t L3ReadOnlyCacheInvalidationEnable : BITFIELD_RANGE(10, 10);
-            uint32_t UntypedDataPortCacheFlush : BITFIELD_RANGE(11, 11);
+            uint32_t UnTypedDataPortCacheFlush : BITFIELD_RANGE(11, 11);
             uint32_t QueueDrainMode : BITFIELD_RANGE(12, 12);
-            uint32_t CompressionControlSurface_CcsFlush : BITFIELD_RANGE(13, 13);
+            uint32_t CompressionControlSurfaceCcsFlush : BITFIELD_RANGE(13, 13);
             uint32_t WorkloadPartitionIdOffsetEnable : BITFIELD_RANGE(14, 14);
             uint32_t DisableGoSyncWithWalkerPostSync : BITFIELD_RANGE(15, 15);
             uint32_t _3DCommandSubOpcode : BITFIELD_RANGE(16, 23);
@@ -254,7 +307,7 @@ typedef struct tagPIPE_CONTROL {
             uint32_t StateCacheInvalidationEnable : BITFIELD_RANGE(2, 2);
             uint32_t ConstantCacheInvalidationEnable : BITFIELD_RANGE(3, 3);
             uint32_t VfCacheInvalidationEnable : BITFIELD_RANGE(4, 4);
-            uint32_t DcFlushEnable : BITFIELD_RANGE(5, 5); // patched: use DcFlushEnable name for consistency with other platforms
+            uint32_t DcFlushEnable : BITFIELD_RANGE(5, 5); // BSpec: Force Device Coherency; Neo keeps the DcFlushEnable name used on other platforms
             uint32_t ProtectedMemoryApplicationId : BITFIELD_RANGE(6, 6);
             uint32_t PipeControlFlushEnable : BITFIELD_RANGE(7, 7);
             uint32_t NotifyEnable : BITFIELD_RANGE(8, 8);
@@ -279,12 +332,10 @@ typedef struct tagPIPE_CONTROL {
             uint32_t CommandCacheInvalidateEnable : BITFIELD_RANGE(29, 29);
             uint32_t Reserved_62 : BITFIELD_RANGE(30, 30);
             uint32_t TbimrForceBatchClosure : BITFIELD_RANGE(31, 31);
-            // DWORD 2
-            uint32_t Reserved_64 : BITFIELD_RANGE(0, 1);
-            uint32_t Address : BITFIELD_RANGE(2, 31);
-            // DWORD 3
-            uint32_t AddressHigh;
-            // DWORD 4
+            // DWORD 2-3
+            uint64_t Reserved_64 : BITFIELD_RANGE(0, 1);
+            uint64_t Address : BITFIELD_RANGE(2, 63);
+            // DWORD 4-5
             uint64_t ImmediateData;
         } Common;
         uint32_t RawData[6];
@@ -292,6 +343,14 @@ typedef struct tagPIPE_CONTROL {
     typedef enum tagDWORD_LENGTH {
         DWORD_LENGTH_DWORD_COUNT_N = 0x4,
     } DWORD_LENGTH;
+    typedef enum tagQUEUE_DRAIN_MODE {
+        QUEUE_DRAIN_MODE_DRAIN_ALL_QUEUES = 0x0,
+        QUEUE_DRAIN_MODE_DRAIN_ONLY_CURRENT_QUEUE = 0x1,
+    } QUEUE_DRAIN_MODE;
+    typedef enum tagDISABLE_GO_SYNC_WITH_WALKER_POST_SYNC {
+        DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_ENSURE_GO_WITH_WALKER_POST_SYNC = 0x0,
+        DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_IGNORE_GO_WITH_WALKER_POST_SYNC = 0x1,
+    } DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC;
     typedef enum tag_3D_COMMAND_SUB_OPCODE {
         _3D_COMMAND_SUB_OPCODE_PIPE_CONTROL = 0x0,
     } _3D_COMMAND_SUB_OPCODE;
@@ -323,19 +382,18 @@ typedef struct tagPIPE_CONTROL {
         TBIMR_FORCE_BATCH_CLOSURE_NO_BATCH_CLOSURE = 0x0,
         TBIMR_FORCE_BATCH_CLOSURE_CLOSE_BATCH = 0x1,
     } TBIMR_FORCE_BATCH_CLOSURE;
+    typedef enum tagADDRESS {
+        ADDRESS_BIT_SHIFT = 0x2,
+        ADDRESS_ALIGN_SIZE = 0x4,
+    } ADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_DWORD_COUNT_N;
-        TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_PIPE_CONTROL;
+        TheStructure.Common.QueueDrainMode = true; // Manual generator override
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_PIPE_CONTROL;
         TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_3D;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
-        TheStructure.Common.PostSyncOperation = POST_SYNC_OPERATION_NO_WRITE;
-        TheStructure.Common.LriPostSyncOperation = LRI_POST_SYNC_OPERATION_NO_LRI_OPERATION;
-        TheStructure.Common.DestinationAddressType = DESTINATION_ADDRESS_TYPE_PPGTT;
-        TheStructure.Common.TbimrForceBatchClosure = TBIMR_FORCE_BATCH_CLOSURE_NO_BATCH_CLOSURE;
-        TheStructure.Common.CommandStreamerStallEnable = 1; // Patched
-        TheStructure.Common.QueueDrainMode = 1;             // Patched
+        TheStructure.Common.CommandStreamerStallEnable = true; // Manual generator override
     }
     static tagPIPE_CONTROL sInit() {
         PIPE_CONTROL state;
@@ -364,11 +422,11 @@ typedef struct tagPIPE_CONTROL {
     inline bool getL3ReadOnlyCacheInvalidationEnable() const {
         return TheStructure.Common.L3ReadOnlyCacheInvalidationEnable;
     }
-    inline void setUnTypedDataPortCacheFlush(const bool value) { // patched: use setUnTypedDataPortCacheFlush name for consistency with other platforms
-        TheStructure.Common.UntypedDataPortCacheFlush = value;
+    inline void setUnTypedDataPortCacheFlush(const bool value) {
+        TheStructure.Common.UnTypedDataPortCacheFlush = value;
     }
-    inline bool getUnTypedDataPortCacheFlush() const { // patched: use getUnTypedDataPortCacheFlush name for consistency with other platforms
-        return TheStructure.Common.UntypedDataPortCacheFlush;
+    inline bool getUnTypedDataPortCacheFlush() const {
+        return TheStructure.Common.UnTypedDataPortCacheFlush;
     }
     inline void setQueueDrainMode(const bool value) {
         TheStructure.Common.QueueDrainMode = value;
@@ -377,10 +435,10 @@ typedef struct tagPIPE_CONTROL {
         return TheStructure.Common.QueueDrainMode;
     }
     inline void setCompressionControlSurfaceCcsFlush(const bool value) {
-        TheStructure.Common.CompressionControlSurface_CcsFlush = value;
+        TheStructure.Common.CompressionControlSurfaceCcsFlush = value;
     }
     inline bool getCompressionControlSurfaceCcsFlush() const {
-        return TheStructure.Common.CompressionControlSurface_CcsFlush;
+        return TheStructure.Common.CompressionControlSurfaceCcsFlush;
     }
     inline void setWorkloadPartitionIdOffsetEnable(const bool value) {
         TheStructure.Common.WorkloadPartitionIdOffsetEnable = value;
@@ -388,11 +446,35 @@ typedef struct tagPIPE_CONTROL {
     inline bool getWorkloadPartitionIdOffsetEnable() const {
         return TheStructure.Common.WorkloadPartitionIdOffsetEnable;
     }
-    inline void setDisableGoSyncWithWalkerPostSync(const bool value) {
+    inline void setDisableGoSyncWithWalkerPostSync(const DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC value) {
         TheStructure.Common.DisableGoSyncWithWalkerPostSync = value;
     }
-    inline bool getDisableGoSyncWithWalkerPostSync() const {
-        return TheStructure.Common.DisableGoSyncWithWalkerPostSync;
+    inline DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC getDisableGoSyncWithWalkerPostSync() const {
+        return static_cast<DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC>(TheStructure.Common.DisableGoSyncWithWalkerPostSync);
+    }
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
     }
     inline void setDepthCacheFlushEnable(const bool value) {
         TheStructure.Common.DepthCacheFlushEnable = value;
@@ -424,11 +506,11 @@ typedef struct tagPIPE_CONTROL {
     inline bool getVfCacheInvalidationEnable() const {
         return TheStructure.Common.VfCacheInvalidationEnable;
     }
-    inline void setDcFlushEnable(const bool value) { // patched
-        TheStructure.Common.DcFlushEnable = value;   // patched
+    inline void setDcFlushEnable(const bool value) {
+        TheStructure.Common.DcFlushEnable = value;
     }
-    inline bool getDcFlushEnable() const {        // patched
-        return TheStructure.Common.DcFlushEnable; // patched
+    inline bool getDcFlushEnable() const {
+        return TheStructure.Common.DcFlushEnable;
     }
     inline void setProtectedMemoryApplicationId(const bool value) {
         TheStructure.Common.ProtectedMemoryApplicationId = value;
@@ -556,22 +638,11 @@ typedef struct tagPIPE_CONTROL {
     inline TBIMR_FORCE_BATCH_CLOSURE getTbimrForceBatchClosure() const {
         return static_cast<TBIMR_FORCE_BATCH_CLOSURE>(TheStructure.Common.TbimrForceBatchClosure);
     }
-    typedef enum tagADDRESS {
-        ADDRESS_BIT_SHIFT = 0x2,
-        ADDRESS_ALIGN_SIZE = 0x4,
-    } ADDRESS;
-    inline void setAddress(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xffffffff);
+    inline void setAddress(const uint64_t value) {
         TheStructure.Common.Address = value >> ADDRESS_BIT_SHIFT;
     }
-    inline uint32_t getAddress() const {
+    inline uint64_t getAddress() const {
         return TheStructure.Common.Address << ADDRESS_BIT_SHIFT;
-    }
-    inline void setAddressHigh(const uint32_t value) {
-        TheStructure.Common.AddressHigh = value;
-    }
-    inline uint32_t getAddressHigh() const {
-        return TheStructure.Common.AddressHigh;
     }
     inline void setImmediateData(const uint64_t value) {
         TheStructure.Common.ImmediateData = value;
@@ -596,7 +667,7 @@ typedef struct tagMI_ATOMIC {
             uint32_t MemoryType : BITFIELD_RANGE(22, 22);
             uint32_t MiCommandOpcode : BITFIELD_RANGE(23, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t WorkloadPartitionIdOffsetEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_33 : BITFIELD_RANGE(1, 1);
             uint64_t MemoryAddress : BITFIELD_RANGE(2, 63);
@@ -623,6 +694,39 @@ typedef struct tagMI_ATOMIC {
         DWORD_LENGTH_INLINE_DATA_0 = 0x1,
         DWORD_LENGTH_INLINE_DATA_1 = 0x9,
     } DWORD_LENGTH;
+    typedef enum tagATOMIC_OPCODE {
+        ATOMIC_OPCODE_ATOMIC_AND = 0x1,
+        ATOMIC_OPCODE_ATOMIC_OR = 0x2,
+        ATOMIC_OPCODE_ATOMIC_XOR = 0x3,
+        ATOMIC_OPCODE_ATOMIC_MOVE = 0x4,
+        ATOMIC_OPCODE_ATOMIC_INC = 0x5,
+        ATOMIC_OPCODE_ATOMIC_DEC = 0x6,
+        ATOMIC_OPCODE_ATOMIC_ADD = 0x7,
+        ATOMIC_OPCODE_ATOMIC_SUB = 0x8,
+        ATOMIC_OPCODE_ATOMIC_IMAX = 0xa,
+        ATOMIC_OPCODE_ATOMIC_IMIN = 0xb,
+        ATOMIC_OPCODE_ATOMIC_UMAX = 0xc,
+        ATOMIC_OPCODE_ATOMIC_UMIN = 0xd,
+        ATOMIC_OPCODE_ATOMIC_CMPWR = 0xe,
+        ATOMIC_OPCODE_ATOMIC_AND8B = 0x21,
+        ATOMIC_OPCODE_ATOMIC_OR8B = 0x22,
+        ATOMIC_OPCODE_ATOMIC_XOR8B = 0x23,
+        ATOMIC_OPCODE_ATOMIC_MOVE8B = 0x24,
+        ATOMIC_OPCODE_ATOMIC_INC8B = 0x25,
+        ATOMIC_OPCODE_ATOMIC_DEC8B = 0x26,
+        ATOMIC_OPCODE_ATOMIC_ADD8B = 0x27,
+        ATOMIC_OPCODE_ATOMIC_SUB8B = 0x28,
+        ATOMIC_OPCODE_ATOMIC_IMAX8B = 0x2a,
+        ATOMIC_OPCODE_ATOMIC_IMIN8B = 0x2b,
+        ATOMIC_OPCODE_ATOMIC_UMAX8B = 0x2c,
+        ATOMIC_OPCODE_ATOMIC_UMIN8B = 0x2d,
+        ATOMIC_OPCODE_ATOMIC_CMPWR8B = 0x2e,
+        ATOMIC_OPCODE_ATOMIC_FADD = 0x87,
+        ATOMIC_OPCODE_ATOMIC_FSUB = 0x88,
+        ATOMIC_OPCODE_ATOMIC_MAX_FLOAT32 = 0x8a,
+        ATOMIC_OPCODE_ATOMIC_MIN_FLOAT32 = 0x8b,
+        ATOMIC_OPCODE_ATOMIC_CMPWR_FLOAT32 = 0x8e,
+    } ATOMIC_OPCODE;
     typedef enum tagDATA_SIZE {
         DATA_SIZE_DWORD = 0x0,
         DATA_SIZE_QWORD = 0x1,
@@ -642,24 +746,14 @@ typedef struct tagMI_ATOMIC {
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_MI_COMMAND = 0x0,
     } COMMAND_TYPE;
-    typedef enum tagATOMIC_OPCODES { // patched
-        ATOMIC_4B_MOVE = 0x4,
-        ATOMIC_4B_INCREMENT = 0x5,
-        ATOMIC_4B_DECREMENT = 0x6,
-        ATOMIC_8B_MOVE = 0x24,
-        ATOMIC_8B_INCREMENT = 0x25,
-        ATOMIC_8B_DECREMENT = 0x26,
-        ATOMIC_8B_ADD = 0x27,
-        ATOMIC_8B_CMP_WR = 0x2E,
-    } ATOMIC_OPCODES;
+    typedef enum tagMEMORYADDRESS {
+        MEMORYADDRESS_BIT_SHIFT = 0x2,
+        MEMORYADDRESS_ALIGN_SIZE = 0x4,
+    } MEMORYADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_INLINE_DATA_0;
-        TheStructure.Common.DataSize = DATA_SIZE_DWORD;
-        TheStructure.Common.PostSyncOperation = POST_SYNC_OPERATION_NO_POST_SYNC_OPERATION;
-        TheStructure.Common.MemoryType = MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS;
         TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_ATOMIC;
-        TheStructure.Common.CommandType = COMMAND_TYPE_MI_COMMAND;
     }
     static tagMI_ATOMIC sInit() {
         MI_ATOMIC state;
@@ -677,7 +771,7 @@ typedef struct tagMI_ATOMIC {
         return static_cast<DWORD_LENGTH>(TheStructure.Common.DwordLength);
     }
     inline void setAtomicOpcode(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xff);
+        UNRECOVERABLE_IF(value > 0xffu);
         TheStructure.Common.AtomicOpcode = value;
     }
     inline uint32_t getAtomicOpcode() const {
@@ -719,18 +813,25 @@ typedef struct tagMI_ATOMIC {
     inline MEMORY_TYPE getMemoryType() const {
         return static_cast<MEMORY_TYPE>(TheStructure.Common.MemoryType);
     }
+    inline void setMiCommandOpcode(const MI_COMMAND_OPCODE value) {
+        TheStructure.Common.MiCommandOpcode = value;
+    }
+    inline MI_COMMAND_OPCODE getMiCommandOpcode() const {
+        return static_cast<MI_COMMAND_OPCODE>(TheStructure.Common.MiCommandOpcode);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setWorkloadPartitionIdOffsetEnable(const bool value) {
         TheStructure.Common.WorkloadPartitionIdOffsetEnable = value;
     }
     inline bool getWorkloadPartitionIdOffsetEnable() const {
         return TheStructure.Common.WorkloadPartitionIdOffsetEnable;
     }
-    typedef enum tagMEMORYADDRESS {
-        MEMORYADDRESS_BIT_SHIFT = 0x2,
-        MEMORYADDRESS_ALIGN_SIZE = 0x4,
-    } MEMORYADDRESS;
     inline void setMemoryAddress(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xffffffffffffffffL);
         TheStructure.Common.MemoryAddress = value >> MEMORYADDRESS_BIT_SHIFT;
     }
     inline uint64_t getMemoryAddress() const {
@@ -1029,13 +1130,13 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t SurfaceArray : BITFIELD_RANGE(28, 28);
             uint32_t SurfaceType : BITFIELD_RANGE(29, 31);
             // DWORD 1
-            uint32_t SurfaceQpitch : BITFIELD_RANGE(0, 14);
+            uint32_t SurfaceQPitch : BITFIELD_RANGE(0, 14);
             uint32_t Reserved_47 : BITFIELD_RANGE(15, 15);
             uint32_t DisableL1P5 : BITFIELD_RANGE(16, 16);
             uint32_t Reserved_49 : BITFIELD_RANGE(17, 18);
             uint32_t BaseMipLevel : BITFIELD_RANGE(19, 23);
-            uint32_t MemoryObjectControlStateEncryptedData : BITFIELD_RANGE(24, 24);
-            uint32_t MemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(25, 30);
+            uint32_t EncryptedData : BITFIELD_RANGE(24, 24);
+            uint32_t IndexToMocsTables : BITFIELD_RANGE(25, 30);
             uint32_t Reserved_63 : BITFIELD_RANGE(31, 31);
             // DWORD 2
             uint32_t Width : BITFIELD_RANGE(0, 13);
@@ -1056,25 +1157,25 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t RenderTargetAndSampleUnormRotation : BITFIELD_RANGE(29, 30);
             uint32_t Reserved_159 : BITFIELD_RANGE(31, 31);
             // DWORD 5
-            uint32_t MipCountLod : BITFIELD_RANGE(0, 3);
-            uint32_t SurfaceMinLod : BITFIELD_RANGE(4, 7);
-            uint32_t MipTailStartLod : BITFIELD_RANGE(8, 11);
+            uint32_t MipcountLod : BITFIELD_RANGE(0, 3);
+            uint32_t SurfaceMinLOD : BITFIELD_RANGE(4, 7);
+            uint32_t MipTailStartLOD : BITFIELD_RANGE(8, 11);
             uint32_t Reserved_172 : BITFIELD_RANGE(12, 13);
             uint32_t ExtendScratchSurfaceSize : BITFIELD_RANGE(14, 14);
             uint32_t Reserved_175 : BITFIELD_RANGE(15, 15);
-            uint32_t L1CacheControlCachePolicy : BITFIELD_RANGE(16, 18);
+            uint32_t L1CacheControl : BITFIELD_RANGE(16, 18);
             uint32_t Reserved_179 : BITFIELD_RANGE(19, 19);
-            uint32_t EwaDisableForCube : BITFIELD_RANGE(20, 20);
+            uint32_t EWADisableForCube : BITFIELD_RANGE(20, 20);
             uint32_t YOffset : BITFIELD_RANGE(21, 23);
             uint32_t Reserved_184 : BITFIELD_RANGE(24, 24);
             uint32_t XOffset : BITFIELD_RANGE(25, 31);
             // DWORD 6
             uint32_t AuxiliarySurfaceMode : BITFIELD_RANGE(0, 2);
             uint32_t Reserved_195 : BITFIELD_RANGE(3, 14);
-            uint32_t YuvInterpolationEnable : BITFIELD_RANGE(15, 15);
+            uint32_t YUVInterpolationEnable : BITFIELD_RANGE(15, 15);
             uint32_t Reserved_208 : BITFIELD_RANGE(16, 31);
             // DWORD 7
-            uint32_t ResourceMinLod : BITFIELD_RANGE(0, 11);
+            uint32_t ResourceMinLOD : BITFIELD_RANGE(0, 11);
             uint32_t Reserved_236 : BITFIELD_RANGE(12, 12);
             uint32_t OverrideTileBPP : BITFIELD_RANGE(13, 15);
             uint32_t ShaderChannelSelectAlpha : BITFIELD_RANGE(16, 18);
@@ -1082,10 +1183,12 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t ShaderChannelSelectGreen : BITFIELD_RANGE(22, 24);
             uint32_t ShaderChannelSelectRed : BITFIELD_RANGE(25, 27);
             uint32_t Reserved_252 : BITFIELD_RANGE(28, 31);
-            // DWORD 8
+            // DWORD 8-9
             uint64_t SurfaceBaseAddress;
             // DWORD 10
-            uint64_t Reserved_320;
+            uint32_t Reserved_320;
+            // DWORD 11
+            uint32_t Reserved_352;
             // DWORD 12
             uint32_t CompressionFormat : BITFIELD_RANGE(0, 3);
             uint32_t MipRegionDepthInLog2 : BITFIELD_RANGE(4, 7);
@@ -1093,13 +1196,13 @@ typedef struct tagRENDER_SURFACE_STATE {
             // DWORD 13
             uint32_t Reserved_416 : BITFIELD_RANGE(0, 29);
             uint32_t DisableSamplerBackingByLsc : BITFIELD_RANGE(30, 30);
-            uint32_t DisallowLowQualityFiltering : BITFIELD_RANGE(31, 31);
+            uint32_t Disallowlowqualityfiltering : BITFIELD_RANGE(31, 31);
             // DWORD 14
             uint32_t Reserved_448;
             // DWORD 15
             uint32_t Reserved_480;
         } Common;
-        struct tag_SurfaceFormatIsPlanar {
+        struct tagAuxiliarySurfaceModeIsnotAUXAPPEND {
             // DWORD 0
             uint32_t Reserved_0;
             // DWORD 1
@@ -1113,22 +1216,21 @@ typedef struct tagRENDER_SURFACE_STATE {
             // DWORD 5
             uint32_t Reserved_160;
             // DWORD 6
-            uint32_t YOffsetForUOrUvPlane : BITFIELD_RANGE(0, 13);
-            uint32_t Reserved_206 : BITFIELD_RANGE(14, 15);
-            uint32_t XOffsetForUOrUvPlane : BITFIELD_RANGE(16, 29);
-            uint32_t HalfPitchForChroma : BITFIELD_RANGE(30, 30);
-            uint32_t SeparateUvPlaneEnable : BITFIELD_RANGE(31, 31);
+            uint32_t Reserved_192;
             // DWORD 7
             uint32_t Reserved_224;
             // DWORD 8
-            uint64_t Reserved_256;
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
             // DWORD 10
-            uint64_t Reserved_320 : BITFIELD_RANGE(0, 31);
+            uint32_t MipRegionWidthInLog2 : BITFIELD_RANGE(0, 3);
+            uint32_t MipRegionHeightInLog2 : BITFIELD_RANGE(4, 7);
+            uint32_t Reserved_328 : BITFIELD_RANGE(8, 10);
+            uint32_t ProceduralTexture : BITFIELD_RANGE(11, 11);
+            uint32_t Reserved_332 : BITFIELD_RANGE(12, 31);
             // DWORD 11
-            uint64_t YOffsetForVPlane : BITFIELD_RANGE(32, 45);
-            uint64_t Reserved_366 : BITFIELD_RANGE(46, 47);
-            uint64_t XOffsetForVPlane : BITFIELD_RANGE(48, 61);
-            uint64_t Reserved_382 : BITFIELD_RANGE(62, 63);
+            uint32_t Reserved_352;
             // DWORD 12
             uint32_t Reserved_384;
             // DWORD 13
@@ -1137,8 +1239,114 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t Reserved_448;
             // DWORD 15
             uint32_t Reserved_480;
-        } _SurfaceFormatIsPlanar;
-        struct tag_SurfaceFormatIsnotPlanar {
+        } AuxiliarySurfaceModeIsnotAUXAPPEND;
+        struct tagPropertyAuxiliarySurfaceModeIsAUXAPPEND {
+            // DWORD 0
+            uint32_t Reserved_0;
+            // DWORD 1
+            uint32_t Reserved_32;
+            // DWORD 2
+            uint32_t Reserved_64;
+            // DWORD 3
+            uint32_t Reserved_96;
+            // DWORD 4
+            uint32_t Reserved_128;
+            // DWORD 5
+            uint32_t Reserved_160;
+            // DWORD 6
+            uint32_t Reserved_192;
+            // DWORD 7
+            uint32_t Reserved_224;
+            // DWORD 8
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
+            // DWORD 10-11
+            uint64_t Reserved_320 : BITFIELD_RANGE(0, 1);
+            uint64_t AppendCounterAddress : BITFIELD_RANGE(2, 63);
+            // DWORD 12
+            uint32_t Reserved_384;
+            // DWORD 13
+            uint32_t Reserved_416;
+            // DWORD 14
+            uint32_t Reserved_448;
+            // DWORD 15
+            uint32_t Reserved_480;
+        } PropertyAuxiliarySurfaceModeIsAUXAPPEND;
+        struct tagPropertyAuxiliarySurfaceModeIsnotAUXNONEAndPropertyAuxiliarySurfaceModeIsnotAUXAPPEND {
+            // DWORD 0
+            uint32_t Reserved_0;
+            // DWORD 1
+            uint32_t Reserved_32;
+            // DWORD 2
+            uint32_t Reserved_64;
+            // DWORD 3
+            uint32_t Reserved_96;
+            // DWORD 4
+            uint32_t Reserved_128;
+            // DWORD 5
+            uint32_t Reserved_160;
+            // DWORD 6
+            uint32_t Reserved_192;
+            // DWORD 7
+            uint32_t Reserved_224;
+            // DWORD 8
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
+            // DWORD 10-11
+            uint64_t Reserved_320 : BITFIELD_RANGE(0, 11);
+            uint64_t AuxiliarySurfaceBaseAddress : BITFIELD_RANGE(12, 63);
+            // DWORD 12
+            uint32_t Reserved_384;
+            // DWORD 13
+            uint32_t Reserved_416;
+            // DWORD 14
+            uint32_t Reserved_448;
+            // DWORD 15
+            uint32_t Reserved_480;
+        } PropertyAuxiliarySurfaceModeIsnotAUXNONEAndPropertyAuxiliarySurfaceModeIsnotAUXAPPEND;
+        struct tagSurfaceFormatIsPLANAR {
+            // DWORD 0
+            uint32_t Reserved_0;
+            // DWORD 1
+            uint32_t Reserved_32;
+            // DWORD 2
+            uint32_t Reserved_64;
+            // DWORD 3
+            uint32_t Reserved_96;
+            // DWORD 4
+            uint32_t Reserved_128;
+            // DWORD 5
+            uint32_t Reserved_160;
+            // DWORD 6
+            uint32_t YOffsetforUorUVPlane : BITFIELD_RANGE(0, 13);
+            uint32_t Reserved_206 : BITFIELD_RANGE(14, 15);
+            uint32_t XOffsetforUorUVPlane : BITFIELD_RANGE(16, 29);
+            uint32_t Reserved_222 : BITFIELD_RANGE(30, 31);
+            // DWORD 7
+            uint32_t Reserved_224;
+            // DWORD 8
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
+            // DWORD 10
+            uint32_t Reserved_320;
+            // DWORD 11
+            uint32_t YOffsetforVPlane : BITFIELD_RANGE(0, 13);
+            uint32_t Reserved_366 : BITFIELD_RANGE(14, 15);
+            uint32_t XOffsetforVPlane : BITFIELD_RANGE(16, 29);
+            uint32_t Reserved_382 : BITFIELD_RANGE(30, 31);
+            // DWORD 12
+            uint32_t Reserved_384;
+            // DWORD 13
+            uint32_t Reserved_416;
+            // DWORD 14
+            uint32_t Reserved_448;
+            // DWORD 15
+            uint32_t Reserved_480;
+        } SurfaceFormatIsPLANAR;
+        struct tagSurfaceFormatIsnotPLANAR {
             // DWORD 0
             uint32_t Reserved_0;
             // DWORD 1
@@ -1155,14 +1363,18 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t Reserved_192 : BITFIELD_RANGE(0, 2);
             uint32_t AuxiliarySurfacePitch : BITFIELD_RANGE(3, 12);
             uint32_t Reserved_205 : BITFIELD_RANGE(13, 15);
-            uint32_t AuxiliarySurfaceQpitch : BITFIELD_RANGE(16, 30);
+            uint32_t AuxiliarySurfaceQPitch : BITFIELD_RANGE(16, 30);
             uint32_t Reserved_223 : BITFIELD_RANGE(31, 31);
             // DWORD 7
             uint32_t Reserved_224;
             // DWORD 8
-            uint64_t Reserved_256;
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
             // DWORD 10
-            uint64_t Reserved_320;
+            uint32_t Reserved_320;
+            // DWORD 11
+            uint32_t Reserved_352;
             // DWORD 12
             uint32_t Reserved_384;
             // DWORD 13
@@ -1171,101 +1383,7 @@ typedef struct tagRENDER_SURFACE_STATE {
             uint32_t Reserved_448;
             // DWORD 15
             uint32_t Reserved_480;
-        } _SurfaceFormatIsnotPlanar;
-        struct tag_PropertyauxiliarySurfaceModeIsnotAux_NoneAnd_PropertyauxiliarySurfaceModeIsnotAux_Append {
-            // DWORD 0
-            uint32_t Reserved_0;
-            // DWORD 1
-            uint32_t Reserved_32;
-            // DWORD 2
-            uint32_t Reserved_64;
-            // DWORD 3
-            uint32_t Reserved_96;
-            // DWORD 4
-            uint32_t Reserved_128;
-            // DWORD 5
-            uint32_t Reserved_160;
-            // DWORD 6
-            uint32_t Reserved_192;
-            // DWORD 7
-            uint32_t Reserved_224;
-            // DWORD 8
-            uint64_t Reserved_256;
-            // DWORD 10
-            uint64_t Reserved_320 : BITFIELD_RANGE(0, 11);
-            uint64_t AuxiliarySurfaceBaseAddress : BITFIELD_RANGE(12, 63);
-            // DWORD 12
-            uint32_t Reserved_384;
-            // DWORD 13
-            uint32_t Reserved_416;
-            // DWORD 14
-            uint32_t Reserved_448;
-            // DWORD 15
-            uint32_t Reserved_480;
-        } _PropertyauxiliarySurfaceModeIsnotAux_NoneAnd_PropertyauxiliarySurfaceModeIsnotAux_Append;
-        struct tagPropertyauxiliarySurfaceModeIsAux_Append {
-            // DWORD 0
-            uint32_t Reserved_0;
-            // DWORD 1
-            uint32_t Reserved_32;
-            // DWORD 2
-            uint32_t Reserved_64;
-            // DWORD 3
-            uint32_t Reserved_96;
-            // DWORD 4
-            uint32_t Reserved_128;
-            // DWORD 5
-            uint32_t Reserved_160;
-            // DWORD 6
-            uint32_t Reserved_192;
-            // DWORD 7
-            uint32_t Reserved_224;
-            // DWORD 8
-            uint64_t Reserved_256 : BITFIELD_RANGE(0, 1);
-            uint64_t AppendCounterAddress : BITFIELD_RANGE(2, 63);
-            // DWORD 12
-            uint32_t Reserved_384;
-            // DWORD 13
-            uint32_t Reserved_416;
-            // DWORD 14
-            uint32_t Reserved_448;
-            // DWORD 15
-            uint32_t Reserved_480;
-        } PropertyauxiliarySurfaceModeIsAux_Append;
-        struct tagAuxiliarySurfaceModeIsnotAux_Append {
-            // DWORD 0
-            uint32_t Reserved_0;
-            // DWORD 1
-            uint32_t Reserved_32;
-            // DWORD 2
-            uint32_t Reserved_64;
-            // DWORD 3
-            uint32_t Reserved_96;
-            // DWORD 4
-            uint32_t Reserved_128;
-            // DWORD 5
-            uint32_t Reserved_160;
-            // DWORD 6
-            uint32_t Reserved_192;
-            // DWORD 7
-            uint32_t Reserved_224;
-            // DWORD 8
-            uint64_t Reserved_256;
-            // DWORD 10
-            uint64_t MipRegionWidthInLog2 : BITFIELD_RANGE(0, 3);
-            uint64_t MipRegionHeightInLog2 : BITFIELD_RANGE(4, 7);
-            uint64_t Reserved_328 : BITFIELD_RANGE(8, 10);
-            uint64_t ProceduralTexture : BITFIELD_RANGE(11, 11);
-            uint64_t Reserved_332 : BITFIELD_RANGE(12, 63);
-            // DWORD 12
-            uint32_t Reserved_384;
-            // DWORD 13
-            uint32_t Reserved_416;
-            // DWORD 14
-            uint32_t Reserved_448;
-            // DWORD 15
-            uint32_t Reserved_480;
-        } AuxiliarySurfaceModeIsnotAux_Append;
+        } SurfaceFormatIsnotPLANAR;
         uint32_t RawData[16];
     } TheStructure;
     typedef enum tagMEDIA_BOUNDARY_PIXEL_MODE {
@@ -1288,7 +1406,7 @@ typedef struct tagRENDER_SURFACE_STATE {
         SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_32 = 0x1,
         SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_64 = 0x2,
         SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_128 = 0x3,
-        SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_DEFAULT = SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_128,
+        SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_DEFAULT = 0x3,
     } SURFACE_HORIZONTAL_ALIGNMENT;
     typedef enum tagSURFACE_VERTICAL_ALIGNMENT {
         SURFACE_VERTICAL_ALIGNMENT_VALIGN_4 = 0x1,
@@ -1321,6 +1439,7 @@ typedef struct tagRENDER_SURFACE_STATE {
         SURFACE_FORMAT_PLANAR_Y32_UNORM = 0x19,
         SURFACE_FORMAT_R32G32B32A32_SFIXED = 0x20,
         SURFACE_FORMAT_R64G64_PASSTHRU = 0x21,
+        SURFACE_FORMAT_R32G32B32X32_FLOAT_LD = 0x22,
         SURFACE_FORMAT_R32G32B32_FLOAT = 0x40,
         SURFACE_FORMAT_R32G32B32_SINT = 0x41,
         SURFACE_FORMAT_R32G32B32_UINT = 0x42,
@@ -1498,6 +1617,7 @@ typedef struct tagRENDER_SURFACE_STATE {
         SURFACE_FORMAT_YCRCB_SWAPUV = 0x18f,
         SURFACE_FORMAT_YCRCB_SWAPY = 0x190,
         SURFACE_FORMAT_DXT1_RGB = 0x191,
+        SURFACE_FORMAT_RESERVED_192 = 0x192,
         SURFACE_FORMAT_R8G8B8_UNORM = 0x193,
         SURFACE_FORMAT_R8G8B8_SNORM = 0x194,
         SURFACE_FORMAT_R8G8B8_SSCALED = 0x195,
@@ -1558,10 +1678,10 @@ typedef struct tagRENDER_SURFACE_STATE {
         SURFACE_TYPE_SURFTYPE_SCRATCH = 0x6,
         SURFACE_TYPE_SURFTYPE_NULL = 0x7,
     } SURFACE_TYPE;
-    typedef enum tagSAMPLE_TAP_DISCARD_DISABLE {
-        SAMPLE_TAP_DISCARD_DISABLE_DISABLE = 0x0,
-        SAMPLE_TAP_DISCARD_DISABLE_ENABLE = 0x1,
-    } SAMPLE_TAP_DISCARD_DISABLE;
+    typedef enum tagSURFACEQPITCH {
+        SURFACEQPITCH_BIT_SHIFT = 0x2,
+        SURFACEQPITCH_ALIGN_SIZE = 0x4,
+    } SURFACEQPITCH;
     typedef enum tagNUMBER_OF_MULTISAMPLES {
         NUMBER_OF_MULTISAMPLES_MULTISAMPLECOUNT_1 = 0x0,
         NUMBER_OF_MULTISAMPLES_MULTISAMPLECOUNT_2 = 0x1,
@@ -1579,11 +1699,6 @@ typedef struct tagRENDER_SURFACE_STATE {
         RENDER_TARGET_AND_SAMPLE_UNORM_ROTATION_180DEG = 0x2,
         RENDER_TARGET_AND_SAMPLE_UNORM_ROTATION_270DEG = 0x3,
     } RENDER_TARGET_AND_SAMPLE_UNORM_ROTATION;
-    typedef enum tagCOHERENCY_TYPE {
-        COHERENCY_TYPE_GPU_COHERENT = 0x0, // patched from COHERENCY_TYPE_SINGLE_GPU_COHERENT
-        COHERENCY_TYPE_IA_COHERENT = 0x1,  // patched from COHERENCY_TYPE_SYSTEM_COHERENT
-        COHERENCY_TYPE_MULTI_GPU_COHERENT = 0x2,
-    } COHERENCY_TYPE;
     typedef enum tagL1_CACHE_CONTROL {
         L1_CACHE_CONTROL_WBP = 0x0,
         L1_CACHE_CONTROL_UC = 0x1,
@@ -1591,23 +1706,30 @@ typedef struct tagRENDER_SURFACE_STATE {
         L1_CACHE_CONTROL_WT = 0x3,
         L1_CACHE_CONTROL_WS = 0x4,
     } L1_CACHE_CONTROL;
+    typedef enum tagYOFFSET {
+        YOFFSET_BIT_SHIFT = 0x2,
+        YOFFSET_ALIGN_SIZE = 0x4,
+    } YOFFSET;
+    typedef enum tagXOFFSET {
+        XOFFSET_BIT_SHIFT = 0x2,
+        XOFFSET_ALIGN_SIZE = 0x4,
+    } XOFFSET;
     typedef enum tagAUXILIARY_SURFACE_MODE {
         AUXILIARY_SURFACE_MODE_AUX_NONE = 0x0,
         AUXILIARY_SURFACE_MODE_AUX_APPEND = 0x1,
         AUXILIARY_SURFACE_MODE_AUX_MCS = 0x2,
-        AUXILIARY_SURFACE_MODE_AUX_AMFS = 0x3,
     } AUXILIARY_SURFACE_MODE;
-    typedef enum tagHALF_PITCH_FOR_CHROMA {
-        HALF_PITCH_FOR_CHROMA_DISABLE = 0x0,
-        HALF_PITCH_FOR_CHROMA_ENABLE = 0x1,
-    } HALF_PITCH_FOR_CHROMA;
-    typedef enum tagOVERRIDETILEBPP {
-        OVERRIDETILEBPP_TILE64_LEGACY = 0x0,
-        OVERRIDETILEBPP_TILE64_64BPP = 0x1,
-        OVERRIDETILEBPP_TILE64_32BPP = 0x2,
-        OVERRIDETILEBPP_TILE64_16BPP = 0x3,
-        OVERRIDETILEBPP_TILE64_8BPP = 0x4,
-    } OVERRIDETILEBPP;
+    typedef enum tagAUXILIARYSURFACEQPITCH {
+        AUXILIARYSURFACEQPITCH_BIT_SHIFT = 0x2,
+        AUXILIARYSURFACEQPITCH_ALIGN_SIZE = 0x4,
+    } AUXILIARYSURFACEQPITCH;
+    typedef enum tagOVERRIDE_TILE_BPP {
+        OVERRIDE_TILE_BPP_TILE64_LEGACY = 0x0,
+        OVERRIDE_TILE_BPP_TILE64_64BPP = 0x1,
+        OVERRIDE_TILE_BPP_TILE64_32BPP = 0x2,
+        OVERRIDE_TILE_BPP_TILE64_16BPP = 0x3,
+        OVERRIDE_TILE_BPP_TILE64_8BPP = 0x4,
+    } OVERRIDE_TILE_BPP;
     typedef enum tagSHADER_CHANNEL_SELECT {
         SHADER_CHANNEL_SELECT_ZERO = 0x0,
         SHADER_CHANNEL_SELECT_ONE = 0x1,
@@ -1616,6 +1738,14 @@ typedef struct tagRENDER_SURFACE_STATE {
         SHADER_CHANNEL_SELECT_BLUE = 0x6,
         SHADER_CHANNEL_SELECT_ALPHA = 0x7,
     } SHADER_CHANNEL_SELECT;
+    typedef enum tagAPPENDCOUNTERADDRESS {
+        APPENDCOUNTERADDRESS_BIT_SHIFT = 0x2,
+        APPENDCOUNTERADDRESS_ALIGN_SIZE = 0x4,
+    } APPENDCOUNTERADDRESS;
+    typedef enum tagAUXILIARYSURFACEBASEADDRESS {
+        AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT = 0xc,
+        AUXILIARYSURFACEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } AUXILIARYSURFACEBASEADDRESS;
     typedef enum tagCOMPRESSION_FORMAT {
         COMPRESSION_FORMAT_CMF_R8 = 0x0,
         COMPRESSION_FORMAT_CMF_R8_G8 = 0x1,
@@ -1629,24 +1759,15 @@ typedef struct tagRENDER_SURFACE_STATE {
         COMPRESSION_FORMAT_CMF_R32_G32 = 0x9,
         COMPRESSION_FORMAT_CMF_R32_G32_B32_A32 = 0xa,
         COMPRESSION_FORMAT_CMF_Y16_U16_Y16_V16 = 0xb,
+        COMPRESSION_FORMAT_CMF_DISABLE_WRITE_COMPRESSION = 0xc,
+        COMPRESSION_FORMAT_CMF_USE_STATELESS_MODE = 0xd,
+        COMPRESSION_FORMAT_CMF_DISABLE_WRITE_COMPRESSION_II = 0xe,
+        COMPRESSION_FORMAT_CMF_AUTODETECT = 0xe,
         COMPRESSION_FORMAT_CMF_ML8 = 0xf,
     } COMPRESSION_FORMAT;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
-        TheStructure.Common.MediaBoundaryPixelMode = MEDIA_BOUNDARY_PIXEL_MODE_NORMAL_MODE;
-        TheStructure.Common.RenderCacheReadWriteMode = RENDER_CACHE_READ_WRITE_MODE_WRITE_ONLY_CACHE;
-        TheStructure.Common.TileMode = TILE_MODE_LINEAR;
-        TheStructure.Common.SurfaceHorizontalAlignment = SURFACE_HORIZONTAL_ALIGNMENT_HALIGN_16;
         TheStructure.Common.SurfaceVerticalAlignment = SURFACE_VERTICAL_ALIGNMENT_VALIGN_4;
-        TheStructure.Common.SurfaceType = SURFACE_TYPE_SURFTYPE_1D;
-        TheStructure.Common.NumberOfMultisamples = NUMBER_OF_MULTISAMPLES_MULTISAMPLECOUNT_1;
-        TheStructure.Common.MultisampledSurfaceStorageFormat = MULTISAMPLED_SURFACE_STORAGE_FORMAT_MSS;
-        TheStructure.Common.RenderTargetAndSampleUnormRotation = RENDER_TARGET_AND_SAMPLE_UNORM_ROTATION_0DEG;
-        TheStructure.Common.L1CacheControlCachePolicy = L1_CACHE_CONTROL_WBP;
-        TheStructure.Common.AuxiliarySurfaceMode = AUXILIARY_SURFACE_MODE_AUX_NONE;
-        TheStructure.Common.OverrideTileBPP = OVERRIDETILEBPP_TILE64_LEGACY;
-        TheStructure.Common.CompressionFormat = COMPRESSION_FORMAT_CMF_R8;
-        TheStructure._SurfaceFormatIsPlanar.HalfPitchForChroma = HALF_PITCH_FOR_CHROMA_DISABLE;
     }
     static tagRENDER_SURFACE_STATE sInit() {
         RENDER_SURFACE_STATE state;
@@ -1759,16 +1880,12 @@ typedef struct tagRENDER_SURFACE_STATE {
     inline SURFACE_TYPE getSurfaceType() const {
         return static_cast<SURFACE_TYPE>(TheStructure.Common.SurfaceType);
     }
-    typedef enum tagSURFACEQPITCH {
-        SURFACEQPITCH_BIT_SHIFT = 0x2,
-        SURFACEQPITCH_ALIGN_SIZE = 0x4,
-    } SURFACEQPITCH;
     inline void setSurfaceQPitch(const uint32_t value) {
-        UNRECOVERABLE_IF((value >> SURFACEQPITCH_BIT_SHIFT) > 0x1ffff);
-        TheStructure.Common.SurfaceQpitch = value >> SURFACEQPITCH_BIT_SHIFT;
+        UNRECOVERABLE_IF((value >> SURFACEQPITCH_BIT_SHIFT) > 0x7fffu);
+        TheStructure.Common.SurfaceQPitch = value >> SURFACEQPITCH_BIT_SHIFT;
     }
     inline uint32_t getSurfaceQPitch() const {
-        return TheStructure.Common.SurfaceQpitch << SURFACEQPITCH_BIT_SHIFT;
+        return TheStructure.Common.SurfaceQPitch << SURFACEQPITCH_BIT_SHIFT;
     }
     inline void setDisableL1P5(const bool value) {
         TheStructure.Common.DisableL1P5 = value;
@@ -1777,35 +1894,30 @@ typedef struct tagRENDER_SURFACE_STATE {
         return TheStructure.Common.DisableL1P5;
     }
     inline void setBaseMipLevel(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x1f);
+        UNRECOVERABLE_IF(value > 0x1fu);
         TheStructure.Common.BaseMipLevel = value;
     }
     inline uint32_t getBaseMipLevel() const {
         return TheStructure.Common.BaseMipLevel;
     }
-    inline void setMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.MemoryObjectControlStateEncryptedData = value;
-    }
-    inline bool getMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.MemoryObjectControlStateEncryptedData;
-    }
+    // Manual generator override: MOCS includes the encryption bit.
     inline void setMemoryObjectControlState(const uint32_t value) {
-        TheStructure.Common.MemoryObjectControlStateEncryptedData = value;
-        TheStructure.Common.MemoryObjectControlStateIndexToMocsTables = (value >> 1);
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.IndexToMocsTables = value >> 1;
+        TheStructure.Common.EncryptedData = value & 1;
     }
     inline uint32_t getMemoryObjectControlState() const {
-        uint32_t mocs = TheStructure.Common.MemoryObjectControlStateEncryptedData;
-        mocs |= (TheStructure.Common.MemoryObjectControlStateIndexToMocsTables << 1);
-        return (mocs);
+        return (TheStructure.Common.IndexToMocsTables << 1) | TheStructure.Common.EncryptedData;
     }
     inline void setWidth(const uint32_t value) {
+        UNRECOVERABLE_IF(value < 1 || value > 0x4000u);
         TheStructure.Common.Width = value - 1;
     }
     inline uint32_t getWidth() const {
         return TheStructure.Common.Width + 1;
     }
     inline void setHeight(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3fff + 1);
+        UNRECOVERABLE_IF(value < 1 || value > 0x4000u);
         TheStructure.Common.Height = value - 1;
     }
     inline uint32_t getHeight() const {
@@ -1818,21 +1930,21 @@ typedef struct tagRENDER_SURFACE_STATE {
         return TheStructure.Common.DepthStencilResource;
     }
     inline void setSurfacePitch(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3ffff + 1);
+        UNRECOVERABLE_IF(value < 1 || value > 0x40000u);
         TheStructure.Common.SurfacePitch = value - 1;
     }
     inline uint32_t getSurfacePitch() const {
         return TheStructure.Common.SurfacePitch + 1;
     }
     inline void setDepth(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x7ff + 1);
+        UNRECOVERABLE_IF(value < 1 || value > 0x800u);
         TheStructure.Common.Depth = value - 1;
     }
     inline uint32_t getDepth() const {
         return TheStructure.Common.Depth + 1;
     }
     inline void setMultisamplePositionPaletteIndex(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x7);
+        UNRECOVERABLE_IF(value > 0x7u);
         TheStructure.Common.MultisamplePositionPaletteIndex = value;
     }
     inline uint32_t getMultisamplePositionPaletteIndex() const {
@@ -1851,14 +1963,14 @@ typedef struct tagRENDER_SURFACE_STATE {
         return static_cast<MULTISAMPLED_SURFACE_STORAGE_FORMAT>(TheStructure.Common.MultisampledSurfaceStorageFormat);
     }
     inline void setRenderTargetViewExtent(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x7ff + 1);
+        UNRECOVERABLE_IF(value < 1 || value > 0x800u);
         TheStructure.Common.RenderTargetViewExtent = value - 1;
     }
     inline uint32_t getRenderTargetViewExtent() const {
         return TheStructure.Common.RenderTargetViewExtent + 1;
     }
     inline void setMinimumArrayElement(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x7ff);
+        UNRECOVERABLE_IF(value > 0x7ffu);
         TheStructure.Common.MinimumArrayElement = value;
     }
     inline uint32_t getMinimumArrayElement() const {
@@ -1871,25 +1983,25 @@ typedef struct tagRENDER_SURFACE_STATE {
         return static_cast<RENDER_TARGET_AND_SAMPLE_UNORM_ROTATION>(TheStructure.Common.RenderTargetAndSampleUnormRotation);
     }
     inline void setMIPCountLOD(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xf);
-        TheStructure.Common.MipCountLod = value;
+        UNRECOVERABLE_IF(value > 0xfu);
+        TheStructure.Common.MipcountLod = value;
     }
     inline uint32_t getMIPCountLOD() const {
-        return TheStructure.Common.MipCountLod;
+        return TheStructure.Common.MipcountLod;
     }
     inline void setSurfaceMinLOD(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xf);
-        TheStructure.Common.SurfaceMinLod = value;
+        UNRECOVERABLE_IF(value > 0xfu);
+        TheStructure.Common.SurfaceMinLOD = value;
     }
     inline uint32_t getSurfaceMinLOD() const {
-        return TheStructure.Common.SurfaceMinLod;
+        return TheStructure.Common.SurfaceMinLOD;
     }
     inline void setMipTailStartLOD(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xf);
-        TheStructure.Common.MipTailStartLod = value;
+        UNRECOVERABLE_IF(value > 0xfu);
+        TheStructure.Common.MipTailStartLOD = value;
     }
     inline uint32_t getMipTailStartLOD() const {
-        return TheStructure.Common.MipTailStartLod;
+        return TheStructure.Common.MipTailStartLOD;
     }
     inline void setExtendScratchSurfaceSize(const bool value) {
         TheStructure.Common.ExtendScratchSurfaceSize = value;
@@ -1897,35 +2009,27 @@ typedef struct tagRENDER_SURFACE_STATE {
     inline bool getExtendScratchSurfaceSize() const {
         return TheStructure.Common.ExtendScratchSurfaceSize;
     }
-    inline void setL1CacheControlCachePolicy(const L1_CACHE_CONTROL value) {
-        TheStructure.Common.L1CacheControlCachePolicy = value;
+    inline void setL1CacheControl(const L1_CACHE_CONTROL value) {
+        TheStructure.Common.L1CacheControl = value;
     }
-    inline L1_CACHE_CONTROL getL1CacheControlCachePolicy() const {
-        return static_cast<L1_CACHE_CONTROL>(TheStructure.Common.L1CacheControlCachePolicy);
+    inline L1_CACHE_CONTROL getL1CacheControl() const {
+        return static_cast<L1_CACHE_CONTROL>(TheStructure.Common.L1CacheControl);
     }
     inline void setEwaDisableForCube(const bool value) {
-        TheStructure.Common.EwaDisableForCube = value;
+        TheStructure.Common.EWADisableForCube = value;
     }
     inline bool getEwaDisableForCube() const {
-        return TheStructure.Common.EwaDisableForCube;
+        return TheStructure.Common.EWADisableForCube;
     }
-    typedef enum tagYOFFSET {
-        YOFFSET_BIT_SHIFT = 0x2,
-        YOFFSET_ALIGN_SIZE = 0x4,
-    } YOFFSET;
     inline void setYOffset(const uint32_t value) {
-        UNRECOVERABLE_IF((value >> YOFFSET_BIT_SHIFT) > 0x1f);
+        UNRECOVERABLE_IF((value >> YOFFSET_BIT_SHIFT) > 0x7u);
         TheStructure.Common.YOffset = value >> YOFFSET_BIT_SHIFT;
     }
     inline uint32_t getYOffset() const {
         return TheStructure.Common.YOffset << YOFFSET_BIT_SHIFT;
     }
-    typedef enum tagXOFFSET {
-        XOFFSET_BIT_SHIFT = 0x2,
-        XOFFSET_ALIGN_SIZE = 0x4,
-    } XOFFSET;
     inline void setXOffset(const uint32_t value) {
-        UNRECOVERABLE_IF((value >> XOFFSET_BIT_SHIFT) > 0x1ff);
+        UNRECOVERABLE_IF((value >> XOFFSET_BIT_SHIFT) > 0x7fu);
         TheStructure.Common.XOffset = value >> XOFFSET_BIT_SHIFT;
     }
     inline uint32_t getXOffset() const {
@@ -1937,24 +2041,52 @@ typedef struct tagRENDER_SURFACE_STATE {
     inline AUXILIARY_SURFACE_MODE getAuxiliarySurfaceMode() const {
         return static_cast<AUXILIARY_SURFACE_MODE>(TheStructure.Common.AuxiliarySurfaceMode);
     }
+    inline void setYOffsetForUOrUvPlane(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x3fffu);
+        TheStructure.SurfaceFormatIsPLANAR.YOffsetforUorUVPlane = value;
+    }
+    inline uint32_t getYOffsetForUOrUvPlane() const {
+        return TheStructure.SurfaceFormatIsPLANAR.YOffsetforUorUVPlane;
+    }
+    inline void setAuxiliarySurfacePitch(const uint32_t value) {
+        UNRECOVERABLE_IF(value < 1 || value > 0x400u);
+        TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfacePitch = value - 1;
+    }
+    inline uint32_t getAuxiliarySurfacePitch() const {
+        return TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfacePitch + 1;
+    }
     inline void setYuvInterpolationEnable(const bool value) {
-        TheStructure.Common.YuvInterpolationEnable = value;
+        TheStructure.Common.YUVInterpolationEnable = value;
     }
     inline bool getYuvInterpolationEnable() const {
-        return TheStructure.Common.YuvInterpolationEnable;
+        return TheStructure.Common.YUVInterpolationEnable;
+    }
+    inline void setXOffsetForUOrUvPlane(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x3fffu);
+        TheStructure.SurfaceFormatIsPLANAR.XOffsetforUorUVPlane = value;
+    }
+    inline uint32_t getXOffsetForUOrUvPlane() const {
+        return TheStructure.SurfaceFormatIsPLANAR.XOffsetforUorUVPlane;
+    }
+    inline void setAuxiliarySurfaceQPitch(const uint32_t value) {
+        UNRECOVERABLE_IF((value >> AUXILIARYSURFACEQPITCH_BIT_SHIFT) > 0x7fffu);
+        TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfaceQPitch = value >> AUXILIARYSURFACEQPITCH_BIT_SHIFT;
+    }
+    inline uint32_t getAuxiliarySurfaceQPitch() const {
+        return TheStructure.SurfaceFormatIsnotPLANAR.AuxiliarySurfaceQPitch << AUXILIARYSURFACEQPITCH_BIT_SHIFT;
     }
     inline void setResourceMinLod(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfff);
-        TheStructure.Common.ResourceMinLod = value;
+        UNRECOVERABLE_IF(value > 0xfffu);
+        TheStructure.Common.ResourceMinLOD = value;
     }
     inline uint32_t getResourceMinLod() const {
-        return TheStructure.Common.ResourceMinLod;
+        return TheStructure.Common.ResourceMinLOD;
     }
-    inline void setOverrideTileBPP(const OVERRIDETILEBPP value) {
+    inline void setOverrideTileBPP(const OVERRIDE_TILE_BPP value) {
         TheStructure.Common.OverrideTileBPP = value;
     }
-    inline OVERRIDETILEBPP getOverrideTileBPP() const {
-        return static_cast<OVERRIDETILEBPP>(TheStructure.Common.OverrideTileBPP);
+    inline OVERRIDE_TILE_BPP getOverrideTileBPP() const {
+        return static_cast<OVERRIDE_TILE_BPP>(TheStructure.Common.OverrideTileBPP);
     }
     inline void setShaderChannelSelectAlpha(const SHADER_CHANNEL_SELECT value) {
         TheStructure.Common.ShaderChannelSelectAlpha = value;
@@ -1986,14 +2118,61 @@ typedef struct tagRENDER_SURFACE_STATE {
     inline uint64_t getSurfaceBaseAddress() const {
         return TheStructure.Common.SurfaceBaseAddress;
     }
+    inline void setMipRegionWidthInLog2(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0xfu);
+        TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.MipRegionWidthInLog2 = value;
+    }
+    inline uint32_t getMipRegionWidthInLog2() const {
+        return TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.MipRegionWidthInLog2;
+    }
+    inline void setAppendCounterAddress(const uint64_t value) {
+        TheStructure.PropertyAuxiliarySurfaceModeIsAUXAPPEND.AppendCounterAddress = value >> APPENDCOUNTERADDRESS_BIT_SHIFT;
+    }
+    inline uint64_t getAppendCounterAddress() const {
+        return TheStructure.PropertyAuxiliarySurfaceModeIsAUXAPPEND.AppendCounterAddress << APPENDCOUNTERADDRESS_BIT_SHIFT;
+    }
+    inline void setMipRegionHeightInLog2(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0xfu);
+        TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.MipRegionHeightInLog2 = value;
+    }
+    inline uint32_t getMipRegionHeightInLog2() const {
+        return TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.MipRegionHeightInLog2;
+    }
+    inline void setProceduralTexture(const bool value) {
+        TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.ProceduralTexture = value;
+    }
+    inline bool getProceduralTexture() const {
+        return TheStructure.AuxiliarySurfaceModeIsnotAUXAPPEND.ProceduralTexture;
+    }
+    inline void setAuxiliarySurfaceBaseAddress(const uint64_t value) {
+        TheStructure.PropertyAuxiliarySurfaceModeIsnotAUXNONEAndPropertyAuxiliarySurfaceModeIsnotAUXAPPEND.AuxiliarySurfaceBaseAddress = value >> AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT;
+    }
+    inline uint64_t getAuxiliarySurfaceBaseAddress() const {
+        return TheStructure.PropertyAuxiliarySurfaceModeIsnotAUXNONEAndPropertyAuxiliarySurfaceModeIsnotAUXAPPEND.AuxiliarySurfaceBaseAddress << AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT;
+    }
+    inline void setYOffsetForVPlane(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x3fffu);
+        TheStructure.SurfaceFormatIsPLANAR.YOffsetforVPlane = value;
+    }
+    inline uint32_t getYOffsetForVPlane() const {
+        return TheStructure.SurfaceFormatIsPLANAR.YOffsetforVPlane;
+    }
+    inline void setXOffsetForVPlane(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x3fffu);
+        TheStructure.SurfaceFormatIsPLANAR.XOffsetforVPlane = value;
+    }
+    inline uint32_t getXOffsetForVPlane() const {
+        return TheStructure.SurfaceFormatIsPLANAR.XOffsetforVPlane;
+    }
     inline void setCompressionFormat(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0xfu);
         TheStructure.Common.CompressionFormat = value;
     }
-    inline COMPRESSION_FORMAT getCompressionFormat() const {
-        return static_cast<COMPRESSION_FORMAT>(TheStructure.Common.CompressionFormat);
+    inline uint32_t getCompressionFormat() const {
+        return TheStructure.Common.CompressionFormat;
     }
     inline void setMipRegionDepthInLog2(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xf);
+        UNRECOVERABLE_IF(value > 0xfu);
         TheStructure.Common.MipRegionDepthInLog2 = value;
     }
     inline uint32_t getMipRegionDepthInLog2() const {
@@ -2005,111 +2184,11 @@ typedef struct tagRENDER_SURFACE_STATE {
     inline bool getDisableSamplerBackingByLsc() const {
         return TheStructure.Common.DisableSamplerBackingByLsc;
     }
-    inline void setDisallowLowQualityFiltering(const bool value) {
-        TheStructure.Common.DisallowLowQualityFiltering = value;
+    inline void setDisallowlowqualityfiltering(const bool value) {
+        TheStructure.Common.Disallowlowqualityfiltering = value;
     }
-    inline bool getDisallowLowQualityFiltering() const {
-        return TheStructure.Common.DisallowLowQualityFiltering;
-    }
-    inline void setYOffsetForUOrUvPlane(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3fff);
-        TheStructure._SurfaceFormatIsPlanar.YOffsetForUOrUvPlane = value;
-    }
-    inline uint32_t getYOffsetForUOrUvPlane() const {
-        return TheStructure._SurfaceFormatIsPlanar.YOffsetForUOrUvPlane;
-    }
-    inline void setXOffsetForUOrUvPlane(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3fff);
-        TheStructure._SurfaceFormatIsPlanar.XOffsetForUOrUvPlane = value;
-    }
-    inline uint32_t getXOffsetForUOrUvPlane() const {
-        return TheStructure._SurfaceFormatIsPlanar.XOffsetForUOrUvPlane;
-    }
-    inline void setHalfPitchForChroma(const HALF_PITCH_FOR_CHROMA value) {
-        TheStructure._SurfaceFormatIsPlanar.HalfPitchForChroma = value;
-    }
-    inline HALF_PITCH_FOR_CHROMA getHalfPitchForChroma() const {
-        return static_cast<HALF_PITCH_FOR_CHROMA>(TheStructure._SurfaceFormatIsPlanar.HalfPitchForChroma);
-    }
-    inline void setSeparateUvPlaneEnable(const bool value) {
-        TheStructure._SurfaceFormatIsPlanar.SeparateUvPlaneEnable = value;
-    }
-    inline bool getSeparateUvPlaneEnable() const {
-        return TheStructure._SurfaceFormatIsPlanar.SeparateUvPlaneEnable;
-    }
-    inline void setYOffsetForVPlane(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x3fffL);
-        TheStructure._SurfaceFormatIsPlanar.YOffsetForVPlane = value;
-    }
-    inline uint64_t getYOffsetForVPlane() const {
-        return TheStructure._SurfaceFormatIsPlanar.YOffsetForVPlane;
-    }
-    inline void setXOffsetForVPlane(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x3fffL);
-        TheStructure._SurfaceFormatIsPlanar.XOffsetForVPlane = value;
-    }
-    inline uint64_t getXOffsetForVPlane() const {
-        return TheStructure._SurfaceFormatIsPlanar.XOffsetForVPlane;
-    }
-    inline void setAuxiliarySurfacePitch(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3ff + 1);
-        TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfacePitch = value - 1;
-    }
-    inline uint32_t getAuxiliarySurfacePitch() const {
-        return TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfacePitch + 1;
-    }
-    typedef enum tagAUXILIARYSURFACEQPITCH {
-        AUXILIARYSURFACEQPITCH_BIT_SHIFT = 0x2,
-        AUXILIARYSURFACEQPITCH_ALIGN_SIZE = 0x4,
-    } AUXILIARYSURFACEQPITCH;
-    inline void setAuxiliarySurfaceQPitch(const uint32_t value) {
-        UNRECOVERABLE_IF((value >> AUXILIARYSURFACEQPITCH_BIT_SHIFT) > 0x1ffff);
-        TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfaceQpitch = value >> AUXILIARYSURFACEQPITCH_BIT_SHIFT;
-    }
-    inline uint32_t getAuxiliarySurfaceQPitch() const {
-        return TheStructure._SurfaceFormatIsnotPlanar.AuxiliarySurfaceQpitch << AUXILIARYSURFACEQPITCH_BIT_SHIFT;
-    }
-    typedef enum tagAUXILIARYSURFACEBASEADDRESS {
-        AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT = 0xc,
-        AUXILIARYSURFACEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } AUXILIARYSURFACEBASEADDRESS;
-    inline void setAuxiliarySurfaceBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
-        TheStructure._PropertyauxiliarySurfaceModeIsnotAux_NoneAnd_PropertyauxiliarySurfaceModeIsnotAux_Append.AuxiliarySurfaceBaseAddress = value >> AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT;
-    }
-    inline uint64_t getAuxiliarySurfaceBaseAddress() const {
-        return TheStructure._PropertyauxiliarySurfaceModeIsnotAux_NoneAnd_PropertyauxiliarySurfaceModeIsnotAux_Append.AuxiliarySurfaceBaseAddress << AUXILIARYSURFACEBASEADDRESS_BIT_SHIFT;
-    }
-    typedef enum tagAPPENDCOUNTERADDRESS {
-        APPENDCOUNTERADDRESS_BIT_SHIFT = 0x2,
-        APPENDCOUNTERADDRESS_ALIGN_SIZE = 0x4,
-    } APPENDCOUNTERADDRESS;
-    inline void setAppendCounterAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> APPENDCOUNTERADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
-        TheStructure.PropertyauxiliarySurfaceModeIsAux_Append.AppendCounterAddress = value >> APPENDCOUNTERADDRESS_BIT_SHIFT;
-    }
-    inline uint64_t getAppendCounterAddress() const {
-        return TheStructure.PropertyauxiliarySurfaceModeIsAux_Append.AppendCounterAddress << APPENDCOUNTERADDRESS_BIT_SHIFT;
-    }
-    inline void setMipRegionWidthInLog2(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xfL);
-        TheStructure.AuxiliarySurfaceModeIsnotAux_Append.MipRegionWidthInLog2 = value;
-    }
-    inline uint64_t getMipRegionWidthInLog2() const {
-        return TheStructure.AuxiliarySurfaceModeIsnotAux_Append.MipRegionWidthInLog2;
-    }
-    inline void setMipRegionHeightInLog2(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xfL);
-        TheStructure.AuxiliarySurfaceModeIsnotAux_Append.MipRegionHeightInLog2 = value;
-    }
-    inline uint64_t getMipRegionHeightInLog2() const {
-        return TheStructure.AuxiliarySurfaceModeIsnotAux_Append.MipRegionHeightInLog2;
-    }
-    inline void setProceduralTexture(const bool value) {
-        TheStructure.AuxiliarySurfaceModeIsnotAux_Append.ProceduralTexture = value;
-    }
-    inline bool getProceduralTexture() const {
-        return TheStructure.AuxiliarySurfaceModeIsnotAux_Append.ProceduralTexture;
+    inline bool getDisallowlowqualityfiltering() const {
+        return TheStructure.Common.Disallowlowqualityfiltering;
     }
 } RENDER_SURFACE_STATE;
 STATIC_ASSERT(64 == sizeof(RENDER_SURFACE_STATE));
@@ -2162,18 +2241,18 @@ typedef struct tagSAMPLER_STATE {
             uint32_t AllowLowQualityLodCalculation : BITFIELD_RANGE(24, 24);
             uint32_t Reserved_121 : BITFIELD_RANGE(25, 25);
             uint32_t LowQualityFilter : BITFIELD_RANGE(26, 26);
-            uint32_t AnisotropicQuality : BITFIELD_RANGE(27, 28);
+            uint32_t SampleDPerformance : BITFIELD_RANGE(27, 28);
             uint32_t Reserved_125 : BITFIELD_RANGE(29, 31);
             // DWORD 4
-            float Reserved_128;
+            uint32_t BorderColorRed;
             // DWORD 5
             uint32_t Reserved_160;
             // DWORD 6
-            float BorderColorBlue;
+            uint32_t BorderColorBlue;
             // DWORD 7
-            float BorderColorAlpha;
+            uint32_t BorderColorAlpha;
         } Common;
-        struct tagChromakeyEnableIsFalse {
+        struct tagChromaKeyEnableIsFALSE {
             // DWORD 0
             uint32_t Reserved_0;
             // DWORD 1
@@ -2183,15 +2262,15 @@ typedef struct tagSAMPLER_STATE {
             // DWORD 3
             uint32_t Reserved_96;
             // DWORD 4
-            float BorderColorRed;
+            uint32_t Reserved_128;
             // DWORD 5
-            float BorderColorGreen;
+            uint32_t BorderColorGreen;
             // DWORD 6
-            float Reserved_192;
+            uint32_t Reserved_192;
             // DWORD 7
-            float Reserved_224;
-        } ChromakeyEnableIsFalse;
-        struct tagChromakeyEnableIsTrue {
+            uint32_t Reserved_224;
+        } ChromaKeyEnableIsFALSE;
+        struct tagChromaKeyEnableIsTRUE {
             // DWORD 0
             uint32_t Reserved_0;
             // DWORD 1
@@ -2201,14 +2280,14 @@ typedef struct tagSAMPLER_STATE {
             // DWORD 3
             uint32_t Reserved_96;
             // DWORD 4
-            float Reserved_128;
+            uint32_t Reserved_128;
             // DWORD 5
             uint32_t ChromakeyHigh;
             // DWORD 6
-            float Reserved_192;
+            uint32_t Reserved_192;
             // DWORD 7
-            float Reserved_224;
-        } ChromakeyEnableIsTrue;
+            uint32_t Reserved_224;
+        } ChromaKeyEnableIsTRUE;
         uint32_t RawData[8];
     } TheStructure;
     typedef enum tagLOD_ALGORITHM {
@@ -2232,18 +2311,14 @@ typedef struct tagSAMPLER_STATE {
         MIP_MODE_FILTER_NEAREST = 0x1,
         MIP_MODE_FILTER_LINEAR = 0x3,
     } MIP_MODE_FILTER;
-    typedef enum tagLOW_QUALITY_CUBE_CORNER_MODE_ENABLE {
-        LOW_QUALITY_CUBE_CORNER_MODE_ENABLE_DISABLE = 0x0,
-        LOW_QUALITY_CUBE_CORNER_MODE_ENABLE_ENABLE = 0x1,
-    } LOW_QUALITY_CUBE_CORNER_MODE_ENABLE;
     typedef enum tagLOD_PRECLAMP_MODE {
         LOD_PRECLAMP_MODE_NONE = 0x0,
         LOD_PRECLAMP_MODE_OGL = 0x2,
         LOD_PRECLAMP_MODE_D3D = 0x3,
     } LOD_PRECLAMP_MODE;
     typedef enum tagYCRCB_BORDER_MODE {
-        YCRCB_BORDER_MODE_PASSTHROUGH = 0x0,
-        YCRCB_BORDER_MODE_TRANSFORM_BLACK = 0x1,
+        YCRCB_BORDER_MODE_TRANSFORM_BLACK = 0x0,
+        YCRCB_BORDER_MODE_PASSTHROUGH = 0x1,
     } YCRCB_BORDER_MODE;
     typedef enum tagCUBE_SURFACE_CONTROL_MODE {
         CUBE_SURFACE_CONTROL_MODE_PROGRAMMED = 0x0,
@@ -2271,6 +2346,10 @@ typedef struct tagSAMPLER_STATE {
         SRGB_DECODE_DECODE_EXT = 0x0,
         SRGB_DECODE_SKIP_DECODE_EXT = 0x1,
     } SRGB_DECODE;
+    typedef enum tagINDIRECTSTATEPOINTER {
+        INDIRECTSTATEPOINTER_BIT_SHIFT = 0x6,
+        INDIRECTSTATEPOINTER_ALIGN_SIZE = 0x40,
+    } INDIRECTSTATEPOINTER;
     typedef enum tagTEXTURE_COORDINATE_MODE {
         TEXTURE_COORDINATE_MODE_WRAP = 0x0,
         TEXTURE_COORDINATE_MODE_MIRROR = 0x1,
@@ -2279,6 +2358,7 @@ typedef struct tagSAMPLER_STATE {
         TEXTURE_COORDINATE_MODE_CLAMP_BORDER = 0x4,
         TEXTURE_COORDINATE_MODE_MIRROR_ONCE = 0x5,
         TEXTURE_COORDINATE_MODE_HALF_BORDER = 0x6,
+        TEXTURE_COORDINATE_MODE_RESERVED7 = 0x7,
     } TEXTURE_COORDINATE_MODE;
     typedef enum tagMIP_LINEAR_FILTER_QUALITY {
         MIP_LINEAR_FILTER_QUALITY_FULL = 0x0,
@@ -2302,38 +2382,14 @@ typedef struct tagSAMPLER_STATE {
         REDUCTION_TYPE_MINIMUM = 0x2,
         REDUCTION_TYPE_MAXIMUM = 0x3,
     } REDUCTION_TYPE;
-    typedef enum tagLOW_QUALITY_FILTER { // patched
-        LOW_QUALITY_FILTER_DISABLE = 0x0,
-        LOW_QUALITY_FILTER_ENABLE = 0x1,
-    } LOW_QUALITY_FILTER;
-    typedef enum tagANISOTROPIC_QUALITY {
-        ANISOTROPIC_QUALITY_FULL = 0x0,
-        ANISOTROPIC_QUALITY_HIGH = 0x1,
-        ANISOTROPIC_QUALITY_MEDIUM = 0x2,
-        ANISOTROPIC_QUALITY_LOW = 0x3,
-    } ANISOTROPIC_QUALITY;
+    typedef enum tagSAMPLE_D_PERFORMANCE {
+        SAMPLE_D_PERFORMANCE_DISABLE_SAMPLE_D_OPTIMIZATION = 0x0,
+        SAMPLE_D_PERFORMANCE_SAMPLE_D_IGNORE12B = 0x1,
+        SAMPLE_D_PERFORMANCE_SAMPLE_D_IGNORE16B = 0x2,
+        SAMPLE_D_PERFORMANCE_SAMPLE_D_IGNORE20B = 0x3,
+    } SAMPLE_D_PERFORMANCE;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
-        TheStructure.Common.LodAlgorithm = LOD_ALGORITHM_LEGACY;
-        TheStructure.Common.MinModeFilter = MIN_MODE_FILTER_NEAREST;
-        TheStructure.Common.MagModeFilter = MAG_MODE_FILTER_NEAREST;
-        TheStructure.Common.MipModeFilter = MIP_MODE_FILTER_NONE;
-        TheStructure.Common.LowQualityCubeCornerModeEnable = LOW_QUALITY_CUBE_CORNER_MODE_ENABLE_DISABLE;
-        TheStructure.Common.LodPreclampMode = LOD_PRECLAMP_MODE_NONE;
-        TheStructure.Common.YcrcbBorderMode = YCRCB_BORDER_MODE_PASSTHROUGH;
-        TheStructure.Common.CubeSurfaceControlMode = CUBE_SURFACE_CONTROL_MODE_PROGRAMMED;
-        TheStructure.Common.ShadowFunction = SHADOW_FUNCTION_PREFILTEROP_ALWAYS;
-        TheStructure.Common.ChromakeyMode = CHROMAKEY_MODE_KEYFILTER_KILL_ON_ANY_MATCH;
-        TheStructure.Common.LodClampMagnificationMode = LOD_CLAMP_MAGNIFICATION_MODE_MIPNONE;
-        TheStructure.Common.SrgbDecode = SRGB_DECODE_DECODE_EXT;
-        TheStructure.Common.MipLinearFilterQuality = MIP_LINEAR_FILTER_QUALITY_FULL;
-        TheStructure.Common.MaximumAnisotropy = MAXIMUM_ANISOTROPY_RATIO_21;
-        TheStructure.Common.ReductionType = REDUCTION_TYPE_STD_FILTER;
-        TheStructure.Common.AnisotropicQuality = ANISOTROPIC_QUALITY_FULL;
-        TheStructure.Common.BorderColorBlue = 0.0;
-        TheStructure.Common.BorderColorAlpha = 0.0;
-        TheStructure.ChromakeyEnableIsFalse.BorderColorRed = 0.0;
-        TheStructure.ChromakeyEnableIsFalse.BorderColorGreen = 0.0;
     }
     static tagSAMPLER_STATE sInit() {
         SAMPLER_STATE state;
@@ -2351,7 +2407,7 @@ typedef struct tagSAMPLER_STATE {
         return static_cast<LOD_ALGORITHM>(TheStructure.Common.LodAlgorithm);
     }
     inline void setTextureLodBias(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x1fff);
+        UNRECOVERABLE_IF(value > 0x1fffu);
         TheStructure.Common.TextureLodBias = value;
     }
     inline uint32_t getTextureLodBias() const {
@@ -2375,11 +2431,11 @@ typedef struct tagSAMPLER_STATE {
     inline MIP_MODE_FILTER getMipModeFilter() const {
         return static_cast<MIP_MODE_FILTER>(TheStructure.Common.MipModeFilter);
     }
-    inline void setLowQualityCubeCornerModeEnable(const LOW_QUALITY_CUBE_CORNER_MODE_ENABLE value) {
+    inline void setLowQualityCubeCornerModeEnable(const bool value) {
         TheStructure.Common.LowQualityCubeCornerModeEnable = value;
     }
-    inline LOW_QUALITY_CUBE_CORNER_MODE_ENABLE getLowQualityCubeCornerModeEnable() const {
-        return static_cast<LOW_QUALITY_CUBE_CORNER_MODE_ENABLE>(TheStructure.Common.LowQualityCubeCornerModeEnable);
+    inline bool getLowQualityCubeCornerModeEnable() const {
+        return TheStructure.Common.LowQualityCubeCornerModeEnable;
     }
     inline void setLodPreclampMode(const LOD_PRECLAMP_MODE value) {
         TheStructure.Common.LodPreclampMode = value;
@@ -2424,7 +2480,7 @@ typedef struct tagSAMPLER_STATE {
         return static_cast<CHROMAKEY_MODE>(TheStructure.Common.ChromakeyMode);
     }
     inline void setChromakeyIndex(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x3);
+        UNRECOVERABLE_IF(value > 0x3u);
         TheStructure.Common.ChromakeyIndex = value;
     }
     inline uint32_t getChromakeyIndex() const {
@@ -2437,14 +2493,14 @@ typedef struct tagSAMPLER_STATE {
         return TheStructure.Common.ChromakeyEnable;
     }
     inline void setMaxLod(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfff);
+        UNRECOVERABLE_IF(value > 0xfffu);
         TheStructure.Common.MaxLod = value;
     }
     inline uint32_t getMaxLod() const {
         return TheStructure.Common.MaxLod;
     }
     inline void setMinLod(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfff);
+        UNRECOVERABLE_IF(value > 0xfffu);
         TheStructure.Common.MinLod = value;
     }
     inline uint32_t getMinLod() const {
@@ -2468,21 +2524,18 @@ typedef struct tagSAMPLER_STATE {
     inline bool getForceGather4Behavior() const {
         return TheStructure.Common.ForceGather4Behavior;
     }
-    typedef enum tagINDIRECTSTATEPOINTER {
-        INDIRECTSTATEPOINTER_BIT_SHIFT = 0x6,
-        INDIRECTSTATEPOINTER_ALIGN_SIZE = 0x40,
-    } INDIRECTSTATEPOINTER;
-    inline void setIndirectStatePointer(const uint32_t value) { // patched
-        UNRECOVERABLE_IF(value & 0x3f);
-        TheStructure.Common.IndirectStatePointer = static_cast<uint32_t>(value & 0xffffc0) >> INDIRECTSTATEPOINTER_BIT_SHIFT;
-        setExtendedIndirectStatePointer(static_cast<uint32_t>(value) >> 24);
+    inline void setIndirectStatePointer(const uint32_t value) {
+        TheStructure.Common.IndirectStatePointer = value >> INDIRECTSTATEPOINTER_BIT_SHIFT;
+    }
+    inline uint32_t getIndirectStatePointer() const {
+        return TheStructure.Common.IndirectStatePointer << INDIRECTSTATEPOINTER_BIT_SHIFT;
     }
     inline void setExtendedIndirectStatePointer(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xff);
+        UNRECOVERABLE_IF(value > 0xffu);
         TheStructure.Common.ExtendedIndirectStatePointer = value;
     }
-    inline uint64_t getIndirectStatePointer() const { // patched
-        return (TheStructure.Common.ExtendedIndirectStatePointer << 24) | (TheStructure.Common.IndirectStatePointer << INDIRECTSTATEPOINTER_BIT_SHIFT);
+    inline uint32_t getExtendedIndirectStatePointer() const {
+        return TheStructure.Common.ExtendedIndirectStatePointer;
     }
     inline void setTczAddressControlMode(const TEXTURE_COORDINATE_MODE value) {
         TheStructure.Common.TczAddressControlMode = value;
@@ -2580,41 +2633,41 @@ typedef struct tagSAMPLER_STATE {
     inline bool getLowQualityFilter() const {
         return TheStructure.Common.LowQualityFilter;
     }
-    inline void setAnisotropicQuality(const ANISOTROPIC_QUALITY value) {
-        TheStructure.Common.AnisotropicQuality = value;
+    inline void setSampleDPerformance(const SAMPLE_D_PERFORMANCE value) {
+        TheStructure.Common.SampleDPerformance = value;
     }
-    inline ANISOTROPIC_QUALITY getAnisotropicQuality() const {
-        return static_cast<ANISOTROPIC_QUALITY>(TheStructure.Common.AnisotropicQuality);
+    inline SAMPLE_D_PERFORMANCE getSampleDPerformance() const {
+        return static_cast<SAMPLE_D_PERFORMANCE>(TheStructure.Common.SampleDPerformance);
     }
-    inline void setBorderColorBlue(const float value) {
-        TheStructure.Common.BorderColorBlue = value;
+    inline void setBorderColorRed(const uint32_t value) {
+        TheStructure.Common.BorderColorRed = value;
     }
-    inline float getBorderColorBlue() const {
-        return TheStructure.Common.BorderColorBlue;
+    inline uint32_t getBorderColorRed() const {
+        return TheStructure.Common.BorderColorRed;
     }
-    inline void setBorderColorAlpha(const float value) {
-        TheStructure.Common.BorderColorAlpha = value;
+    inline void setBorderColorGreen(const uint32_t value) {
+        TheStructure.ChromaKeyEnableIsFALSE.BorderColorGreen = value;
     }
-    inline float getBorderColorAlpha() const {
-        return TheStructure.Common.BorderColorAlpha;
-    }
-    inline void setBorderColorRed(const float value) {
-        TheStructure.ChromakeyEnableIsFalse.BorderColorRed = value;
-    }
-    inline float getBorderColorRed() const {
-        return TheStructure.ChromakeyEnableIsFalse.BorderColorRed;
-    }
-    inline void setBorderColorGreen(const float value) {
-        TheStructure.ChromakeyEnableIsFalse.BorderColorGreen = value;
-    }
-    inline float getBorderColorGreen() const {
-        return TheStructure.ChromakeyEnableIsFalse.BorderColorGreen;
+    inline uint32_t getBorderColorGreen() const {
+        return TheStructure.ChromaKeyEnableIsFALSE.BorderColorGreen;
     }
     inline void setChromakeyHigh(const uint32_t value) {
-        TheStructure.ChromakeyEnableIsTrue.ChromakeyHigh = value;
+        TheStructure.ChromaKeyEnableIsTRUE.ChromakeyHigh = value;
     }
     inline uint32_t getChromakeyHigh() const {
-        return TheStructure.ChromakeyEnableIsTrue.ChromakeyHigh;
+        return TheStructure.ChromaKeyEnableIsTRUE.ChromakeyHigh;
+    }
+    inline void setBorderColorBlue(const uint32_t value) {
+        TheStructure.Common.BorderColorBlue = value;
+    }
+    inline uint32_t getBorderColorBlue() const {
+        return TheStructure.Common.BorderColorBlue;
+    }
+    inline void setBorderColorAlpha(const uint32_t value) {
+        TheStructure.Common.BorderColorAlpha = value;
+    }
+    inline uint32_t getBorderColorAlpha() const {
+        return TheStructure.Common.BorderColorAlpha;
     }
 } SAMPLER_STATE;
 STATIC_ASSERT(32 == sizeof(SAMPLER_STATE));
@@ -2629,43 +2682,45 @@ typedef struct tagSTATE_BASE_ADDRESS {
             uint32_t _3DCommandOpcode : BITFIELD_RANGE(24, 26);
             uint32_t CommandSubtype : BITFIELD_RANGE(27, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t GeneralStateBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_33 : BITFIELD_RANGE(1, 3);
             uint64_t GeneralStateMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t GeneralStateMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t GeneralStateMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_43 : BITFIELD_RANGE(11, 11);
             uint64_t GeneralStateBaseAddress : BITFIELD_RANGE(12, 63);
             // DWORD 3
             uint32_t Reserved_96 : BITFIELD_RANGE(0, 15);
             uint32_t StatelessDataPortAccessMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(16, 16);
-            uint32_t StatelessDataPortAccessMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(17, 22);
-            uint32_t L1CacheControlCachePolicy : BITFIELD_RANGE(23, 25);
+            uint32_t StatelessDataPortAccessMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(17, 22);
+            uint32_t L1CacheControl : BITFIELD_RANGE(23, 25);
             uint32_t Reserved_122 : BITFIELD_RANGE(26, 27);
             uint32_t SamplerArbitrationControl : BITFIELD_RANGE(28, 29);
-            uint32_t BaseAddressDisable : BITFIELD_RANGE(30, 30); // patched
+            uint32_t BaseaddrDis : BITFIELD_RANGE(30, 30);
             uint32_t Reserved_127 : BITFIELD_RANGE(31, 31);
-            // DWORD 4
+            // DWORD 4-5
             uint64_t SurfaceStateBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_129 : BITFIELD_RANGE(1, 3);
             uint64_t SurfaceStateMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t SurfaceStateMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t SurfaceStateMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_139 : BITFIELD_RANGE(11, 11);
             uint64_t SurfaceStateBaseAddress : BITFIELD_RANGE(12, 63);
-            // DWORD 6
+            // DWORD 6-7
             uint64_t DynamicStateBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_193 : BITFIELD_RANGE(1, 3);
             uint64_t DynamicStateMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t DynamicStateMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t DynamicStateMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_203 : BITFIELD_RANGE(11, 11);
             uint64_t DynamicStateBaseAddress : BITFIELD_RANGE(12, 63);
-            // DWORD 8, 9
-            uint64_t Reserved_256;
-            // DWORD 10
+            // DWORD 8
+            uint32_t Reserved_256;
+            // DWORD 9
+            uint32_t Reserved_288;
+            // DWORD 10-11
             uint64_t InstructionBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_321 : BITFIELD_RANGE(1, 3);
             uint64_t InstructionMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t InstructionMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t InstructionMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_331 : BITFIELD_RANGE(11, 11);
             uint64_t InstructionBaseAddress : BITFIELD_RANGE(12, 63);
             // DWORD 12
@@ -2682,20 +2737,20 @@ typedef struct tagSTATE_BASE_ADDRESS {
             uint32_t InstructionBufferSizeModifyEnable : BITFIELD_RANGE(0, 0);
             uint32_t Reserved_481 : BITFIELD_RANGE(1, 11);
             uint32_t InstructionBufferSize : BITFIELD_RANGE(12, 31);
-            // DWORD 16
+            // DWORD 16-17
             uint64_t BindlessSurfaceStateBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_513 : BITFIELD_RANGE(1, 3);
             uint64_t BindlessSurfaceStateMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t BindlessSurfaceStateMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t BindlessSurfaceStateMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_523 : BITFIELD_RANGE(11, 11);
             uint64_t BindlessSurfaceStateBaseAddress : BITFIELD_RANGE(12, 63);
             // DWORD 18
             uint32_t BindlessSurfaceStateSize;
-            // DWORD 19
+            // DWORD 19-20
             uint64_t BindlessSamplerStateBaseAddressModifyEnable : BITFIELD_RANGE(0, 0);
             uint64_t Reserved_609 : BITFIELD_RANGE(1, 3);
             uint64_t BindlessSamplerStateMemoryObjectControlStateEncryptedData : BITFIELD_RANGE(4, 4);
-            uint64_t BindlessSamplerStateMemoryObjectControlStateIndexToMocsTables : BITFIELD_RANGE(5, 10);
+            uint64_t BindlessSamplerStateMemoryObjectControlStateIndexToMOCSTables : BITFIELD_RANGE(5, 10);
             uint64_t Reserved_619 : BITFIELD_RANGE(11, 11);
             uint64_t BindlessSamplerStateBaseAddress : BITFIELD_RANGE(12, 63);
             // DWORD 21
@@ -2719,6 +2774,10 @@ typedef struct tagSTATE_BASE_ADDRESS {
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_GFXPIPE = 0x3,
     } COMMAND_TYPE;
+    typedef enum tagGENERALSTATEBASEADDRESS {
+        GENERALSTATEBASEADDRESS_BIT_SHIFT = 0xc,
+        GENERALSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } GENERALSTATEBASEADDRESS;
     typedef enum tagL1_CACHE_CONTROL {
         L1_CACHE_CONTROL_WBP = 0x0,
         L1_CACHE_CONTROL_UC = 0x1,
@@ -2731,30 +2790,36 @@ typedef struct tagSTATE_BASE_ADDRESS {
         SAMPLER_ARBITRATION_CONTROL_EU_BASED = 0x1,
         SAMPLER_ARBITRATION_CONTROL_STATE_BASED = 0x2,
     } SAMPLER_ARBITRATION_CONTROL;
-    typedef enum tagPATCH_CONSTANTS { // patched
-        GENERALSTATEBASEADDRESS_BYTEOFFSET = 0x4,
-        GENERALSTATEBASEADDRESS_INDEX = 0x1,
-        SURFACESTATEBASEADDRESS_BYTEOFFSET = 0x10,
-        SURFACESTATEBASEADDRESS_INDEX = 0x4,
-        DYNAMICSTATEBASEADDRESS_BYTEOFFSET = 0x18,
-        DYNAMICSTATEBASEADDRESS_INDEX = 0x6,
-        INSTRUCTIONBASEADDRESS_BYTEOFFSET = 0x28,
-        INSTRUCTIONBASEADDRESS_INDEX = 0xa,
-        BINDLESSSURFACESTATEBASEADDRESS_BYTEOFFSET = 0x40,
-        BINDLESSSURFACESTATEBASEADDRESS_INDEX = 0x10,
-        BINDLESSSAMPLERSTATEBASEADDRESS_BYTEOFFSET = 0x4c,
-        BINDLESSSAMPLERSTATEBASEADDRESS_INDEX = 0x13,
-    } PATCH_CONSTANTS;
+    typedef enum tagBASEADDR_DIS {
+        BASEADDR_DIS_LEGACY_MODE = 0x0,
+        BASEADDR_DIS_FULL_64B_MODE = 0x1,
+    } BASEADDR_DIS;
+    typedef enum tagSURFACESTATEBASEADDRESS {
+        SURFACESTATEBASEADDRESS_BIT_SHIFT = 0xc,
+        SURFACESTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } SURFACESTATEBASEADDRESS;
+    typedef enum tagDYNAMICSTATEBASEADDRESS {
+        DYNAMICSTATEBASEADDRESS_BIT_SHIFT = 0xc,
+        DYNAMICSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } DYNAMICSTATEBASEADDRESS;
+    typedef enum tagINSTRUCTIONBASEADDRESS {
+        INSTRUCTIONBASEADDRESS_BIT_SHIFT = 0xc,
+        INSTRUCTIONBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } INSTRUCTIONBASEADDRESS;
+    typedef enum tagBINDLESSSURFACESTATEBASEADDRESS {
+        BINDLESSSURFACESTATEBASEADDRESS_BIT_SHIFT = 0xc,
+        BINDLESSSURFACESTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } BINDLESSSURFACESTATEBASEADDRESS;
+    typedef enum tagBINDLESSSAMPLERSTATEBASEADDRESS {
+        BINDLESSSAMPLERSTATEBASEADDRESS_BIT_SHIFT = 0xc,
+        BINDLESSSAMPLERSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
+    } BINDLESSSAMPLERSTATEBASEADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_DWORD_COUNT_N;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_STATE_BASE_ADDRESS;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
-        TheStructure.Common.L1CacheControlCachePolicy = L1_CACHE_CONTROL_WBP;
-        TheStructure.Common.SamplerArbitrationControl = SAMPLER_ARBITRATION_CONTROL_ROUND_ROBIN;
-        TheStructure.Common.BaseAddressDisable = false;
     }
     static tagSTATE_BASE_ADDRESS sInit() {
         STATE_BASE_ADDRESS state;
@@ -2765,57 +2830,65 @@ typedef struct tagSTATE_BASE_ADDRESS {
         UNRECOVERABLE_IF(index >= 22);
         return TheStructure.RawData[index];
     }
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setGeneralStateBaseAddressModifyEnable(const bool value) {
         TheStructure.Common.GeneralStateBaseAddressModifyEnable = value;
     }
     inline bool getGeneralStateBaseAddressModifyEnable() const {
         return TheStructure.Common.GeneralStateBaseAddressModifyEnable;
     }
-    inline void setGeneralStateMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.GeneralStateMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setGeneralStateMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.GeneralStateMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getGeneralStateMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.GeneralStateMemoryObjectControlStateEncryptedData;
+    inline uint32_t getGeneralStateMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.GeneralStateMemoryObjectControlStateEncryptedData);
     }
-    inline void setGeneralStateMemoryObjectControlState(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x7fL);
-        setGeneralStateMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getGeneralStateMemoryObjectControlState() const {
-        uint64_t mocs = getGeneralStateMemoryObjectControlStateEncryptedData();
-        return mocs | (TheStructure.Common.GeneralStateMemoryObjectControlStateIndexToMocsTables << 1);
-    }
-    typedef enum tagGENERALSTATEBASEADDRESS {
-        GENERALSTATEBASEADDRESS_BIT_SHIFT = 0xc,
-        GENERALSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } GENERALSTATEBASEADDRESS;
     inline void setGeneralStateBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> GENERALSTATEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.GeneralStateBaseAddress = value >> GENERALSTATEBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getGeneralStateBaseAddress() const {
         return TheStructure.Common.GeneralStateBaseAddress << GENERALSTATEBASEADDRESS_BIT_SHIFT;
     }
-    inline void setStatelessDataPortAccessMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setStatelessDataPortAccessMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getStatelessDataPortAccessMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateEncryptedData;
+    inline uint32_t getStatelessDataPortAccessMemoryObjectControlState() const {
+        return (TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateEncryptedData;
     }
-    inline void setStatelessDataPortAccessMemoryObjectControlState(const uint32_t value) { // patched
-        setStatelessDataPortAccessMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMocsTables = value >> 1;
+    inline void setL1CacheControl(const L1_CACHE_CONTROL value) {
+        TheStructure.Common.L1CacheControl = value;
     }
-    inline uint32_t getStatelessDataPortAccessMemoryObjectControlState() const { // patched
-        uint32_t mocs = getStatelessDataPortAccessMemoryObjectControlStateEncryptedData();
-        return (TheStructure.Common.StatelessDataPortAccessMemoryObjectControlStateIndexToMocsTables << 1) | mocs;
-    }
-    inline void setL1CacheControlCachePolicy(const L1_CACHE_CONTROL value) {
-        TheStructure.Common.L1CacheControlCachePolicy = value;
-    }
-    inline L1_CACHE_CONTROL getL1CacheControlCachePolicy() const {
-        return static_cast<L1_CACHE_CONTROL>(TheStructure.Common.L1CacheControlCachePolicy);
+    inline L1_CACHE_CONTROL getL1CacheControl() const {
+        return static_cast<L1_CACHE_CONTROL>(TheStructure.Common.L1CacheControl);
     }
     inline void setSamplerArbitrationControl(const SAMPLER_ARBITRATION_CONTROL value) {
         TheStructure.Common.SamplerArbitrationControl = value;
@@ -2823,11 +2896,11 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline SAMPLER_ARBITRATION_CONTROL getSamplerArbitrationControl() const {
         return static_cast<SAMPLER_ARBITRATION_CONTROL>(TheStructure.Common.SamplerArbitrationControl);
     }
-    inline void setBaseAddressDisable(const bool disable) {
-        TheStructure.Common.BaseAddressDisable = disable;
+    inline void setBaseaddrDis(const BASEADDR_DIS value) {
+        TheStructure.Common.BaseaddrDis = value;
     }
-    inline bool getBaseAddressDisable() const {
-        return TheStructure.Common.BaseAddressDisable;
+    inline BASEADDR_DIS getBaseaddrDis() const {
+        return static_cast<BASEADDR_DIS>(TheStructure.Common.BaseaddrDis);
     }
     inline void setSurfaceStateBaseAddressModifyEnable(const bool value) {
         TheStructure.Common.SurfaceStateBaseAddressModifyEnable = value;
@@ -2835,27 +2908,16 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline bool getSurfaceStateBaseAddressModifyEnable() const {
         return TheStructure.Common.SurfaceStateBaseAddressModifyEnable;
     }
-    inline void setSurfaceStateMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.SurfaceStateMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setSurfaceStateMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.SurfaceStateMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getSurfaceStateMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.SurfaceStateMemoryObjectControlStateEncryptedData;
+    inline uint32_t getSurfaceStateMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.SurfaceStateMemoryObjectControlStateEncryptedData);
     }
-    inline void setSurfaceStateMemoryObjectControlState(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x7fL);
-        setSurfaceStateMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getSurfaceStateMemoryObjectControlState() const {
-        uint64_t mocs = getSurfaceStateMemoryObjectControlStateEncryptedData();
-        return mocs | (TheStructure.Common.SurfaceStateMemoryObjectControlStateIndexToMocsTables << 1);
-    }
-    typedef enum tagSURFACESTATEBASEADDRESS {
-        SURFACESTATEBASEADDRESS_BIT_SHIFT = 0xc,
-        SURFACESTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } SURFACESTATEBASEADDRESS;
     inline void setSurfaceStateBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> SURFACESTATEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.SurfaceStateBaseAddress = value >> SURFACESTATEBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getSurfaceStateBaseAddress() const {
@@ -2867,27 +2929,16 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline bool getDynamicStateBaseAddressModifyEnable() const {
         return TheStructure.Common.DynamicStateBaseAddressModifyEnable;
     }
-    inline void setDynamicStateMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.DynamicStateMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setDynamicStateMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.DynamicStateMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getDynamicStateMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.DynamicStateMemoryObjectControlStateEncryptedData;
+    inline uint32_t getDynamicStateMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.DynamicStateMemoryObjectControlStateEncryptedData);
     }
-    inline void setDynamicStateMemoryObjectControlState(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x7fL);
-        setDynamicStateMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getDynamicStateMemoryObjectControlState() const {
-        uint64_t mocs = getDynamicStateMemoryObjectControlStateEncryptedData();
-        return mocs | TheStructure.Common.DynamicStateMemoryObjectControlStateIndexToMocsTables << 1;
-    }
-    typedef enum tagDYNAMICSTATEBASEADDRESS {
-        DYNAMICSTATEBASEADDRESS_BIT_SHIFT = 0xc,
-        DYNAMICSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } DYNAMICSTATEBASEADDRESS;
     inline void setDynamicStateBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> DYNAMICSTATEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.DynamicStateBaseAddress = value >> DYNAMICSTATEBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getDynamicStateBaseAddress() const {
@@ -2899,26 +2950,16 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline bool getInstructionBaseAddressModifyEnable() const {
         return TheStructure.Common.InstructionBaseAddressModifyEnable;
     }
-    inline void setInstructionMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.InstructionMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setInstructionMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.InstructionMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.InstructionMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getInstructionMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.InstructionMemoryObjectControlStateEncryptedData;
+    inline uint32_t getInstructionMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.InstructionMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.InstructionMemoryObjectControlStateEncryptedData);
     }
-    inline void setInstructionMemoryObjectControlState(const uint64_t value) { // patched
-        setInstructionMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.InstructionMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getInstructionMemoryObjectControlState() const { // patched
-        uint64_t mocs = getInstructionMemoryObjectControlStateEncryptedData();
-        return (TheStructure.Common.InstructionMemoryObjectControlStateIndexToMocsTables << 1) | mocs;
-    }
-    typedef enum tagINSTRUCTIONBASEADDRESS {
-        INSTRUCTIONBASEADDRESS_BIT_SHIFT = 0xc,
-        INSTRUCTIONBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } INSTRUCTIONBASEADDRESS;
     inline void setInstructionBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> INSTRUCTIONBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.InstructionBaseAddress = value >> INSTRUCTIONBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getInstructionBaseAddress() const {
@@ -2931,7 +2972,7 @@ typedef struct tagSTATE_BASE_ADDRESS {
         return TheStructure.Common.GeneralStateBufferSizeModifyEnable;
     }
     inline void setGeneralStateBufferSize(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfffff);
+        UNRECOVERABLE_IF(value > 0xfffffu);
         TheStructure.Common.GeneralStateBufferSize = value;
     }
     inline uint32_t getGeneralStateBufferSize() const {
@@ -2944,7 +2985,7 @@ typedef struct tagSTATE_BASE_ADDRESS {
         return TheStructure.Common.DynamicStateBufferSizeModifyEnable;
     }
     inline void setDynamicStateBufferSize(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfffff);
+        UNRECOVERABLE_IF(value > 0xfffffu);
         TheStructure.Common.DynamicStateBufferSize = value;
     }
     inline uint32_t getDynamicStateBufferSize() const {
@@ -2957,7 +2998,7 @@ typedef struct tagSTATE_BASE_ADDRESS {
         return TheStructure.Common.InstructionBufferSizeModifyEnable;
     }
     inline void setInstructionBufferSize(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfffff);
+        UNRECOVERABLE_IF(value > 0xfffffu);
         TheStructure.Common.InstructionBufferSize = value;
     }
     inline uint32_t getInstructionBufferSize() const {
@@ -2969,41 +3010,26 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline bool getBindlessSurfaceStateBaseAddressModifyEnable() const {
         return TheStructure.Common.BindlessSurfaceStateBaseAddressModifyEnable;
     }
-    inline void setBindlessSurfaceStateMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setBindlessSurfaceStateMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getBindlessSurfaceStateMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateEncryptedData;
+    inline uint32_t getBindlessSurfaceStateMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateEncryptedData);
     }
-    inline void setBindlessSurfaceStateMemoryObjectControlState(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x7fL);
-        setBindlessSurfaceStateMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getBindlessSurfaceStateMemoryObjectControlState() const {
-        uint64_t mocs = getBindlessSurfaceStateMemoryObjectControlStateEncryptedData();
-        return mocs | (TheStructure.Common.BindlessSurfaceStateMemoryObjectControlStateIndexToMocsTables << 1);
-    }
-    typedef enum tagBINDLESSSURFACESTATEBASEADDRESS {
-        BINDLESSSURFACESTATEBASEADDRESS_BIT_SHIFT = 0xc,
-        BINDLESSSURFACESTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } BINDLESSSURFACESTATEBASEADDRESS;
     inline void setBindlessSurfaceStateBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> BINDLESSSURFACESTATEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.BindlessSurfaceStateBaseAddress = value >> BINDLESSSURFACESTATEBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getBindlessSurfaceStateBaseAddress() const {
         return TheStructure.Common.BindlessSurfaceStateBaseAddress << BINDLESSSURFACESTATEBASEADDRESS_BIT_SHIFT;
     }
-    typedef enum tagBINDLESSSURFACESTATESIZE {
-        BINDLESSSURFACESTATESIZE_BIT_SHIFT = 0x6,
-        BINDLESSSURFACESTATESIZE_ALIGN_SIZE = 0x40,
-    } BINDLESSSURFACESTATESIZE;
     inline void setBindlessSurfaceStateSize(const uint32_t value) {
-        TheStructure.Common.BindlessSurfaceStateSize = value - 1; // patched based on description- incorrect format in bspec
+        TheStructure.Common.BindlessSurfaceStateSize = value;
     }
     inline uint32_t getBindlessSurfaceStateSize() const {
-        return TheStructure.Common.BindlessSurfaceStateSize + 1;
+        return TheStructure.Common.BindlessSurfaceStateSize;
     }
     inline void setBindlessSamplerStateBaseAddressModifyEnable(const bool value) {
         TheStructure.Common.BindlessSamplerStateBaseAddressModifyEnable = value;
@@ -3011,34 +3037,23 @@ typedef struct tagSTATE_BASE_ADDRESS {
     inline bool getBindlessSamplerStateBaseAddressModifyEnable() const {
         return TheStructure.Common.BindlessSamplerStateBaseAddressModifyEnable;
     }
-    inline void setBindlessSamplerStateMemoryObjectControlStateEncryptedData(const bool value) {
-        TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateEncryptedData = value;
+    // Manual generator override: MOCS includes the encryption bit.
+    inline void setBindlessSamplerStateMemoryObjectControlState(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0x7fu);
+        TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateIndexToMOCSTables = value >> 1;
+        TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateEncryptedData = value & 1;
     }
-    inline bool getBindlessSamplerStateMemoryObjectControlStateEncryptedData() const {
-        return TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateEncryptedData;
+    inline uint32_t getBindlessSamplerStateMemoryObjectControlState() const {
+        return static_cast<uint32_t>((TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateIndexToMOCSTables << 1) | TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateEncryptedData);
     }
-    inline void setBindlessSamplerStateMemoryObjectControlState(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0x7fL);
-        setBindlessSamplerStateMemoryObjectControlStateEncryptedData(value & 1);
-        TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateIndexToMocsTables = value >> 1;
-    }
-    inline uint64_t getBindlessSamplerStateMemoryObjectControlState() const {
-        uint64_t mocs = getBindlessSamplerStateMemoryObjectControlStateEncryptedData();
-        return mocs | (TheStructure.Common.BindlessSamplerStateMemoryObjectControlStateIndexToMocsTables << 1);
-    }
-    typedef enum tagBINDLESSSAMPLERSTATEBASEADDRESS {
-        BINDLESSSAMPLERSTATEBASEADDRESS_BIT_SHIFT = 0xc,
-        BINDLESSSAMPLERSTATEBASEADDRESS_ALIGN_SIZE = 0x1000,
-    } BINDLESSSAMPLERSTATEBASEADDRESS;
     inline void setBindlessSamplerStateBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> BINDLESSSAMPLERSTATEBASEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.BindlessSamplerStateBaseAddress = value >> BINDLESSSAMPLERSTATEBASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getBindlessSamplerStateBaseAddress() const {
         return TheStructure.Common.BindlessSamplerStateBaseAddress << BINDLESSSAMPLERSTATEBASEADDRESS_BIT_SHIFT;
     }
     inline void setBindlessSamplerStateBufferSize(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xfffff);
+        UNRECOVERABLE_IF(value > 0xfffffu);
         TheStructure.Common.BindlessSamplerStateBufferSize = value;
     }
     inline uint32_t getBindlessSamplerStateBufferSize() const {
@@ -4349,15 +4364,15 @@ typedef struct tag_3DSTATE_BTD {
             uint32_t Reserved_53 : BITFIELD_RANGE(21, 29);
             uint32_t RtMemStructures64BModeEnable : BITFIELD_RANGE(30, 30);
             uint32_t BtdMidThreadPreemption : BITFIELD_RANGE(31, 31);
-            // DWORD 2
+            // DWORD 2-3
             uint64_t PerDssMemoryBackedBufferSize : BITFIELD_RANGE(0, 2);
             uint64_t Reserved_67 : BITFIELD_RANGE(3, 9);
             uint64_t MemoryBackedBufferBasePointer : BITFIELD_RANGE(10, 63);
             // DWORD 4
-            uint64_t Reserved_128 : BITFIELD_RANGE(0, 9);
-            uint64_t ScratchSpaceBuffer : BITFIELD_RANGE(10, 31);
+            uint32_t Reserved_128 : BITFIELD_RANGE(0, 9);
+            uint32_t ScratchSpaceBuffer : BITFIELD_RANGE(10, 31);
             // DWORD 5
-            uint64_t Reserved_160 : BITFIELD_RANGE(32, 63);
+            uint32_t Reserved_160;
         } Common;
         uint32_t RawData[6];
     } TheStructure;
@@ -4396,7 +4411,7 @@ typedef struct tag_3DSTATE_BTD {
         CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS_512 = 0x2,
         CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS_1024 = 0x3,
     } CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS;
-    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY { // patched
+    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_1 = 0x0,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_2 = 0x1,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_4 = 0x2,
@@ -4406,7 +4421,7 @@ typedef struct tag_3DSTATE_BTD {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_64 = 0x6,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_128 = 0x7,
     } DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY;
-    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD { // patched
+    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_1 = 0x0,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_2 = 0x1,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_4 = 0x2,
@@ -4416,7 +4431,7 @@ typedef struct tag_3DSTATE_BTD {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_64 = 0x6,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_128 = 0x7,
     } DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD;
-    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR { // patched
+    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_1 = 0x0,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_2 = 0x1,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_4 = 0x2,
@@ -4426,7 +4441,7 @@ typedef struct tag_3DSTATE_BTD {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_64 = 0x6,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_128 = 0x7,
     } DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR;
-    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP { // patched
+    typedef enum tagDYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP {
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP_128 = 0x0,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP_256 = 0x1,
         DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP_384 = 0x2,
@@ -4445,20 +4460,24 @@ typedef struct tag_3DSTATE_BTD {
         PER_DSS_MEMORY_BACKED_BUFFER_SIZE_64KB = 0x5,
         PER_DSS_MEMORY_BACKED_BUFFER_SIZE_128KB = 0x6,
     } PER_DSS_MEMORY_BACKED_BUFFER_SIZE;
+    typedef enum tagMEMORYBACKEDBUFFERBASEPOINTER {
+        MEMORYBACKEDBUFFERBASEPOINTER_BIT_SHIFT = 0xa,
+        MEMORYBACKEDBUFFERBASEPOINTER_ALIGN_SIZE = 0x400,
+    } MEMORYBACKEDBUFFERBASEPOINTER;
+    typedef enum tagSCRATCHSPACEBUFFER {
+        SCRATCHSPACEBUFFER_BIT_SHIFT = 0x6,
+        SCRATCHSPACEBUFFER_ALIGN_SIZE = 0x40,
+    } SCRATCHSPACEBUFFER;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_DWORD_COUNT_N;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_3DSTATE_BTD;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
-        TheStructure.Common.DispatchTimeoutCounter = DISPATCH_TIMEOUT_COUNTER_64;
-        TheStructure.Common.MaximumBtdLaneOccupancy = MAXIMUM_BTD_LANE_OCCUPANCY_MAX_OCCUPANCY_32;
-        TheStructure.Common.ControlsTheMaximumNumberOfOutstandingRayqueriesPerSs = CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS_128;
-        TheStructure.Common.DynamicStackManagementMechanismMissPenalty = DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_16;     // patched
-        TheStructure.Common.DynamicStackManagementMechanismHitReward = DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD_1;          // patched
-        TheStructure.Common.DynamicStackManagementMechanismScalingFactor = DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_16; // patched
-        TheStructure.Common.DynamicStackManagementMechanismReductionCap = DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP_256;  // patched
+        TheStructure.Common.DynamicStackManagementMechanismMissPenalty = DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY_16;
+        TheStructure.Common.DynamicStackManagementMechanismScalingFactor = DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR_16;
+        TheStructure.Common.DynamicStackManagementMechanismReductionCap = DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP_256;
+        TheStructure.Common.RtMemStructures64BModeEnable = true;
         TheStructure.Common.PerDssMemoryBackedBufferSize = PER_DSS_MEMORY_BACKED_BUFFER_SIZE_128KB;
     }
     static tag_3DSTATE_BTD sInit() {
@@ -4469,6 +4488,30 @@ typedef struct tag_3DSTATE_BTD {
     inline uint32_t &getRawData(const uint32_t index) {
         UNRECOVERABLE_IF(index >= 6);
         return TheStructure.RawData[index];
+    }
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
     }
     inline void setDispatchTimeoutCounter(const DISPATCH_TIMEOUT_COUNTER value) {
         TheStructure.Common.DispatchTimeoutCounter = value;
@@ -4488,28 +4531,28 @@ typedef struct tag_3DSTATE_BTD {
     inline CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS getControlsTheMaximumNumberOfOutstandingRayqueriesPerSs() const {
         return static_cast<CONTROLS_THE_MAXIMUM_NUMBER_OF_OUTSTANDING_RAYQUERIES_PER_SS>(TheStructure.Common.ControlsTheMaximumNumberOfOutstandingRayqueriesPerSs);
     }
-    inline void setDynamicStackManagementMechanismMissPenalty(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY value) { // patched
+    inline void setDynamicStackManagementMechanismMissPenalty(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY value) {
         TheStructure.Common.DynamicStackManagementMechanismMissPenalty = value;
     }
-    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY getDynamicStackManagementMechanismMissPenalty() const { // patched
+    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY getDynamicStackManagementMechanismMissPenalty() const {
         return static_cast<DYNAMIC_STACK_MANAGEMENT_MECHANISM_MISS_PENALTY>(TheStructure.Common.DynamicStackManagementMechanismMissPenalty);
     }
-    inline void setDynamicStackManagementMechanismHitReward(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD value) { // patched
+    inline void setDynamicStackManagementMechanismHitReward(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD value) {
         TheStructure.Common.DynamicStackManagementMechanismHitReward = value;
     }
-    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD getDynamicStackManagementMechanismHitReward() const { // patched
+    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD getDynamicStackManagementMechanismHitReward() const {
         return static_cast<DYNAMIC_STACK_MANAGEMENT_MECHANISM_HIT_REWARD>(TheStructure.Common.DynamicStackManagementMechanismHitReward);
     }
-    inline void setDynamicStackManagementMechanismScalingFactor(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR value) { // patched
+    inline void setDynamicStackManagementMechanismScalingFactor(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR value) {
         TheStructure.Common.DynamicStackManagementMechanismScalingFactor = value;
     }
-    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR getDynamicStackManagementMechanismScalingFactor() const { // patched
+    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR getDynamicStackManagementMechanismScalingFactor() const {
         return static_cast<DYNAMIC_STACK_MANAGEMENT_MECHANISM_SCALING_FACTOR>(TheStructure.Common.DynamicStackManagementMechanismScalingFactor);
     }
-    inline void setDynamicStackManagementMechanismReductionCap(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP value) { // patched
+    inline void setDynamicStackManagementMechanismReductionCap(const DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP value) {
         TheStructure.Common.DynamicStackManagementMechanismReductionCap = value;
     }
-    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP getDynamicStackManagementMechanismReductionCap() const { // patched
+    inline DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP getDynamicStackManagementMechanismReductionCap() const {
         return static_cast<DYNAMIC_STACK_MANAGEMENT_MECHANISM_REDUCTION_CAP>(TheStructure.Common.DynamicStackManagementMechanismReductionCap);
     }
     inline void setRtMemStructures64BModeEnable(const bool value) {
@@ -4530,30 +4573,22 @@ typedef struct tag_3DSTATE_BTD {
     inline PER_DSS_MEMORY_BACKED_BUFFER_SIZE getPerDssMemoryBackedBufferSize() const {
         return static_cast<PER_DSS_MEMORY_BACKED_BUFFER_SIZE>(TheStructure.Common.PerDssMemoryBackedBufferSize);
     }
-    typedef enum tagMEMORYBACKEDBUFFERBASEPOINTER {
-        MEMORYBACKEDBUFFERBASEPOINTER_BIT_SHIFT = 0xa,
-        MEMORYBACKEDBUFFERBASEPOINTER_ALIGN_SIZE = 0x400,
-    } MEMORYBACKEDBUFFERBASEPOINTER;
     inline void setMemoryBackedBufferBasePointer(const uint64_t value) {
         TheStructure.Common.MemoryBackedBufferBasePointer = value >> MEMORYBACKEDBUFFERBASEPOINTER_BIT_SHIFT;
     }
     inline uint64_t getMemoryBackedBufferBasePointer() const {
         return TheStructure.Common.MemoryBackedBufferBasePointer << MEMORYBACKEDBUFFERBASEPOINTER_BIT_SHIFT;
     }
-    typedef enum tagSCRATCHSPACEBUFFER {
-        SCRATCHSPACEBUFFER_BIT_SHIFT = 0x6,
-        SCRATCHSPACEBUFFER_ALIGN_SIZE = 0x40,
-    } SCRATCHSPACEBUFFER;
-    inline void setScratchSpaceBuffer(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xfffffff);
-        TheStructure.Common.ScratchSpaceBuffer = static_cast<uint32_t>(value) >> SCRATCHSPACEBUFFER_BIT_SHIFT;
+    inline void setScratchSpaceBuffer(const uint32_t value) {
+        UNRECOVERABLE_IF(value > 0xfffffffu);
+        TheStructure.Common.ScratchSpaceBuffer = value >> SCRATCHSPACEBUFFER_BIT_SHIFT;
     }
-    inline uint64_t getScratchSpaceBuffer() const {
+    inline uint32_t getScratchSpaceBuffer() const {
         return TheStructure.Common.ScratchSpaceBuffer << SCRATCHSPACEBUFFER_BIT_SHIFT;
     }
 } _3DSTATE_BTD;
 STATIC_ASSERT(24 == sizeof(_3DSTATE_BTD));
-STATIC_ASSERT(NEO::TypeTraits::isPodV<_3DSTATE_BTD>); // patched
+STATIC_ASSERT(NEO::TypeTraits::isPodV<_3DSTATE_BTD>);
 
 typedef struct tagGRF {
     union tagTheStructure {
@@ -5251,8 +5286,8 @@ typedef struct tagCOMPUTE_WALKER_2 {
         WALK_ORDER_WALK_012 = 0x0,
         WALK_ORDER_WALK_021 = 0x1,
         WALK_ORDER_WALK_102 = 0x2,
-        WALK_ORDER_WALK_120 = 0x3,
-        WALK_ORDER_WALK_201 = 0x4,
+        WALK_ORDER_WALK_201 = 0x3,
+        WALK_ORDER_WALK_120 = 0x4,
         WALK_ORDER_WALK_210 = 0x5,
     } WALK_ORDER;
     typedef enum tagEMIT_LOCAL {
@@ -6154,17 +6189,17 @@ typedef struct tagMI_SEMAPHORE_WAIT {
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
             // DWORD 1
             uint32_t SemaphoreDataDword;
-            // DWORD 2
+            // DWORD 2-3
             uint64_t Reserved_64 : BITFIELD_RANGE(0, 1);
             uint64_t SemaphoreAddress : BITFIELD_RANGE(2, 63);
             // DWORD 4
             uint32_t Reserved_128 : BITFIELD_RANGE(0, 1);
             uint32_t WaitTokenNumber : BITFIELD_RANGE(2, 9);
             uint32_t Reserved_138 : BITFIELD_RANGE(10, 31);
-            // DWORD 5, 6
-            uint64_t Padding : BITFIELD_RANGE(0, 63); // patched: 2 bytes of MI_NOOP padding to match MI_SEMAPHORE_WAIT_64 in size
+            // DWORD 5-6
+            uint64_t Padding : BITFIELD_RANGE(0, 63); // MI_NOOPs that pad the command to the MI_SEMAPHORE_WAIT_64 size
         } Common;
-        uint32_t RawData[7]; // patched
+        uint32_t RawData[7];
     } TheStructure;
     typedef enum tagDWORD_LENGTH {
         DWORD_LENGTH_EXCLUDES_DWORD_0_1 = 0x3,
@@ -6208,7 +6243,7 @@ typedef struct tagMI_SEMAPHORE_WAIT {
         TheStructure.Common.QueueSwitchMode = QUEUE_SWITCH_MODE_SWITCH_AFTER_COMMAND_IS_PARSED;
         TheStructure.Common.CompareOperation = COMPARE_OPERATION_SAD_GREATER_THAN_SDD;
         TheStructure.Common.WaitMode = WAIT_MODE_SIGNAL_MODE;
-        TheStructure.Common.RegisterPollMode = REGISTER_POLL_MODE_MEMORY_POLL; // patched
+        TheStructure.Common.RegisterPollMode = REGISTER_POLL_MODE_MEMORY_POLL;
         TheStructure.Common.MemoryType = MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS;
         TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_SEMAPHORE_WAIT;
         TheStructure.Common.CommandType = COMMAND_TYPE_MI_COMMAND;
@@ -6219,7 +6254,7 @@ typedef struct tagMI_SEMAPHORE_WAIT {
         return state;
     }
     inline uint32_t &getRawData(const uint32_t index) {
-        UNRECOVERABLE_IF(index >= 5);
+        UNRECOVERABLE_IF(index >= 7);
         return TheStructure.RawData[index];
     }
     inline void setQueueSwitchMode(const QUEUE_SWITCH_MODE value) {
@@ -6280,11 +6315,11 @@ typedef struct tagMI_SEMAPHORE_WAIT {
         SEMAPHOREADDRESS_BIT_SHIFT = 0x2,
         SEMAPHOREADDRESS_ALIGN_SIZE = 0x4,
     } SEMAPHOREADDRESS;
-    inline void setSemaphoreGraphicsAddress(const uint64_t value) {                    // patched
-        UNRECOVERABLE_IF((value >> SEMAPHOREADDRESS_BIT_SHIFT) > 0xffffffffffffffffL); // patched
+    inline void setSemaphoreGraphicsAddress(const uint64_t value) {
+        UNRECOVERABLE_IF((value >> SEMAPHOREADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.SemaphoreAddress = value >> SEMAPHOREADDRESS_BIT_SHIFT;
     }
-    inline uint64_t getSemaphoreGraphicsAddress() const { // patched
+    inline uint64_t getSemaphoreGraphicsAddress() const {
         return TheStructure.Common.SemaphoreAddress << SEMAPHOREADDRESS_BIT_SHIFT;
     }
     inline void setWaitTokenNumber(const uint32_t value) {
@@ -6315,12 +6350,12 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
             uint32_t MemoryType : BITFIELD_RANGE(22, 22);
             uint32_t MiCommandOpcode : BITFIELD_RANGE(23, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t SemaphoreDataDword;
-            // DWORD 3
+            // DWORD 3-4
             uint64_t Reserved_96 : BITFIELD_RANGE(0, 1);
             uint64_t SemaphoreAddress : BITFIELD_RANGE(2, 63);
-            // DWORD 5
+            // DWORD 5-6
             uint64_t SemaphoreToken;
         } Common;
         uint32_t RawData[7];
@@ -6340,10 +6375,6 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
         COMPARE_OPERATION_SAD_EQUAL_SDD = 0x4,
         COMPARE_OPERATION_SAD_NOT_EQUAL_SDD = 0x5,
     } COMPARE_OPERATION;
-    typedef enum tagWAIT_MODE { // patched
-        WAIT_MODE_SIGNAL_MODE = 0x0,
-        WAIT_MODE_POLLING_MODE = 0x1,
-    } WAIT_MODE;
     typedef enum tagREGISTER_POLL_MODE {
         REGISTER_POLL_MODE_MEMORY_POLL = 0x0,
         REGISTER_POLL_MODE_REGISTER_POLL = 0x1,
@@ -6357,21 +6388,19 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
         MEMORY_TYPE_GLOBAL_GRAPHICS_ADDRESS = 0x1,
     } MEMORY_TYPE;
     typedef enum tagMI_COMMAND_OPCODE {
-        MI_COMMAND_OPCODE_MI_SEMAPHORE_WAIT = 0x3b, // patched (name only): for compatibility between MI_SEMAPHORE_WAIT and MI_SEMAPHORE_WAIT_64
+        MI_COMMAND_OPCODE_MI_SEMAPHORE_WAIT = 0x3b,
     } MI_COMMAND_OPCODE;
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_MI_COMMAND = 0x0,
     } COMMAND_TYPE;
+    typedef enum tagSEMAPHOREADDRESS {
+        SEMAPHOREADDRESS_BIT_SHIFT = 0x2,
+        SEMAPHOREADDRESS_ALIGN_SIZE = 0x4,
+    } SEMAPHOREADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_EXCLUDES_DWORD_0_1;
-        TheStructure.Common.QueueSwitchMode = QUEUE_SWITCH_MODE_SWITCH_AFTER_COMMAND_IS_PARSED;
-        TheStructure.Common.CompareOperation = COMPARE_OPERATION_SAD_GREATER_THAN_SDD;
-        TheStructure.Common.RegisterPollMode = REGISTER_POLL_MODE_MEMORY_POLL; // patched
-        TheStructure.Common._64BCompareDisable = _64B_COMPARE_DISABLE_64B_COMPARE;
-        TheStructure.Common.MemoryType = MEMORY_TYPE_PER_PROCESS_GRAPHICS_ADDRESS;
-        TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_SEMAPHORE_WAIT; // patched
-        TheStructure.Common.CommandType = COMMAND_TYPE_MI_COMMAND;
+        TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_SEMAPHORE_WAIT;
     }
     static tagMI_SEMAPHORE_WAIT_64 sInit() {
         MI_SEMAPHORE_WAIT_64 state;
@@ -6383,7 +6412,7 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
         return TheStructure.RawData[index];
     }
     inline void setSwTokenInfo(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0x7);
+        UNRECOVERABLE_IF(value > 0x7u);
         TheStructure.Common.SwTokenInfo = value;
     }
     inline uint32_t getSwTokenInfo() const {
@@ -6449,20 +6478,28 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
     inline MEMORY_TYPE getMemoryType() const {
         return static_cast<MEMORY_TYPE>(TheStructure.Common.MemoryType);
     }
+    inline void setMiCommandOpcode(const MI_COMMAND_OPCODE value) {
+        TheStructure.Common.MiCommandOpcode = value;
+    }
+    inline MI_COMMAND_OPCODE getMiCommandOpcode() const {
+        return static_cast<MI_COMMAND_OPCODE>(TheStructure.Common.MiCommandOpcode);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setSemaphoreDataDword(const uint64_t value) {
         TheStructure.Common.SemaphoreDataDword = value;
     }
     inline uint64_t getSemaphoreDataDword() const {
         return TheStructure.Common.SemaphoreDataDword;
     }
-    typedef enum tagSEMAPHOREADDRESS {
-        SEMAPHOREADDRESS_BIT_SHIFT = 0x2,
-        SEMAPHOREADDRESS_ALIGN_SIZE = 0x4,
-    } SEMAPHOREADDRESS;
-    inline void setSemaphoreGraphicsAddress(const uint64_t value) { // patched
+    inline void setSemaphoreGraphicsAddress(const uint64_t value) {
         TheStructure.Common.SemaphoreAddress = value >> SEMAPHOREADDRESS_BIT_SHIFT;
     }
-    inline uint64_t getSemaphoreGraphicsAddress() const { // patched
+    inline uint64_t getSemaphoreGraphicsAddress() const {
         return TheStructure.Common.SemaphoreAddress << SEMAPHOREADDRESS_BIT_SHIFT;
     }
     inline void setSemaphoreToken(const uint64_t value) {
@@ -6471,10 +6508,6 @@ typedef struct tagMI_SEMAPHORE_WAIT_64 {
     inline uint64_t getSemaphoreToken() const {
         return TheStructure.Common.SemaphoreToken;
     }
-    inline WAIT_MODE getWaitMode() const {
-        return WAIT_MODE_POLLING_MODE; // patched - 64-bit semaphore always pool
-    }
-
 } MI_SEMAPHORE_WAIT_64;
 STATIC_ASSERT(28 == sizeof(MI_SEMAPHORE_WAIT_64));
 
@@ -6717,12 +6750,9 @@ typedef struct tagPIPELINE_SELECT {
         struct tagCommon {
             // DWORD 0
             uint32_t PipelineSelection : BITFIELD_RANGE(0, 1);
-            uint32_t RenderSliceCommonPowerGateEnable : BITFIELD_RANGE(2, 2);
-            uint32_t RenderSamplerPowerGateEnable : BITFIELD_RANGE(3, 3);
-            uint32_t Reserved_4 : BITFIELD_RANGE(4, 4);
+            uint32_t Reserved_2 : BITFIELD_RANGE(2, 4);
             uint32_t EnableComputeTo3DPerformanceMode : BITFIELD_RANGE(5, 5);
-            uint32_t Reserved_6 : BITFIELD_RANGE(6, 6);
-            uint32_t Reserved_7 : BITFIELD_RANGE(7, 7);
+            uint32_t Reserved_6 : BITFIELD_RANGE(6, 7);
             uint32_t MaskBits : BITFIELD_RANGE(8, 15);
             uint32_t _3DCommandSubOpcode : BITFIELD_RANGE(16, 23);
             uint32_t _3DCommandOpcode : BITFIELD_RANGE(24, 26);
@@ -6749,7 +6779,6 @@ typedef struct tagPIPELINE_SELECT {
     } COMMAND_TYPE;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
-        TheStructure.Common.PipelineSelection = PIPELINE_SELECTION_3D;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_PIPELINE_SELECT;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
         TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_SINGLE_DW;
@@ -6770,18 +6799,6 @@ typedef struct tagPIPELINE_SELECT {
     inline PIPELINE_SELECTION getPipelineSelection() const {
         return static_cast<PIPELINE_SELECTION>(TheStructure.Common.PipelineSelection);
     }
-    inline void setRenderSliceCommonPowerGateEnable(const bool value) {
-        TheStructure.Common.RenderSliceCommonPowerGateEnable = value;
-    }
-    inline bool getRenderSliceCommonPowerGateEnable() const {
-        return TheStructure.Common.RenderSliceCommonPowerGateEnable;
-    }
-    inline void setRenderSamplerPowerGateEnable(const bool value) {
-        TheStructure.Common.RenderSamplerPowerGateEnable = value;
-    }
-    inline bool getRenderSamplerPowerGateEnable() const {
-        return TheStructure.Common.RenderSamplerPowerGateEnable;
-    }
     inline void setEnableComputeTo3DPerformanceMode(const bool value) {
         TheStructure.Common.EnableComputeTo3DPerformanceMode = value;
     }
@@ -6789,11 +6806,35 @@ typedef struct tagPIPELINE_SELECT {
         return TheStructure.Common.EnableComputeTo3DPerformanceMode;
     }
     inline void setMaskBits(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xff);
+        UNRECOVERABLE_IF(value > 0xffu);
         TheStructure.Common.MaskBits = value;
     }
     inline uint32_t getMaskBits() const {
         return TheStructure.Common.MaskBits;
+    }
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
     }
 } PIPELINE_SELECT;
 STATIC_ASSERT(4 == sizeof(PIPELINE_SELECT));
@@ -6813,7 +6854,7 @@ typedef struct tagSTATE_COMPUTE_MODE {
             uint32_t NpZAsyncThrottleSettings : BITFIELD_RANGE(3, 4);
             uint32_t LscSamplerBackingThreshold : BITFIELD_RANGE(5, 6);
             uint32_t AsyncComputeThreadLimit : BITFIELD_RANGE(7, 9);
-            uint32_t EnableVariableRegisterSizeAllocation_Vrt : BITFIELD_RANGE(10, 10);
+            uint32_t EnableVariableRegisterSizeAllocationVrt : BITFIELD_RANGE(10, 10);
             uint32_t Reserved_43 : BITFIELD_RANGE(11, 11);
             uint32_t EnablePipelinedEuThreadArbitration : BITFIELD_RANGE(12, 12);
             uint32_t EuThreadSchedulingMode : BITFIELD_RANGE(13, 14);
@@ -6865,11 +6906,11 @@ typedef struct tagSTATE_COMPUTE_MODE {
         NP_Z_ASYNC_THROTTLE_SETTINGS_MAX_40 = 0x2,
         NP_Z_ASYNC_THROTTLE_SETTINGS_MAX_48 = 0x3,
     } NP_Z_ASYNC_THROTTLE_SETTINGS;
-    typedef enum tagLSC_SAMPLER_BACKING_THRESHOLD { // patched
-        LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_0 = 0x0,
-        LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_1 = 0x1,
-        LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_2 = 0x2,
-        LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_3 = 0x3,
+    typedef enum tagLSC_SAMPLER_BACKING_THRESHOLD {
+        LSC_SAMPLER_BACKING_THRESHOLD_THRESHOLD_LEVEL0 = 0x0,
+        LSC_SAMPLER_BACKING_THRESHOLD_THRESHOLD_LEVEL1 = 0x1,
+        LSC_SAMPLER_BACKING_THRESHOLD_THRESHOLD_LEVEL2 = 0x2,
+        LSC_SAMPLER_BACKING_THRESHOLD_THRESHOLD_LEVEL3 = 0x3,
     } LSC_SAMPLER_BACKING_THRESHOLD;
     typedef enum tagASYNC_COMPUTE_THREAD_LIMIT {
         ASYNC_COMPUTE_THREAD_LIMIT_DISABLED = 0x0,
@@ -6907,56 +6948,16 @@ typedef struct tagSTATE_COMPUTE_MODE {
         UAV_COHERENCY_MODE_DRAIN_DATAPORT_MODE = 0x0,
         UAV_COHERENCY_MODE_FLUSH_DATAPORT_L1 = 0x1,
     } UAV_COHERENCY_MODE;
-    typedef enum tagOUT_OF_BOUNDARIES_IN_TRANSLATION_EXCEPTION_ENABLE {
-        OUT_OF_BOUNDARIES_IN_TRANSLATION_EXCEPTION_ENABLE_DISABLE = 0x0,
-        OUT_OF_BOUNDARIES_IN_TRANSLATION_EXCEPTION_ENABLE_ENABLE = 0x1,
-    } OUT_OF_BOUNDARIES_IN_TRANSLATION_EXCEPTION_ENABLE;
-    typedef enum tagPAGE_FAULT_EXCEPTION_ENABLE {
-        PAGE_FAULT_EXCEPTION_ENABLE_DISABLE = 0x0,
-        PAGE_FAULT_EXCEPTION_ENABLE_ENABLE = 0x1,
-    } PAGE_FAULT_EXCEPTION_ENABLE;
-    typedef enum tagSYSTEM_MEMORY_READ_FENCE_ENABLE {
-        SYSTEM_MEMORY_READ_FENCE_ENABLE_DISABLE = 0x0,
-        SYSTEM_MEMORY_READ_FENCE_ENABLE_ENABLE = 0x1,
-    } SYSTEM_MEMORY_READ_FENCE_ENABLE;
     typedef enum tagTDL_ROW_ARBITRATION_POLICY {
         TDL_ROW_ARBITRATION_POLICY_LEGACY_ROUND_ROBIN = 0x0,
         TDL_ROW_ARBITRATION_POLICY_ORDERED_ROUND_ROBIN = 0x1,
     } TDL_ROW_ARBITRATION_POLICY;
-    typedef enum tagMEMORY_EXCEPTION_ENABLE {
-        MEMORY_EXCEPTION_ENABLE_DISABLE = 0x0,
-        MEMORY_EXCEPTION_ENABLE_ENABLE = 0x1,
-    } MEMORY_EXCEPTION_ENABLE;
-    typedef enum tagENABLE_BREAKPOINTS {
-        ENABLE_BREAKPOINTS_DISABLE = 0x0,
-        ENABLE_BREAKPOINTS_ENABLE = 0x1,
-    } ENABLE_BREAKPOINTS;
-    typedef enum tagENABLE_FORCE_EXTERNAL_HALT_AND_FORCE_EXCEPTION {
-        ENABLE_FORCE_EXTERNAL_HALT_AND_FORCE_EXCEPTION_DISABLE = 0x0,
-        ENABLE_FORCE_EXTERNAL_HALT_AND_FORCE_EXCEPTION_ENABLE = 0x1,
-    } ENABLE_FORCE_EXTERNAL_HALT_AND_FORCE_EXCEPTION;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_EXCLUDES_DWORD_0_1;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_STATE_COMPUTE_MODE;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
-        TheStructure.Common.ZPassAsyncComputeThreadLimit = Z_PASS_ASYNC_COMPUTE_THREAD_LIMIT_MAX_60;
-        TheStructure.Common.LscSamplerBackingThreshold = LSC_SAMPLER_BACKING_THRESHOLD_LEVEL_0; // patched
-        TheStructure.Common.AsyncComputeThreadLimit = ASYNC_COMPUTE_THREAD_LIMIT_DISABLED;
-        TheStructure.Common.EuThreadSchedulingMode = EU_THREAD_SCHEDULING_MODE_HW_DEFAULT;
-        TheStructure.Common.MidthreadPreemptionDelayTimer = MIDTHREAD_PREEMPTION_DELAY_TIMER_MTP_TIMER_VAL_0;
-        TheStructure.Common.MidthreadPreemptionOverdispatchThreadGroupCount = MIDTHREAD_PREEMPTION_OVERDISPATCH_THREAD_GROUP_COUNT_OD_TG_M2;
-        TheStructure.Common.MidthreadPreemptionOverdispatchTestMode = MIDTHREAD_PREEMPTION_OVERDISPATCH_TEST_MODE_REGULAR;
-        TheStructure.Common.UavCoherencyMode = UAV_COHERENCY_MODE_DRAIN_DATAPORT_MODE;
-        TheStructure.Common.OutOfBoundariesInTranslationExceptionEnable = OUT_OF_BOUNDARIES_IN_TRANSLATION_EXCEPTION_ENABLE_DISABLE;
-        TheStructure.Common.PageFaultExceptionEnable = PAGE_FAULT_EXCEPTION_ENABLE_DISABLE;
-        TheStructure.Common.SystemMemoryReadFenceEnable = SYSTEM_MEMORY_READ_FENCE_ENABLE_DISABLE;
-        TheStructure.Common.TdlRowArbitrationPolicy = TDL_ROW_ARBITRATION_POLICY_LEGACY_ROUND_ROBIN;
-        TheStructure.Common.MemoryExceptionEnable = MEMORY_EXCEPTION_ENABLE_DISABLE;
-        TheStructure.Common.EnableBreakpoints = ENABLE_BREAKPOINTS_DISABLE;
-        TheStructure.Common.EnableForceExternalHaltAndForceException = ENABLE_FORCE_EXTERNAL_HALT_AND_FORCE_EXCEPTION_DISABLE;
     }
     static tagSTATE_COMPUTE_MODE sInit() {
         STATE_COMPUTE_MODE state;
@@ -6966,6 +6967,30 @@ typedef struct tagSTATE_COMPUTE_MODE {
     inline uint32_t &getRawData(const uint32_t index) {
         UNRECOVERABLE_IF(index >= 3);
         return TheStructure.RawData[index];
+    }
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
     }
     inline void setZPassAsyncComputeThreadLimit(const Z_PASS_ASYNC_COMPUTE_THREAD_LIMIT value) {
         TheStructure.Common.ZPassAsyncComputeThreadLimit = value;
@@ -6992,10 +7017,10 @@ typedef struct tagSTATE_COMPUTE_MODE {
         return static_cast<ASYNC_COMPUTE_THREAD_LIMIT>(TheStructure.Common.AsyncComputeThreadLimit);
     }
     inline void setEnableVariableRegisterSizeAllocationVrt(const bool value) {
-        TheStructure.Common.EnableVariableRegisterSizeAllocation_Vrt = value;
+        TheStructure.Common.EnableVariableRegisterSizeAllocationVrt = value;
     }
     inline bool getEnableVariableRegisterSizeAllocationVrt() const {
-        return TheStructure.Common.EnableVariableRegisterSizeAllocation_Vrt;
+        return TheStructure.Common.EnableVariableRegisterSizeAllocationVrt;
     }
     inline void setEnablePipelinedEuThreadArbitration(const bool value) {
         TheStructure.Common.EnablePipelinedEuThreadArbitration = value;
@@ -7016,7 +7041,7 @@ typedef struct tagSTATE_COMPUTE_MODE {
         return TheStructure.Common.LargeGrfMode;
     }
     inline void setMask1(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xffff);
+        UNRECOVERABLE_IF(value > 0xffffu);
         TheStructure.Common.Mask1 = value;
     }
     inline uint32_t getMask1() const {
@@ -7046,23 +7071,23 @@ typedef struct tagSTATE_COMPUTE_MODE {
     inline UAV_COHERENCY_MODE getUavCoherencyMode() const {
         return static_cast<UAV_COHERENCY_MODE>(TheStructure.Common.UavCoherencyMode);
     }
-    inline void setOutOfBoundariesInTranslationExceptionEnable(const bool value) { // patched
+    inline void setOutOfBoundariesInTranslationExceptionEnable(const bool value) {
         TheStructure.Common.OutOfBoundariesInTranslationExceptionEnable = value;
     }
-    inline bool getOutOfBoundariesInTranslationExceptionEnable() const { // patched
+    inline bool getOutOfBoundariesInTranslationExceptionEnable() const {
         return TheStructure.Common.OutOfBoundariesInTranslationExceptionEnable;
     }
-    inline void setPageFaultExceptionEnable(const bool value) { // patched
+    inline void setPageFaultExceptionEnable(const bool value) {
         TheStructure.Common.PageFaultExceptionEnable = value;
     }
-    inline bool getPageFaultExceptionEnable() const { // patched
+    inline bool getPageFaultExceptionEnable() const {
         return TheStructure.Common.PageFaultExceptionEnable;
     }
-    inline void setSystemMemoryReadFenceEnable(const bool value) { // patched
+    inline void setSystemMemoryReadFenceEnable(const bool value) {
         TheStructure.Common.SystemMemoryReadFenceEnable = value;
     }
-    inline SYSTEM_MEMORY_READ_FENCE_ENABLE getSystemMemoryReadFenceEnable() const {
-        return static_cast<SYSTEM_MEMORY_READ_FENCE_ENABLE>(TheStructure.Common.SystemMemoryReadFenceEnable);
+    inline bool getSystemMemoryReadFenceEnable() const {
+        return TheStructure.Common.SystemMemoryReadFenceEnable;
     }
     inline void setTdlRowArbitrationPolicy(const TDL_ROW_ARBITRATION_POLICY value) {
         TheStructure.Common.TdlRowArbitrationPolicy = value;
@@ -7070,26 +7095,26 @@ typedef struct tagSTATE_COMPUTE_MODE {
     inline TDL_ROW_ARBITRATION_POLICY getTdlRowArbitrationPolicy() const {
         return static_cast<TDL_ROW_ARBITRATION_POLICY>(TheStructure.Common.TdlRowArbitrationPolicy);
     }
-    inline void setMemoryExceptionEnable(const bool value) { // patched
+    inline void setMemoryExceptionEnable(const bool value) {
         TheStructure.Common.MemoryExceptionEnable = value;
     }
-    inline bool getMemoryExceptionEnable() const { // patched
+    inline bool getMemoryExceptionEnable() const {
         return TheStructure.Common.MemoryExceptionEnable;
     }
-    inline void setEnableBreakpoints(const bool value) { // patched
+    inline void setEnableBreakpoints(const bool value) {
         TheStructure.Common.EnableBreakpoints = value;
     }
-    inline bool getEnableBreakpoints() const { // patched
+    inline bool getEnableBreakpoints() const {
         return TheStructure.Common.EnableBreakpoints;
     }
-    inline void setEnableForceExternalHaltAndForceException(const bool value) { // patched
+    inline void setEnableForceExternalHaltAndForceException(const bool value) {
         TheStructure.Common.EnableForceExternalHaltAndForceException = value;
     }
-    inline bool getEnableForceExternalHaltAndForceException() const { // patched
+    inline bool getEnableForceExternalHaltAndForceException() const {
         return TheStructure.Common.EnableForceExternalHaltAndForceException;
     }
     inline void setMask2(const uint32_t value) {
-        UNRECOVERABLE_IF(value > 0xffff);
+        UNRECOVERABLE_IF(value > 0xffffu);
         TheStructure.Common.Mask2 = value;
     }
     inline uint32_t getMask2() const {
@@ -7119,17 +7144,14 @@ typedef struct tagMI_MEM_FENCE {
         MI_COMMAND_SUB_OPCODE_MI_MEM_FENCE = 0x0,
     } MI_COMMAND_SUB_OPCODE;
     typedef enum tagMI_COMMAND_OPCODE {
-        MI_COMMAND_OPCODE_MI_EXTENDED = 0x9,
+        MI_COMMAND_OPCODE_MI_EXTENDED_1DW = 0x9,
     } MI_COMMAND_OPCODE;
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_MI_COMMAND = 0x0,
     } COMMAND_TYPE;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
-        TheStructure.Common.FenceType = FENCE_TYPE_RELEASE_FENCE;
-        TheStructure.Common.MiCommandSubOpcode = MI_COMMAND_SUB_OPCODE_MI_MEM_FENCE;
-        TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_EXTENDED;
-        TheStructure.Common.CommandType = COMMAND_TYPE_MI_COMMAND;
+        TheStructure.Common.MiCommandOpcode = MI_COMMAND_OPCODE_MI_EXTENDED_1DW;
     }
     static tagMI_MEM_FENCE sInit() {
         MI_MEM_FENCE state;
@@ -7152,6 +7174,18 @@ typedef struct tagMI_MEM_FENCE {
     inline MI_COMMAND_SUB_OPCODE getMiCommandSubOpcode() const {
         return static_cast<MI_COMMAND_SUB_OPCODE>(TheStructure.Common.MiCommandSubOpcode);
     }
+    inline void setMiCommandOpcode(const MI_COMMAND_OPCODE value) {
+        TheStructure.Common.MiCommandOpcode = value;
+    }
+    inline MI_COMMAND_OPCODE getMiCommandOpcode() const {
+        return static_cast<MI_COMMAND_OPCODE>(TheStructure.Common.MiCommandOpcode);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
 } MI_MEM_FENCE;
 STATIC_ASSERT(4 == sizeof(MI_MEM_FENCE));
 
@@ -7166,7 +7200,7 @@ typedef struct tagSTATE_SYSTEM_MEM_FENCE_ADDRESS {
             uint32_t _3DCommandOpcode : BITFIELD_RANGE(24, 26);
             uint32_t CommandSubtype : BITFIELD_RANGE(27, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t Reserved_32 : BITFIELD_RANGE(0, 11);
             uint64_t SystemMemoryFenceAddress : BITFIELD_RANGE(12, 63);
         } Common;
@@ -7182,17 +7216,20 @@ typedef struct tagSTATE_SYSTEM_MEM_FENCE_ADDRESS {
         _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED = 0x1,
     } _3D_COMMAND_OPCODE;
     typedef enum tagCOMMAND_SUBTYPE {
-        COMMAND_SUBTYPE_GFXPIPE_COMMON_ = 0x0,
+        COMMAND_SUBTYPE_GFXPIPE_COMMON = 0x0,
     } COMMAND_SUBTYPE;
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_GFXPIPE = 0x3,
     } COMMAND_TYPE;
+    typedef enum tagSYSTEMMEMORYFENCEADDRESS {
+        SYSTEMMEMORYFENCEADDRESS_BIT_SHIFT = 0xc,
+        SYSTEMMEMORYFENCEADDRESS_ALIGN_SIZE = 0x1000,
+    } SYSTEMMEMORYFENCEADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_LENGTH_1;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_STATE_SYSTEM_MEM_FENCE_ADDRESS;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON_;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
     }
     static tagSTATE_SYSTEM_MEM_FENCE_ADDRESS sInit() {
@@ -7210,12 +7247,31 @@ typedef struct tagSTATE_SYSTEM_MEM_FENCE_ADDRESS {
     inline bool getContextRestoreInvalid() const {
         return TheStructure.Common.ContextRestoreInvalid;
     }
-    typedef enum tagSYSTEMMEMORYFENCEADDRESS {
-        SYSTEMMEMORYFENCEADDRESS_BIT_SHIFT = 0xc,
-        SYSTEMMEMORYFENCEADDRESS_ALIGN_SIZE = 0x1000,
-    } SYSTEMMEMORYFENCEADDRESS;
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setSystemMemoryFenceAddress(const uint64_t value) {
-        UNRECOVERABLE_IF((value >> SYSTEMMEMORYFENCEADDRESS_BIT_SHIFT) > 0xffffffffffffffffL);
         TheStructure.Common.SystemMemoryFenceAddress = value >> SYSTEMMEMORYFENCEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getSystemMemoryFenceAddress() const {
@@ -7524,7 +7580,7 @@ typedef struct tagSTATE_SIP {
             uint32_t _3DCommandOpcode : BITFIELD_RANGE(24, 26);
             uint32_t CommandSubtype : BITFIELD_RANGE(27, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t Reserved_32 : BITFIELD_RANGE(0, 3);
             uint64_t SystemInstructionPointer : BITFIELD_RANGE(4, 63);
         } Common;
@@ -7545,12 +7601,15 @@ typedef struct tagSTATE_SIP {
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_GFXPIPE = 0x3,
     } COMMAND_TYPE;
+    typedef enum tagSYSTEMINSTRUCTIONPOINTER {
+        SYSTEMINSTRUCTIONPOINTER_BIT_SHIFT = 0x4,
+        SYSTEMINSTRUCTIONPOINTER_ALIGN_SIZE = 0x10,
+    } SYSTEMINSTRUCTIONPOINTER;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_DWORD_COUNT_N;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_STATE_SIP;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
     }
     static tagSTATE_SIP sInit() {
@@ -7562,12 +7621,31 @@ typedef struct tagSTATE_SIP {
         UNRECOVERABLE_IF(index >= 3);
         return TheStructure.RawData[index];
     }
-    typedef enum tagSYSTEMINSTRUCTIONPOINTER {
-        SYSTEMINSTRUCTIONPOINTER_BIT_SHIFT = 0x4,
-        SYSTEMINSTRUCTIONPOINTER_ALIGN_SIZE = 0x10,
-    } SYSTEMINSTRUCTIONPOINTER;
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setSystemInstructionPointer(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xffffffffffffffffL);
         TheStructure.Common.SystemInstructionPointer = value >> SYSTEMINSTRUCTIONPOINTER_BIT_SHIFT;
     }
     inline uint64_t getSystemInstructionPointer() const {
@@ -7580,22 +7658,18 @@ typedef struct tagSAMPLER_BORDER_COLOR_STATE {
     union tagTheStructure {
         struct tagCommon {
             // DWORD 0
-            float BorderColorRed;
+            uint32_t BorderColorRed;
             // DWORD 1
-            float BorderColorGreen;
+            uint32_t BorderColorGreen;
             // DWORD 2
-            float BorderColorBlue;
+            uint32_t BorderColorBlue;
             // DWORD 3
-            float BorderColorAlpha;
+            uint32_t BorderColorAlpha;
         } Common;
         uint32_t RawData[4];
     } TheStructure;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
-        TheStructure.Common.BorderColorRed = 0.0;
-        TheStructure.Common.BorderColorGreen = 0.0;
-        TheStructure.Common.BorderColorBlue = 0.0;
-        TheStructure.Common.BorderColorAlpha = 0.0;
     }
     static tagSAMPLER_BORDER_COLOR_STATE sInit() {
         SAMPLER_BORDER_COLOR_STATE state;
@@ -7606,28 +7680,28 @@ typedef struct tagSAMPLER_BORDER_COLOR_STATE {
         UNRECOVERABLE_IF(index >= 4);
         return TheStructure.RawData[index];
     }
-    inline void setBorderColorRed(const float value) {
+    inline void setBorderColorRed(const uint32_t value) {
         TheStructure.Common.BorderColorRed = value;
     }
-    inline float getBorderColorRed() const {
+    inline uint32_t getBorderColorRed() const {
         return TheStructure.Common.BorderColorRed;
     }
-    inline void setBorderColorGreen(const float value) {
+    inline void setBorderColorGreen(const uint32_t value) {
         TheStructure.Common.BorderColorGreen = value;
     }
-    inline float getBorderColorGreen() const {
+    inline uint32_t getBorderColorGreen() const {
         return TheStructure.Common.BorderColorGreen;
     }
-    inline void setBorderColorBlue(const float value) {
+    inline void setBorderColorBlue(const uint32_t value) {
         TheStructure.Common.BorderColorBlue = value;
     }
-    inline float getBorderColorBlue() const {
+    inline uint32_t getBorderColorBlue() const {
         return TheStructure.Common.BorderColorBlue;
     }
-    inline void setBorderColorAlpha(const float value) {
+    inline void setBorderColorAlpha(const uint32_t value) {
         TheStructure.Common.BorderColorAlpha = value;
     }
-    inline float getBorderColorAlpha() const {
+    inline uint32_t getBorderColorAlpha() const {
         return TheStructure.Common.BorderColorAlpha;
     }
 } SAMPLER_BORDER_COLOR_STATE;
@@ -7643,7 +7717,7 @@ typedef struct tagSTATE_CONTEXT_DATA_BASE_ADDRESS {
             uint32_t _3DCommandOpcode : BITFIELD_RANGE(24, 26);
             uint32_t CommandSubtype : BITFIELD_RANGE(27, 28);
             uint32_t CommandType : BITFIELD_RANGE(29, 31);
-            // DWORD 1
+            // DWORD 1-2
             uint64_t Reserved_32 : BITFIELD_RANGE(0, 11);
             uint64_t ContextDataBaseAddress : BITFIELD_RANGE(12, 63);
         } Common;
@@ -7659,17 +7733,20 @@ typedef struct tagSTATE_CONTEXT_DATA_BASE_ADDRESS {
         _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED = 0x1,
     } _3D_COMMAND_OPCODE;
     typedef enum tagCOMMAND_SUBTYPE {
-        COMMAND_SUBTYPE_GFXPIPE_COMMON_ = 0x0,
+        COMMAND_SUBTYPE_GFXPIPE_COMMON = 0x0,
     } COMMAND_SUBTYPE;
     typedef enum tagCOMMAND_TYPE {
         COMMAND_TYPE_GFXPIPE = 0x3,
     } COMMAND_TYPE;
+    typedef enum tagCONTEXTDATABASEADDRESS {
+        CONTEXTDATABASEADDRESS_BIT_SHIFT = 0xc,
+        CONTEXTDATABASEADDRESS_ALIGN_SIZE = 0x1000,
+    } CONTEXTDATABASEADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_LENGTH_1;
         TheStructure.Common._3DCommandSubOpcode = _3D_COMMAND_SUB_OPCODE_STATE_CONTEXT_DATA_BASE_ADDRESS;
         TheStructure.Common._3DCommandOpcode = _3D_COMMAND_OPCODE_GFXPIPE_NONPIPELINED;
-        TheStructure.Common.CommandSubtype = COMMAND_SUBTYPE_GFXPIPE_COMMON_;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFXPIPE;
     }
     static tagSTATE_CONTEXT_DATA_BASE_ADDRESS sInit() {
@@ -7681,12 +7758,31 @@ typedef struct tagSTATE_CONTEXT_DATA_BASE_ADDRESS {
         UNRECOVERABLE_IF(index >= 3);
         return TheStructure.RawData[index];
     }
-    typedef enum tagCONTEXTDATABASEADDRESS {
-        CONTEXTDATABASEADDRESS_BIT_SHIFT = 0xc,
-        CONTEXTDATABASEADDRESS_ALIGN_SIZE = 0x1000,
-    } CONTEXTDATABASEADDRESS;
+    inline void set3DCommandSubOpcode(const _3D_COMMAND_SUB_OPCODE value) {
+        TheStructure.Common._3DCommandSubOpcode = value;
+    }
+    inline _3D_COMMAND_SUB_OPCODE get3DCommandSubOpcode() const {
+        return static_cast<_3D_COMMAND_SUB_OPCODE>(TheStructure.Common._3DCommandSubOpcode);
+    }
+    inline void set3DCommandOpcode(const _3D_COMMAND_OPCODE value) {
+        TheStructure.Common._3DCommandOpcode = value;
+    }
+    inline _3D_COMMAND_OPCODE get3DCommandOpcode() const {
+        return static_cast<_3D_COMMAND_OPCODE>(TheStructure.Common._3DCommandOpcode);
+    }
+    inline void setCommandSubtype(const COMMAND_SUBTYPE value) {
+        TheStructure.Common.CommandSubtype = value;
+    }
+    inline COMMAND_SUBTYPE getCommandSubtype() const {
+        return static_cast<COMMAND_SUBTYPE>(TheStructure.Common.CommandSubtype);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
+    }
     inline void setContextDataBaseAddress(const uint64_t value) {
-        UNRECOVERABLE_IF(value > 0xffffffffffffffffL);
         TheStructure.Common.ContextDataBaseAddress = value >> CONTEXTDATABASEADDRESS_BIT_SHIFT;
     }
     inline uint64_t getContextDataBaseAddress() const {
@@ -7720,13 +7816,13 @@ typedef struct tagRESOURCE_BARRIER {
             uint32_t DepthCache : BITFIELD_RANGE(22, 22);
             uint32_t ColorCache : BITFIELD_RANGE(23, 23);
             uint32_t L1DataportUavFlush : BITFIELD_RANGE(24, 24);
-            uint32_t Texture_Ro : BITFIELD_RANGE(25, 25);
-            uint32_t State_Ro : BITFIELD_RANGE(26, 26);
-            uint32_t Vf_Ro : BITFIELD_RANGE(27, 27);
+            uint32_t TextureRo : BITFIELD_RANGE(25, 25);
+            uint32_t StateRo : BITFIELD_RANGE(26, 26);
+            uint32_t VfRo : BITFIELD_RANGE(27, 27);
             uint32_t AMFS : BITFIELD_RANGE(28, 28);
             uint32_t ConstantCache : BITFIELD_RANGE(29, 29);
             uint32_t Reserved_94 : BITFIELD_RANGE(30, 31);
-            // DWORD 3
+            // DWORD 3-4
             uint64_t Reserved_96 : BITFIELD_RANGE(0, 2);
             uint64_t BarrierIdAddress : BITFIELD_RANGE(3, 63);
         } Common;
@@ -7735,6 +7831,14 @@ typedef struct tagRESOURCE_BARRIER {
     typedef enum tagDWORD_LENGTH {
         DWORD_LENGTH_DWORD_COUNT_N = 0x3,
     } DWORD_LENGTH;
+    typedef enum tagQUEUE_DRAIN_MODE {
+        QUEUE_DRAIN_MODE_DRAIN_ALL_QUEUES = 0x0,
+        QUEUE_DRAIN_MODE_DRAIN_ONLY_CURRENT_QUEUE = 0x1,
+    } QUEUE_DRAIN_MODE;
+    typedef enum tagDISABLE_GO_SYNC_WITH_WALKER_POST_SYNC {
+        DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_ENSURE_GO_WITH_WALKER_POST_SYNC = 0x0,
+        DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC_IGNORE_GO_WITH_WALKER_POST_SYNC = 0x1,
+    } DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC;
     typedef enum tagOPCODE {
         OPCODE_RESOURCE_BARRIER = 0x3,
     } OPCODE;
@@ -7752,8 +7856,6 @@ typedef struct tagRESOURCE_BARRIER {
         WAIT_STAGE_RASTER = 0x20,
         WAIT_STAGE_DEPTH = 0x40,
         WAIT_STAGE_PIXEL = 0x80,
-        WAIT_STAGE_PROF = 0x100,
-        WAIT_STAGE_DECOUPLING_BUFFER = 0x200,
     } WAIT_STAGE;
     typedef enum tagSIGNAL_STAGE {
         SIGNAL_STAGE_NONE = 0x0,
@@ -7766,8 +7868,6 @@ typedef struct tagRESOURCE_BARRIER {
         SIGNAL_STAGE_RASTER = 0x20,
         SIGNAL_STAGE_DEPTH = 0x40,
         SIGNAL_STAGE_PIXEL = 0x80,
-        SIGNAL_STAGE_PROF = 0x100,
-        SIGNAL_STAGE_DECOUPLING_BUFFER = 0x200,
     } SIGNAL_STAGE;
     typedef enum tagBARRIER_TYPE {
         BARRIER_TYPE_IMMEDIATE = 0x0,
@@ -7775,15 +7875,16 @@ typedef struct tagRESOURCE_BARRIER {
         BARRIER_TYPE_WAIT = 0x2,
         BARRIER_TYPE_UAV = 0x3,
     } BARRIER_TYPE;
+    typedef enum tagBARRIERIDADDRESS {
+        BARRIERIDADDRESS_BIT_SHIFT = 0x3,
+        BARRIERIDADDRESS_ALIGN_SIZE = 0x8,
+    } BARRIERIDADDRESS;
     inline void init() {
         memset(&TheStructure, 0, sizeof(TheStructure));
         TheStructure.Common.DwordLength = DWORD_LENGTH_DWORD_COUNT_N;
+        TheStructure.Common.QueueDrainMode = true; // Manual generator override
         TheStructure.Common.Opcode = OPCODE_RESOURCE_BARRIER;
         TheStructure.Common.CommandType = COMMAND_TYPE_GFX_EXEC;
-        TheStructure.Common.WaitStage = WAIT_STAGE_NONE;
-        TheStructure.Common.SignalStage = SIGNAL_STAGE_NONE;
-        TheStructure.Common.BarrierType = BARRIER_TYPE_IMMEDIATE;
-        TheStructure.Common.QueueDrainMode = 1; // Patched
     }
     static tagRESOURCE_BARRIER sInit() {
         RESOURCE_BARRIER state;
@@ -7800,11 +7901,11 @@ typedef struct tagRESOURCE_BARRIER {
     inline bool getQueueDrainMode() const {
         return TheStructure.Common.QueueDrainMode;
     }
-    inline void setDisableGoSyncWithWalkerPostSync(const bool value) {
+    inline void setDisableGoSyncWithWalkerPostSync(const DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC value) {
         TheStructure.Common.DisableGoSyncWithWalkerPostSync = value;
     }
-    inline bool getDisableGoSyncWithWalkerPostSync() const {
-        return TheStructure.Common.DisableGoSyncWithWalkerPostSync;
+    inline DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC getDisableGoSyncWithWalkerPostSync() const {
+        return static_cast<DISABLE_GO_SYNC_WITH_WALKER_POST_SYNC>(TheStructure.Common.DisableGoSyncWithWalkerPostSync);
     }
     inline void setPredicateEnable(const bool value) {
         TheStructure.Common.PredicateEnable = value;
@@ -7817,6 +7918,12 @@ typedef struct tagRESOURCE_BARRIER {
     }
     inline OPCODE getOpcode() const {
         return static_cast<OPCODE>(TheStructure.Common.Opcode);
+    }
+    inline void setCommandType(const COMMAND_TYPE value) {
+        TheStructure.Common.CommandType = value;
+    }
+    inline COMMAND_TYPE getCommandType() const {
+        return static_cast<COMMAND_TYPE>(TheStructure.Common.CommandType);
     }
     inline void setWaitStage(const WAIT_STAGE value) {
         TheStructure.Common.WaitStage = value;
@@ -7861,22 +7968,22 @@ typedef struct tagRESOURCE_BARRIER {
         return TheStructure.Common.L1DataportUavFlush;
     }
     inline void setTextureRo(const bool value) {
-        TheStructure.Common.Texture_Ro = value;
+        TheStructure.Common.TextureRo = value;
     }
     inline bool getTextureRo() const {
-        return TheStructure.Common.Texture_Ro;
+        return TheStructure.Common.TextureRo;
     }
     inline void setStateRo(const bool value) {
-        TheStructure.Common.State_Ro = value;
+        TheStructure.Common.StateRo = value;
     }
     inline bool getStateRo() const {
-        return TheStructure.Common.State_Ro;
+        return TheStructure.Common.StateRo;
     }
     inline void setVfRo(const bool value) {
-        TheStructure.Common.Vf_Ro = value;
+        TheStructure.Common.VfRo = value;
     }
     inline bool getVfRo() const {
-        return TheStructure.Common.Vf_Ro;
+        return TheStructure.Common.VfRo;
     }
     inline void setAMFS(const bool value) {
         TheStructure.Common.AMFS = value;
@@ -7890,10 +7997,6 @@ typedef struct tagRESOURCE_BARRIER {
     inline bool getConstantCache() const {
         return TheStructure.Common.ConstantCache;
     }
-    typedef enum tagBARRIERIDADDRESS {
-        BARRIERIDADDRESS_BIT_SHIFT = 0x3,
-        BARRIERIDADDRESS_ALIGN_SIZE = 0x8,
-    } BARRIERIDADDRESS;
     inline void setBarrierIdAddress(const uint64_t value) {
         TheStructure.Common.BarrierIdAddress = value >> BARRIERIDADDRESS_BIT_SHIFT;
     }

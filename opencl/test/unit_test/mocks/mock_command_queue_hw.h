@@ -34,6 +34,7 @@ class MockCommandQueueHw : public CommandQueueHw<GfxFamily> {
     using BaseClass::deferredTimestampPackets;
     using BaseClass::getDevice;
     using BaseClass::gpgpuEngine;
+    using BaseClass::gpgpuQueueOwnershipTaken;
     using BaseClass::heaplessModeEnabled;
     using BaseClass::isBlitAuxTranslationRequired;
     using BaseClass::isCacheFlushOnNextBcsWriteRequired;
@@ -186,6 +187,8 @@ class MockCommandQueueHw : public CommandQueueHw<GfxFamily> {
 
     void enqueueHandlerHook(const unsigned int commandType, const MultiDispatchInfo &dispatchInfo) override {
         kernelParams = dispatchInfo.peekBuiltinOpParams();
+        srcSvmAllocationGpuAddressAtEnqueue = kernelParams.srcSvmAlloc ? kernelParams.srcSvmAlloc->getGpuAddress() : 0u;
+        dstSvmAllocationGpuAddressAtEnqueue = kernelParams.dstSvmAlloc ? kernelParams.dstSvmAlloc->getGpuAddress() : 0u;
         lastCommandType = commandType;
 
         for (auto &di : dispatchInfo) {
@@ -299,6 +302,8 @@ class MockCommandQueueHw : public CommandQueueHw<GfxFamily> {
     std::vector<Kernel *> lastEnqueuedKernels;
     MultiDispatchInfo storedMultiDispatchInfo;
     BuiltIn::OpParams kernelParams;
+    uint64_t srcSvmAllocationGpuAddressAtEnqueue = 0u;
+    uint64_t dstSvmAllocationGpuAddressAtEnqueue = 0u;
     size_t enqueueWriteImageCounter = 0;
     size_t enqueueReadImageCounter = 0;
     std::atomic<size_t> enqueueWriteBufferCounter = 0;

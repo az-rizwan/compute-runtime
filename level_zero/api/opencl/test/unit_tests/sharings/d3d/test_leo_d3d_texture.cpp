@@ -5,6 +5,7 @@
  *
  */
 
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/test/common/test_macros/test.h"
 
@@ -149,17 +150,6 @@ class MockD3D11TextureSharingFunctions : public D3DSharingFunctions<D3DTypesHelp
     D3D11_TEXTURE3D_DESC texture3dDescToReturn = {};
     uint32_t createTexture2dCalled = 0u;
     uint32_t createTexture3dCalled = 0u;
-};
-
-struct ImageDescCapturingContext : public CapturingContext {
-    using CapturingContext::CapturingContext;
-
-    ze_result_t createImage(ze_device_handle_t hDevice, const ze_image_desc_t *desc, ze_image_handle_t *phImage) override {
-        capturedImageDescs.push_back(*desc);
-        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-    }
-
-    std::vector<ze_image_desc_t> capturedImageDescs;
 };
 
 struct D3D11TextureCreateTest : public Test<OclFixture> {

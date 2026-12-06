@@ -10,8 +10,8 @@
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/gmm_lib.h"
+#include "shared/source/helpers/pipe_control_traits.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
-#include "shared/source/utilities/idlist.h"
 #include "shared/test/common/cmd_parse/hw_parse.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/engine_descriptor_helper.h"
@@ -46,7 +46,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, wh
         ASSERT_NE(nullptr, bindingTablePoolAlloc);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ssh.getCpuBase()), bindingTablePoolAlloc->getBindingTablePoolBaseAddress());
         EXPECT_EQ(ssh.getHeapSizeInPages(), bindingTablePoolAlloc->getBindingTablePoolBufferSize());
-        EXPECT_EQ(pDevice->getGmmHelper()->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER),
+        EXPECT_EQ(pDevice->getGmmHelper()->getL3EnabledMOCS(),
                   bindingTablePoolAlloc->getSurfaceObjectControlStateIndexToMocsTables());
     }
 }
@@ -69,9 +69,23 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, wh
         ASSERT_NE(nullptr, bindingTablePoolAlloc);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ssh.getCpuBase()), bindingTablePoolAlloc->getBindingTablePoolBaseAddress());
         EXPECT_EQ(ssh.getHeapSizeInPages(), bindingTablePoolAlloc->getBindingTablePoolBufferSize());
-        EXPECT_EQ(pDevice->getGmmHelper()->getMOCS(GMM_RESOURCE_USAGE_OCL_SYSTEM_MEMORY_BUFFER_CACHELINE_MISALIGNED),
+        EXPECT_EQ(pDevice->getGmmHelper()->getUncachedMOCS(),
                   bindingTablePoolAlloc->getSurfaceObjectControlStateIndexToMocsTables());
     }
+}
+
+HWTEST2_F(CommandStreamReceiverFlushTaskXeHPAndLaterTests, givenInternalHeapForcedUncachedWhenReprogrammingSshThenBindingTablePoolIsProgrammedWithCachingOff, IsXeCore) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ForceUncachedGmmUsageType.set(1llu << (static_cast<int64_t>(AllocationType::internalHeap) - 1));
+    auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
+    auto gmmHelper = pDevice->getGmmHelper();
+
+    flushTask(commandStreamReceiver);
+    parseCommands<FamilyType>(commandStreamReceiver.getCS(0));
+    auto bindingTablePoolAlloc = getCommand<typename FamilyType::_3DSTATE_BINDING_TABLE_POOL_ALLOC>();
+    ASSERT_NE(nullptr, bindingTablePoolAlloc);
+    EXPECT_NE(gmmHelper->getL3EnabledMOCS(), gmmHelper->getUncachedMOCS());
+    EXPECT_EQ(gmmHelper->getUncachedMOCS(), bindingTablePoolAlloc->getSurfaceObjectControlStateIndexToMocsTables());
 }
 
 HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, whenNotReprogrammingSshThenBindingTablePoolIsNotProgrammed) {
@@ -91,7 +105,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, wh
         ASSERT_NE(nullptr, bindingTablePoolAlloc);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ssh.getCpuBase()), bindingTablePoolAlloc->getBindingTablePoolBaseAddress());
         EXPECT_EQ(ssh.getHeapSizeInPages(), bindingTablePoolAlloc->getBindingTablePoolBufferSize());
-        EXPECT_EQ(pDevice->getGmmHelper()->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER),
+        EXPECT_EQ(pDevice->getGmmHelper()->getL3EnabledMOCS(),
                   bindingTablePoolAlloc->getSurfaceObjectControlStateIndexToMocsTables());
 
         auto offset = commandStreamReceiver.getCS(0).getUsed();
@@ -198,7 +212,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, wh
         ASSERT_NE(nullptr, bindingTablePoolAlloc);
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ssh.getCpuBase()), bindingTablePoolAlloc->getBindingTablePoolBaseAddress());
         EXPECT_EQ(ssh.getHeapSizeInPages(), bindingTablePoolAlloc->getBindingTablePoolBufferSize());
-        EXPECT_EQ(pDevice->getGmmHelper()->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER),
+        EXPECT_EQ(pDevice->getGmmHelper()->getL3EnabledMOCS(),
                   bindingTablePoolAlloc->getSurfaceObjectControlStateIndexToMocsTables());
 
         auto offset = commandStreamReceiver.getCS(0).getUsed();
@@ -238,11 +252,13 @@ HWTEST2_F(CommandStreamReceiverFlushTaskXeHPAndLaterTests, whenFlushAllCachesVar
     }
 
     EXPECT_TRUE(pipeControl->getDcFlushEnable());
-    EXPECT_TRUE(pipeControl->getRenderTargetCacheFlushEnable());
     EXPECT_TRUE(pipeControl->getInstructionCacheInvalidateEnable());
     EXPECT_TRUE(pipeControl->getTextureCacheInvalidationEnable());
-    EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
-    EXPECT_TRUE(pipeControl->getVfCacheInvalidationEnable());
+    if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+        EXPECT_TRUE(pipeControl->getRenderTargetCacheFlushEnable());
+        EXPECT_TRUE(pipeControl->getPipeControlFlushEnable());
+        EXPECT_TRUE(pipeControl->getVfCacheInvalidationEnable());
+    }
     EXPECT_TRUE(pipeControl->getConstantCacheInvalidationEnable());
     EXPECT_TRUE(pipeControl->getStateCacheInvalidationEnable());
     // XeHP+ only field
@@ -391,11 +407,13 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, Wh
             EXPECT_EQ(1, counterPC);
             EXPECT_EQ(bool(pipeControl->getCommandStreamerStallEnable()), true);
             EXPECT_EQ(bool(pipeControl->getDcFlushEnable()), true);
-            EXPECT_EQ(bool(pipeControl->getRenderTargetCacheFlushEnable()), true);
             EXPECT_EQ(bool(pipeControl->getInstructionCacheInvalidateEnable()), true);
             EXPECT_EQ(bool(pipeControl->getTextureCacheInvalidationEnable()), true);
-            EXPECT_EQ(bool(pipeControl->getPipeControlFlushEnable()), true);
-            EXPECT_EQ(bool(pipeControl->getVfCacheInvalidationEnable()), true);
+            if constexpr (UsesRenderPipeControlFlags<FamilyType>) {
+                EXPECT_EQ(bool(pipeControl->getRenderTargetCacheFlushEnable()), true);
+                EXPECT_EQ(bool(pipeControl->getPipeControlFlushEnable()), true);
+                EXPECT_EQ(bool(pipeControl->getVfCacheInvalidationEnable()), true);
+            }
             EXPECT_EQ(bool(pipeControl->getConstantCacheInvalidationEnable()), true);
             EXPECT_EQ(bool(pipeControl->getStateCacheInvalidationEnable()), true);
             EXPECT_EQ(bool(pipeControl->getTlbInvalidate()), true);
@@ -464,7 +482,7 @@ HWCMDTEST_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLaterTests, Wh
     if constexpr (FamilyType::isHeaplessRequired() == false) {
         typedef typename FamilyType::STATE_BASE_ADDRESS STATE_BASE_ADDRESS;
         auto gmmHelper = pDevice->getGmmHelper();
-        auto stateHeapMocs = gmmHelper->getMOCS(GMM_RESOURCE_USAGE_OCL_STATE_HEAP_BUFFER);
+        auto stateHeapMocs = gmmHelper->getL3EnabledMOCS();
         auto l1CacheOnMocs = gmmHelper->getL1EnabledMOCS();
         auto &commandStreamReceiver = pDevice->getUltCommandStreamReceiver<FamilyType>();
 
@@ -590,7 +608,7 @@ HWCMDTEST_TEMPLATED_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLate
 
     EXPECT_EQ(0u, mockCsr->flushCalledCount);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCmdBufferList().empty());
 
     // surfaces are non resident
     auto &surfacesForResidency = mockCsr->getResidencyAllocations();
@@ -633,8 +651,8 @@ HWCMDTEST_TEMPLATED_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLate
     EXPECT_EQ(0u, surfacesForResidency.size());
 
     auto &cmdBufferList = mockedSubmissionsAggregator->peekCommandBuffers();
-    EXPECT_FALSE(cmdBufferList.peekIsEmpty());
-    auto cmdBuffer = cmdBufferList.peekHead();
+    EXPECT_FALSE(cmdBufferList.empty());
+    auto cmdBuffer = cmdBufferList.front().get();
 
     // preemption allocation + sip kernel
     size_t csrSurfaceCount = (pDevice->getPreemptionMode() == PreemptionMode::MidThread) ? 2 : 0;
@@ -660,7 +678,7 @@ HWCMDTEST_TEMPLATED_F(IGFX_XE_HP_CORE, CommandStreamReceiverFlushTaskXeHPAndLate
     EXPECT_EQ(4u, mockCsr->recordedCommandBuffer->batchBuffer.startOffset);
     EXPECT_EQ(1u, mockCsr->flushCalledCount);
 
-    EXPECT_TRUE(mockedSubmissionsAggregator->peekCommandBuffers().peekIsEmpty());
+    EXPECT_TRUE(mockedSubmissionsAggregator->peekCommandBuffers().empty());
 
     EXPECT_EQ(0u, surfacesForResidency.size());
 

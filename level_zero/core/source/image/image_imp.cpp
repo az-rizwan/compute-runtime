@@ -28,6 +28,7 @@
 
 #include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/driver/driver_handle.h"
+#include "level_zero/core/source/image/image_allocation_cache.h"
 #include "level_zero/core/source/image/image_format_desc_helper.h"
 #include "level_zero/core/source/image/image_formats.h"
 
@@ -154,6 +155,11 @@ ze_result_t ImageImp::destroyPeerImages(const void *ptr, Device *device) {
 }
 
 ze_result_t ImageImp::createView(Device *device, const ze_image_desc_t *desc, ze_image_handle_t *pImage) {
+    if (this->imgInfo.imgDesc.imageType == NEO::ImageType::image1DBuffer) {
+        *pImage = nullptr;
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+
     auto gfxCoreFamily = device->getNEODevice()->getHardwareInfo().platform.eRenderCoreFamily;
 
     ImageAllocatorFn allocator = nullptr;
@@ -251,6 +257,7 @@ NEO::SurfaceStateInHeapInfo *ImageImp::allocateBindlessSlotCopy(std::unique_ptr<
     for (const auto slot : bindlessSlots) {
         copySurfaceStateToSSH(ptrOffset(surfaceStateInfo.ssPtr, surfaceStateSize * slot), 0u, slot, isMediaBlockArg && slot == NEO::BindlessImageSlot::image, mipLevel);
     }
+    rootDeviceEnvironment.getBindlessHeapsHelper()->markStateDirtyAfterReusedSlotWrite(surfaceStateInfo);
 
     slotCopy = std::make_unique<NEO::SurfaceStateInHeapInfo>(surfaceStateInfo);
     return slotCopy.get();
@@ -290,6 +297,7 @@ void ImageImp::writeMainBindlessSlots() {
     for (const auto slot : {NEO::BindlessImageSlot::image, NEO::BindlessImageSlot::implicitArgs, NEO::BindlessImageSlot::redescribedImage, NEO::BindlessImageSlot::packedImage}) {
         copySurfaceStateToSSH(ptrOffset(this->bindlessInfo->ssPtr, surfaceStateSize * slot), 0u, slot, false, 0u);
     }
+    rootDeviceEnvironment.getBindlessHeapsHelper()->markStateDirtyAfterReusedSlotWrite(*this->bindlessInfo);
     this->mainBindlessSlotsWritten = true;
 }
 
@@ -379,6 +387,8 @@ ze_result_t Image::create(Device *device, const ze_image_desc_t *desc, Image **p
         case ZE_IMAGE_FORMAT_LAYOUT_16_16_16:
             if (isImportedWin32Handle(desc)) {
                 result = ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+            } else if (desc->type == ZE_IMAGE_TYPE_BUFFER) {
+                result = ZE_RESULT_ERROR_UNSUPPORTED_IMAGE_FORMAT;
             } else {
                 ze_image_desc_t imgDesc = {};
                 getImageDescriptorFor3ChEmulation(desc, &imgDesc);

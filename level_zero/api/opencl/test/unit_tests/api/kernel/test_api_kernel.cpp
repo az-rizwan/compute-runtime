@@ -6,10 +6,14 @@
  */
 
 #include "shared/source/device_binary_format/zebin/zebin_elf.h"
+#include "shared/source/execution_environment/root_device_environment.h"
+#include "shared/source/helpers/hw_info.h"
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/source/kernel/kernel_descriptor.h"
 #include "shared/source/memory_manager/unified_memory_manager.h"
+#include "shared/source/unified_memory/usm_memory_support.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/test_macros/test.h"
@@ -29,6 +33,7 @@
 #include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/source/image/image_imp.h"
 #include "level_zero/core/source/module/module.h"
+#include "level_zero/core/test/unit_tests/mocks/mock_cmdlist.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_context.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_kernel.h"
 #include "level_zero/core/test/unit_tests/mocks/mock_module.h"
@@ -136,7 +141,7 @@ struct MockProgramForKernelNames : public Program {
 };
 
 struct MockL0KernelForSuggestedLocalWorkSize : public L0::ult::Mock<L0::KernelImp> {
-    MockL0KernelForSuggestedLocalWorkSize() {
+    explicit MockL0KernelForSuggestedLocalWorkSize(NEO::GmmHelper *gmmHelper) : L0::ult::Mock<L0::KernelImp>(gmmHelper) {
         this->privateState.kernelArgHandlers.resize(1);
     }
 };
@@ -148,7 +153,7 @@ struct GetKernelSuggestedLocalWorkSizeFixture : public Test<OclFixture> {
         cl_device_id clDevice = device;
         context = std::make_unique<Context>(nullptr, nullptr, 1, &clDevice, true);
         commandQueue = std::make_unique<CommandQueue>(context.get(), device, nullptr, nullptr);
-        l0Kernel = std::make_unique<MockL0KernelForSuggestedLocalWorkSize>();
+        l0Kernel = std::make_unique<MockL0KernelForSuggestedLocalWorkSize>(device->getDevice().getGmmHelper());
         l0Module = std::make_unique<L0::ult::Mock<L0::ult::Module>>(device->getL0Object(), nullptr);
         l0Kernel->setModule(l0Module.get());
         program = std::make_unique<Program>(context.get());
@@ -514,7 +519,7 @@ struct SvmKernelValidationFixture : public Test<OclFixture> {
         l0Context = std::make_unique<DriverBackedL0Context>(driverHandle.get());
         context = std::make_unique<Context>(nullptr, l0Context->toHandle(), 1, &clDeviceId, true);
         program = std::make_unique<Program>(context.get());
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0Kernel->privateState.kernelArgHandlers.resize(1);
         l0Kernel->checkPassedArgumentValues = true;
         l0Kernel->passedArgumentValues.resize(1);
@@ -536,6 +541,13 @@ struct SvmKernelValidationFixture : public Test<OclFixture> {
 
     void setArgAddressQualifier(NEO::KernelArgMetadata::AddressSpaceQualifier addressQualifier) {
         l0Kernel->descriptor.payloadMappings.explicitArgs[0].getTraits().addressQualifier = addressQualifier;
+    }
+
+    NEO::ResidencyContainer getExecInfoResidency(Kernel &leoKernel, uint32_t rootDeviceIndex) {
+        L0::ult::Mock<L0::ult::CommandList> commandList;
+        commandList.getCmdContainer().clearResidencyContainer();
+        leoKernel.addExecInfoAllocationsToResidency(commandList.toHandle(), rootDeviceIndex);
+        return commandList.getCmdContainer().getResidencyContainer();
     }
 
     ClDevice *clDevice = nullptr;
@@ -595,7 +607,7 @@ TEST_F(SvmKernelValidationFixture, givenFineGrainSystemWhenSetKernelExecInfoThen
     EXPECT_EQ(CL_INVALID_OPERATION, retVal);
 }
 
-TEST_F(SvmKernelValidationFixture, givenKnownSvmPointerWhenSetKernelExecInfoSvmPtrsThenSucceedsAndEnablesIndirectAccess) {
+TEST_F(SvmKernelValidationFixture, givenKnownSvmPointerWhenSetKernelExecInfoSvmPtrsThenSucceedsAndDoesNotEnableIndirectAccess) {
     constexpr uint64_t gpuAddress = 0x1000u;
     void *svmPtr = reinterpret_cast<void *>(gpuAddress);
     NEO::MockGraphicsAllocation mockAllocation(svmPtr, gpuAddress, 0x1000u);
@@ -608,11 +620,147 @@ TEST_F(SvmKernelValidationFixture, givenKnownSvmPointerWhenSetKernelExecInfoSvmP
     EXPECT_EQ(CL_SUCCESS, retVal);
 
     auto unifiedMemoryControls = l0Kernel->getUnifiedMemoryControls();
-    EXPECT_TRUE(unifiedMemoryControls.indirectDeviceAllocationsAllowed);
-    EXPECT_TRUE(unifiedMemoryControls.indirectHostAllocationsAllowed);
-    EXPECT_TRUE(unifiedMemoryControls.indirectSharedAllocationsAllowed);
+    EXPECT_FALSE(unifiedMemoryControls.indirectDeviceAllocationsAllowed);
+    EXPECT_FALSE(unifiedMemoryControls.indirectHostAllocationsAllowed);
+    EXPECT_FALSE(unifiedMemoryControls.indirectSharedAllocationsAllowed);
 
     context->getL0Object()->getDriverHandle()->getSvmAllocsManager()->removeSVMAlloc(allocData);
+}
+
+TEST_F(SvmKernelValidationFixture, givenSharedSystemPointerWhenSetKernelExecInfoSvmPtrsThenSucceedsAndNoAllocationIsMadeResident) {
+    DebugManagerStateRestore restore;
+    NEO::debugManager.flags.EnableSharedSystemUsmSupport.set(1);
+    NEO::debugManager.flags.EnableRecoverablePageFaults.set(1);
+    auto &hwInfo = *clDevice->getDevice().getRootDeviceEnvironment().getMutableHardwareInfo();
+    VariableBackup<uint64_t> sharedSystemMemCapabilities{&hwInfo.capabilityTable.sharedSystemMemCapabilities, uint64_t{UnifiedSharedMemoryFlags::access}};
+
+    void *systemPtr = reinterpret_cast<void *>(0x1000);
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &systemPtr));
+    EXPECT_TRUE(getExecInfoResidency(*kernel, 0u).empty());
+    EXPECT_TRUE(l0Kernel->privateState.execInfoUsesSystemMemory);
+    EXPECT_FALSE(l0Kernel->privateState.execInfoUsesImportedAllocation);
+}
+
+TEST_F(SvmKernelValidationFixture, givenKernelWithoutDetectedIndirectAccessWhenSetKernelExecInfoSvmPtrsThenAllocationIsMadeResidentWithoutIndirectAccess) {
+    constexpr uint64_t gpuAddress = 0x1000u;
+    void *svmPtr = reinterpret_cast<void *>(gpuAddress);
+    NEO::MockGraphicsAllocation mockAllocation(svmPtr, gpuAddress, 0x1000u);
+    NEO::SvmAllocationData allocData(0u);
+    allocData.size = 0x1000u;
+    allocData.gpuAllocations.addAllocation(&mockAllocation);
+    context->getL0Object()->getDriverHandle()->getSvmAllocsManager()->insertSVMAlloc(allocData);
+    l0Kernel->privateState.kernelHasIndirectAccess = false;
+
+    auto retVal = clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr);
+    EXPECT_EQ(CL_SUCCESS, retVal);
+    EXPECT_FALSE(l0Kernel->hasIndirectAllocationsAllowed());
+    const auto execInfoResidency = getExecInfoResidency(*kernel, 0u);
+    ASSERT_EQ(1u, execInfoResidency.size());
+    EXPECT_EQ(&mockAllocation, execInfoResidency[0]);
+    EXPECT_FALSE(l0Kernel->privateState.execInfoUsesSystemMemory);
+    EXPECT_FALSE(l0Kernel->privateState.execInfoUsesImportedAllocation);
+
+    context->getL0Object()->getDriverHandle()->getSvmAllocsManager()->removeSVMAlloc(allocData);
+}
+
+TEST_F(SvmKernelValidationFixture, givenSystemMemoryAndImportedAllocationsInSvmAndUsmPtrsWhenListsAreSetAndClearedThenL0KernelExecInfoFlagsCoverBothLists) {
+    constexpr uint64_t svmGpuAddress = 0x1000u;
+    constexpr uint64_t usmGpuAddress = 0x3000u;
+    void *svmPtr = reinterpret_cast<void *>(svmGpuAddress);
+    void *usmPtr = reinterpret_cast<void *>(usmGpuAddress);
+    NEO::MockGraphicsAllocation hostAllocation(svmPtr, svmGpuAddress, 0x1000u);
+    hostAllocation.setAllocationType(NEO::AllocationType::bufferHostMemory);
+    NEO::MockGraphicsAllocation importedAllocation(usmPtr, usmGpuAddress, 0x1000u);
+    importedAllocation.setAllocationType(NEO::AllocationType::buffer);
+    importedAllocation.setIsImported();
+    NEO::SvmAllocationData svmAllocData(0u);
+    svmAllocData.size = 0x1000u;
+    svmAllocData.setAllocId(1u);
+    svmAllocData.gpuAllocations.addAllocation(&hostAllocation);
+    NEO::SvmAllocationData usmAllocData(0u);
+    usmAllocData.size = 0x1000u;
+    usmAllocData.setAllocId(2u);
+    usmAllocData.gpuAllocations.addAllocation(&importedAllocation);
+    auto svmAllocsManager = context->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    svmAllocsManager->insertSVMAlloc(svmAllocData);
+    svmAllocsManager->insertSVMAlloc(usmAllocData);
+    auto &l0KernelState = l0Kernel->privateState;
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr));
+    EXPECT_TRUE(l0KernelState.execInfoUsesSystemMemory);
+    EXPECT_FALSE(l0KernelState.execInfoUsesImportedAllocation);
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_USM_PTRS_INTEL, sizeof(void *), &usmPtr));
+    EXPECT_TRUE(l0KernelState.execInfoUsesSystemMemory);
+    EXPECT_TRUE(l0KernelState.execInfoUsesImportedAllocation);
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, 0u, nullptr));
+    EXPECT_FALSE(l0KernelState.execInfoUsesSystemMemory);
+    EXPECT_TRUE(l0KernelState.execInfoUsesImportedAllocation);
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_USM_PTRS_INTEL, 0u, nullptr));
+    EXPECT_FALSE(l0KernelState.execInfoUsesSystemMemory);
+    EXPECT_FALSE(l0KernelState.execInfoUsesImportedAllocation);
+
+    svmAllocsManager->removeSVMAlloc(usmAllocData);
+    svmAllocsManager->removeSVMAlloc(svmAllocData);
+}
+
+TEST_F(SvmKernelValidationFixture, givenSvmAndUsmPtrsSetWhenSvmPtrsAreSetAgainThenOnlySvmAllocationsAreReplaced) {
+    constexpr uint64_t svmGpuAddress = 0x1000u;
+    constexpr uint64_t usmGpuAddress = 0x3000u;
+    void *svmPtr = reinterpret_cast<void *>(svmGpuAddress);
+    void *usmPtr = reinterpret_cast<void *>(usmGpuAddress);
+    NEO::MockGraphicsAllocation svmAllocation(svmPtr, svmGpuAddress, 0x1000u);
+    NEO::MockGraphicsAllocation usmAllocation(usmPtr, usmGpuAddress, 0x1000u);
+    NEO::SvmAllocationData svmAllocData(0u);
+    svmAllocData.size = 0x1000u;
+    svmAllocData.setAllocId(1u);
+    svmAllocData.gpuAllocations.addAllocation(&svmAllocation);
+    NEO::SvmAllocationData usmAllocData(0u);
+    usmAllocData.size = 0x1000u;
+    usmAllocData.setAllocId(2u);
+    usmAllocData.memoryType = InternalMemoryType::deviceUnifiedMemory;
+    usmAllocData.gpuAllocations.addAllocation(&usmAllocation);
+    auto svmAllocsManager = context->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    svmAllocsManager->insertSVMAlloc(svmAllocData);
+    svmAllocsManager->insertSVMAlloc(usmAllocData);
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr));
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_USM_PTRS_INTEL, sizeof(void *), &usmPtr));
+    const NEO::ResidencyContainer bothAllocations{&svmAllocation, &usmAllocation};
+    EXPECT_EQ(bothAllocations, getExecInfoResidency(*kernel, 0u));
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(kernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, 0u, nullptr));
+    const NEO::ResidencyContainer usmAllocationOnly{&usmAllocation};
+    EXPECT_EQ(usmAllocationOnly, getExecInfoResidency(*kernel, 0u));
+
+    svmAllocsManager->removeSVMAlloc(usmAllocData);
+    svmAllocsManager->removeSVMAlloc(svmAllocData);
+}
+
+TEST_F(SvmKernelValidationFixture, givenTwoRootDeviceKernelAndAllocationOnlyOnFirstRootDeviceWhenSetKernelExecInfoSvmPtrsThenItIsMadeResidentOnlyForFirstRootDevice) {
+    auto rootDevice0L0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
+    auto rootDevice1L0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
+    std::map<uint32_t, ze_kernel_handle_t> kernelHandles{{0u, rootDevice0L0Kernel.release()->toHandle()}, {1u, rootDevice1L0Kernel.release()->toHandle()}};
+    auto twoRootDeviceKernel = std::make_unique<Kernel>(std::move(kernelHandles), program.get());
+
+    constexpr uint64_t gpuAddress = 0x1000u;
+    void *svmPtr = reinterpret_cast<void *>(gpuAddress);
+    NEO::MockGraphicsAllocation rootDevice0Allocation(svmPtr, gpuAddress, 0x1000u);
+    NEO::SvmAllocationData allocData(1u);
+    allocData.size = 0x1000u;
+    allocData.gpuAllocations.addAllocation(&rootDevice0Allocation);
+    auto svmAllocsManager = context->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    svmAllocsManager->insertSVMAlloc(allocData);
+
+    EXPECT_EQ(CL_SUCCESS, clSetKernelExecInfo(twoRootDeviceKernel.get(), CL_KERNEL_EXEC_INFO_SVM_PTRS, sizeof(void *), &svmPtr));
+
+    const NEO::ResidencyContainer rootDevice0Allocations{&rootDevice0Allocation};
+    EXPECT_EQ(rootDevice0Allocations, getExecInfoResidency(*twoRootDeviceKernel, 0u));
+    EXPECT_TRUE(getExecInfoResidency(*twoRootDeviceKernel, 1u).empty());
+
+    svmAllocsManager->removeSVMAlloc(allocData);
 }
 
 struct ImmediateArgKernelFixture : public Test<OclFixture> {
@@ -629,7 +777,7 @@ struct ImmediateArgKernelFixture : public Test<OclFixture> {
         context = std::make_unique<Context>(nullptr, nullptr, 1, &clDeviceId, true);
         program = std::make_unique<Program>(context.get());
 
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0Kernel->privateState.kernelArgHandlers.resize(1);
         l0Kernel->checkPassedArgumentValues = true;
         l0Kernel->passedArgumentValues.resize(1);
@@ -785,7 +933,7 @@ struct SharedObjKernelArgFixture : public Test<OclFixture> {
         context = std::make_unique<Context>(nullptr, l0Context->toHandle(), 1, &clDeviceId, true);
         program = std::make_unique<Program>(context.get());
 
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0Kernel->privateState.kernelArgHandlers.resize(numArgs);
         l0Kernel->checkPassedArgumentValues = true;
         l0Kernel->passedArgumentValues.resize(numArgs);
@@ -959,7 +1107,7 @@ struct ImageKernelArgFixture : public Test<OclFixture> {
         context = std::make_unique<Context>(nullptr, nullptr, 1, &clDeviceId, true);
         program = std::make_unique<Program>(context.get());
 
-        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>();
+        l0Kernel = std::make_unique<L0::ult::Mock<L0::KernelImp>>(device->getNEODevice()->getGmmHelper());
         l0Kernel->privateState.kernelArgHandlers.resize(1);
         l0Kernel->checkPassedArgumentValues = true;
         l0Kernel->passedArgumentValues.resize(1);
@@ -1043,6 +1191,8 @@ TEST_F(ImageKernelArgFixture, givenMsaaImageArgAndMultisampleImageWhenSetKernelA
 }
 
 struct MockL0KernelForSchedulingHint : public L0::ult::Mock<L0::KernelImp> {
+    using L0::ult::Mock<L0::KernelImp>::Mock;
+
     ze_result_t setSchedulingHintExp(ze_scheduling_hint_exp_desc_t *pHint) override {
         passedHint = *pHint;
         setSchedulingHintExpCalledTimes++;
@@ -1061,7 +1211,7 @@ struct SchedulingHintKernelFixture : public Test<OclFixture> {
         context = std::make_unique<Context>(nullptr, nullptr, 1, &clDeviceId, true);
         program = std::make_unique<Program>(context.get());
 
-        l0Kernel = std::make_unique<MockL0KernelForSchedulingHint>();
+        l0Kernel = std::make_unique<MockL0KernelForSchedulingHint>(clDevice->getDevice().getGmmHelper());
         std::map<uint32_t, ze_kernel_handle_t> kernelHandles{{0u, l0Kernel->toHandle()}};
         kernel = std::make_unique<Kernel>(std::move(kernelHandles), program.get());
     }

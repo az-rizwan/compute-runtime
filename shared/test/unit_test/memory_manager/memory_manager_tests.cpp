@@ -6,15 +6,18 @@
  */
 
 #include "shared/source/compiler_interface/external_functions.h"
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/blit_helper.h"
 #include "shared/source/helpers/surface_format_info.h"
 #include "shared/source/memory_manager/engine_completion_snapshot.h"
 #include "shared/source/memory_manager/memory_banks.h"
+#include "shared/source/memory_manager/residency.h"
 #include "shared/source/memory_manager/unified_memory_manager.h"
 #include "shared/source/os_interface/os_interface.h"
 #include "shared/source/program/program_initialization.h"
+#include "shared/source/unified_memory/usm_memory_support.h"
 #include "shared/source/utilities/heap_allocator.h"
 #include "shared/source/utilities/shared_pool_allocation.h"
 #include "shared/test/common/compiler_interface/linker_mock.h"
@@ -27,8 +30,10 @@
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_align_malloc_memory_manager.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_aub_center.h"
 #include "shared/test/common/mocks/mock_aub_manager.h"
 #include "shared/test/common/mocks/mock_aub_memory_operations_handler.h"
@@ -93,6 +98,14 @@ TEST(MemoryManagerTest, givenNameWhenCreatingAllocationFromSharedNameThenNullptr
 
     EXPECT_EQ(nullptr, memoryManager.createGraphicsAllocationFromSharedName(name, ExternalMemoryType::opaqueWin32, osHandleData, properties, false, status));
     EXPECT_EQ(MemoryManager::AllocationStatus::InvalidName, status);
+}
+
+TEST(MemoryManagerTest, givenOsAgnosticMemoryManagerWhenCheckingIfCpuMappingIsCoherentThenTrueIsReturned) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    OsAgnosticMemoryManager memoryManager(executionEnvironment);
+    MockGraphicsAllocation allocation{nullptr, MemoryConstants::pageSize};
+
+    EXPECT_TRUE(memoryManager.isCpuMappingCoherent(allocation));
 }
 
 TEST(MemoryManagerTest, givenMemAdviseFlagsWhenCallingSetMemAdviseThenFlagsAreStoredOnAllocation) {
@@ -186,6 +199,13 @@ TEST(MemoryManagerTest, whenCallingGetImportHandleFromReservedHandleDataThenDefa
     EXPECT_EQ(-1, result);
 }
 
+TEST(MemoryManagerTest, whenCheckingIsReservedHandleDataExportUnsupportedThenDefaultImplementationReturnsFalse) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    OsAgnosticMemoryManager memoryManager(executionEnvironment);
+
+    EXPECT_FALSE(memoryManager.isReservedHandleDataExportUnsupported(0u));
+}
+
 TEST(MemoryManagerTest, whenObtainingDmaBufFdThenDefaultImplementationReturnsFailure) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     OsAgnosticMemoryManager memoryManager(executionEnvironment);
@@ -234,6 +254,42 @@ TEST(MemoryManagerTest, WhenCallingIsAllocationTypeToCaptureThenScratchAndPrivat
     EXPECT_TRUE(mockMemoryManager.isAllocationTypeToCapture(AllocationType::internalHeap));
 }
 
+TEST(MemoryManagerTest, givenDeviceWithLocalMemoryNotEnabledAndSharedSystemUsmNotEnabledThenPrefetchManagerNotCreated) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.EnableLocalMemory.set(0);
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    auto hwInfo = rootDeviceEnvironment.getMutableHardwareInfo();
+    hwInfo->capabilityTable.sharedSystemMemCapabilities = 0;
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto prefetchManager = memoryManager.getPrefetchManager();
+    EXPECT_EQ(prefetchManager, nullptr);
+}
+
+TEST(MemoryManagerTest, givenDeviceWithLocalMemoryEnabledThenPrefetchManagerCreated) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.EnableLocalMemory.set(1);
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    auto hwInfo = rootDeviceEnvironment.getMutableHardwareInfo();
+    hwInfo->capabilityTable.sharedSystemMemCapabilities = 0;
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto prefetchManager = memoryManager.getPrefetchManager();
+    EXPECT_NE(prefetchManager, nullptr);
+}
+
+TEST(MemoryManagerTest, givenDeviceSharedSystemUsmEnabledThenPrefetchManagerCreated) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.EnableLocalMemory.set(0);
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    auto hwInfo = rootDeviceEnvironment.getMutableHardwareInfo();
+    hwInfo->capabilityTable.sharedSystemMemCapabilities = (UnifiedSharedMemoryFlags::access | UnifiedSharedMemoryFlags::atomicAccess | UnifiedSharedMemoryFlags::concurrentAccess | UnifiedSharedMemoryFlags::concurrentAtomicAccess);
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto prefetchManager = memoryManager.getPrefetchManager();
+    EXPECT_NE(prefetchManager, nullptr);
+}
+
 TEST(MemoryManagerTest, givenAllocationWithNullCpuPtrThenMemoryCopyToAllocationReturnsFalse) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     MockMemoryManager memoryManager(false, false, executionEnvironment);
@@ -273,7 +329,7 @@ TEST(MemoryManagerTest, givenDeviceGraphicsAllocationWhenMapCalledThenDontResetC
     EXPECT_EQ(&allocationStorage, allocation.getUnderlyingBuffer());
     EXPECT_EQ(0x12300u, mapping->getGpuAddress());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &allocation, 1, 1, nullptr, 0));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &allocation, 1, 1, nullptr));
     EXPECT_EQ(&allocationStorage, allocation.getUnderlyingBuffer());
     EXPECT_EQ(nullptr, multiGraphicsAllocation.getGraphicsAllocation(allocation.getRootDeviceIndex()));
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
@@ -290,7 +346,7 @@ TEST(MemoryManagerTest, givenMappingAllocationPassedAsPhysicalAllocationWhenUnMa
     MultiGraphicsAllocation multiGraphicsAllocation(allocation->getRootDeviceIndex());
     multiGraphicsAllocation.addAllocation(allocation);
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocation, 0x40000, 1, nullptr, 0));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, allocation, 0x40000, 1, nullptr));
     EXPECT_EQ(nullptr, multiGraphicsAllocation.getGraphicsAllocation(0));
 }
 
@@ -317,7 +373,7 @@ TEST(MemoryManagerTest, givenPhysicalAllocationWhenItIsFirstMappedThenPhysicalMa
     EXPECT_EQ(1u, physicalMappingsInfo->liveMappingsCount);
     EXPECT_EQ(nullptr, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex)->peekPhysicalMappingsInfo());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr));
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
 }
 
@@ -336,7 +392,7 @@ TEST(MemoryManagerTest, givenUnmappedPhysicalDeviceMemoryMappingWhenSameRangeIsM
     auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex);
     ASSERT_NE(nullptr, mappedAllocation);
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr));
     EXPECT_EQ(nullptr, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
     EXPECT_EQ(0u, physicalAllocation.getPhysicalMappingsInfo().liveMappingsCount);
 
@@ -346,7 +402,7 @@ TEST(MemoryManagerTest, givenUnmappedPhysicalDeviceMemoryMappingWhenSameRangeIsM
     EXPECT_EQ(1u, physicalAllocation.getPhysicalMappingsInfo().liveMappingsCount);
     EXPECT_TRUE(physicalAllocation.getPhysicalMappingsInfo().parkedMappings.empty());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr));
     memoryManager.releaseParkedPhysicalMemoryMappings(gpuRange, gpuRange + mappingSize);
 }
 
@@ -361,10 +417,13 @@ TEST(MemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingsWhenReleasingRang
     constexpr size_t mappingSize = MemoryConstants::pageSize64k;
     constexpr uint64_t secondGpuRange = firstGpuRange + mappingSize;
 
-    for (const auto gpuRange : {firstGpuRange, secondGpuRange}) {
-        MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
-        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
-        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    const uint64_t gpuRanges[] = {firstGpuRange, secondGpuRange};
+    std::vector<MultiGraphicsAllocation> multiGraphicsAllocations(std::size(gpuRanges), MultiGraphicsAllocation(rootDeviceIndex));
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr, 0u));
+    }
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr));
     }
     auto &parkedMappings = physicalAllocation.getPhysicalMappingsInfo().parkedMappings;
     EXPECT_EQ(2u, parkedMappings.size());
@@ -389,10 +448,13 @@ TEST(MemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingsWhenReleasingRang
     constexpr uint64_t insideRangeGpuRange = belowRangeGpuRange + mappingSize;
     constexpr uint64_t crossingRangeEndGpuRange = insideRangeGpuRange + mappingSize;
 
-    for (const auto gpuRange : {belowRangeGpuRange, insideRangeGpuRange, crossingRangeEndGpuRange}) {
-        MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
-        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
-        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    const uint64_t gpuRanges[] = {belowRangeGpuRange, insideRangeGpuRange, crossingRangeEndGpuRange};
+    std::vector<MultiGraphicsAllocation> multiGraphicsAllocations(std::size(gpuRanges), MultiGraphicsAllocation(rootDeviceIndex));
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr, 0u));
+    }
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr));
     }
     auto &parkedMappings = physicalAllocation.getPhysicalMappingsInfo().parkedMappings;
     ASSERT_EQ(3u, parkedMappings.size());
@@ -423,11 +485,14 @@ TEST(MemoryManagerTest, givenParkedMappingsOfSeveralPhysicalAllocationsWhenRelea
         MockGraphicsAllocation *physicalAllocation;
         uint64_t gpuRange;
     } parkedPlacements[] = {{&firstPhysicalAllocation, rangeStart}, {&secondPhysicalAllocation, rangeStart + mappingSize}, {&secondPhysicalAllocation, outsideRangeGpuRange}};
-    for (const auto &placement : parkedPlacements) {
-        MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
-        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, placement.physicalAllocation, placement.gpuRange, mappingSize, nullptr, 0u));
-        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, placement.physicalAllocation, placement.gpuRange, mappingSize, nullptr, 0u));
+    std::vector<MultiGraphicsAllocation> multiGraphicsAllocations(std::size(parkedPlacements), MultiGraphicsAllocation(rootDeviceIndex));
+    for (size_t i = 0; i < std::size(parkedPlacements); i++) {
+        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocations[i], parkedPlacements[i].physicalAllocation, parkedPlacements[i].gpuRange, mappingSize, nullptr, 0u));
     }
+    for (size_t i = 0; i < std::size(parkedPlacements); i++) {
+        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocations[i], parkedPlacements[i].physicalAllocation, parkedPlacements[i].gpuRange, mappingSize, nullptr));
+    }
+    ASSERT_EQ(2u, secondPhysicalAllocation.getPhysicalMappingsInfo().parkedMappings.size());
 
     memoryManager.releaseParkedPhysicalMemoryMappings(rangeStart, rangeStart + 2 * mappingSize);
     EXPECT_TRUE(firstPhysicalAllocation.getPhysicalMappingsInfo().parkedMappings.empty());
@@ -438,7 +503,7 @@ TEST(MemoryManagerTest, givenParkedMappingsOfSeveralPhysicalAllocationsWhenRelea
     EXPECT_TRUE(secondPhysicalAllocation.getPhysicalMappingsInfo().parkedMappings.empty());
 }
 
-TEST(MemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingWhenMappingSameRangeWithDifferentSizeOrDifferentRangeWithSameSizeThenParkedMappingIsNotReused) {
+TEST(MemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingWhenMappingSameRangeWithDifferentSizeOrDifferentRangeWithSameSizeThenParkedMappingIsReusedAtNewPlacement) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     MockMemoryManager memoryManager(false, false, executionEnvironment);
 
@@ -452,20 +517,27 @@ TEST(MemoryManagerTest, givenParkedPhysicalDeviceMemoryMappingWhenMappingSameRan
     MultiGraphicsAllocation parkedMultiGraphicsAllocation(rootDeviceIndex);
     ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(parkedMultiGraphicsAllocation, &physicalAllocation, parkedGpuRange, parkedMappingSize, nullptr, 0u));
     auto parkedMapping = parkedMultiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex);
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(parkedMultiGraphicsAllocation, &physicalAllocation, parkedGpuRange, parkedMappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(parkedMultiGraphicsAllocation, &physicalAllocation, parkedGpuRange, parkedMappingSize, nullptr));
 
     struct {
         uint64_t gpuRange;
         size_t size;
     } nonMatchingMappings[] = {{parkedGpuRange, 2 * parkedMappingSize}, {otherGpuRange, parkedMappingSize}};
+    const auto &parkedMappings = physicalAllocation.getPhysicalMappingsInfo().parkedMappings;
     for (const auto &nonMatchingMapping : nonMatchingMappings) {
         MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
         ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, nonMatchingMapping.gpuRange, nonMatchingMapping.size, nullptr, 0u));
-        EXPECT_NE(parkedMapping, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
+        EXPECT_EQ(parkedMapping, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
+        EXPECT_EQ(nonMatchingMapping.gpuRange, parkedMapping->getGpuAddress());
+        EXPECT_EQ(nonMatchingMapping.size, parkedMapping->getUnderlyingBufferSize());
+        EXPECT_EQ(nonMatchingMapping.gpuRange, castToUint64(parkedMapping->getReservedAddressPtr()));
+        EXPECT_EQ(nonMatchingMapping.size, parkedMapping->getReservedAddressSize());
         EXPECT_EQ(1u, physicalAllocation.getPhysicalMappingsInfo().liveMappingsCount);
-        const auto &parkedMappings = physicalAllocation.getPhysicalMappingsInfo().parkedMappings;
-        EXPECT_TRUE(std::any_of(parkedMappings.begin(), parkedMappings.end(), [&](const auto &parked) { return parked.mappedAllocation == parkedMapping; }));
-        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, nonMatchingMapping.gpuRange, nonMatchingMapping.size, nullptr, 0u));
+        EXPECT_TRUE(parkedMappings.empty());
+        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, nonMatchingMapping.gpuRange, nonMatchingMapping.size, nullptr));
+        ASSERT_EQ(1u, parkedMappings.size());
+        EXPECT_EQ(nonMatchingMapping.gpuRange, parkedMappings[0].gpuRange);
+        EXPECT_EQ(nonMatchingMapping.size, parkedMappings[0].size);
     }
 
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
@@ -485,7 +557,7 @@ class ParkedMappingsTrackingMemoryManager : public MockMemoryManager {
     std::vector<GraphicsAllocation *> destroyedParkedMappings;
 };
 
-TEST(MemoryManagerTest, givenSeveralParkedPhysicalDeviceMemoryMappingsWhenOneIsReusedThenPhysicalAllocationStaysTrackedWithRemainingParkedMapping) {
+TEST(MemoryManagerTest, givenSeveralParkedPhysicalDeviceMemoryMappingsWhenMappingTheRangeOfOneThenThatOneIsReusedAndPhysicalAllocationStaysTrackedWithRemainingParkedMapping) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     ParkedMappingsTrackingMemoryManager memoryManager(false, false, executionEnvironment);
 
@@ -496,29 +568,33 @@ TEST(MemoryManagerTest, givenSeveralParkedPhysicalDeviceMemoryMappingsWhenOneIsR
     constexpr size_t mappingSize = MemoryConstants::pageSize64k;
     constexpr uint64_t secondGpuRange = firstGpuRange + mappingSize;
 
-    for (const auto gpuRange : {firstGpuRange, secondGpuRange}) {
-        MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
-        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
-        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    const uint64_t gpuRanges[] = {firstGpuRange, secondGpuRange};
+    std::vector<MultiGraphicsAllocation> multiGraphicsAllocations(std::size(gpuRanges), MultiGraphicsAllocation(rootDeviceIndex));
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr, 0u));
+    }
+    for (size_t i = 0; i < std::size(gpuRanges); i++) {
+        EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocations[i], &physicalAllocation, gpuRanges[i], mappingSize, nullptr));
     }
     auto &parkedMappings = physicalAllocation.getPhysicalMappingsInfo().parkedMappings;
     ASSERT_EQ(2u, parkedMappings.size());
-    const auto firstParkedMapping = parkedMappings[0].mappedAllocation;
+    ASSERT_EQ(secondGpuRange, parkedMappings[1].gpuRange);
+    const auto secondParkedMapping = parkedMappings[1].mappedAllocation;
 
     MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
-    ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, firstGpuRange, mappingSize, nullptr, 0u));
-    EXPECT_EQ(firstParkedMapping, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
+    ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, &physicalAllocation, secondGpuRange, mappingSize, nullptr, 0u));
+    EXPECT_EQ(secondParkedMapping, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
     EXPECT_EQ(1u, physicalAllocation.getPhysicalMappingsInfo().liveMappingsCount);
     ASSERT_EQ(1u, parkedMappings.size());
-    EXPECT_EQ(secondGpuRange, parkedMappings[0].gpuRange);
+    EXPECT_EQ(firstGpuRange, parkedMappings[0].gpuRange);
     ASSERT_EQ(1u, memoryManager.physicalAllocationsWithParkedMappings.size());
     EXPECT_EQ(&physicalAllocation, memoryManager.physicalAllocationsWithParkedMappings[0]);
 
-    memoryManager.releaseParkedPhysicalMemoryMappings(secondGpuRange, secondGpuRange + mappingSize);
+    memoryManager.releaseParkedPhysicalMemoryMappings(firstGpuRange, firstGpuRange + mappingSize);
     EXPECT_TRUE(parkedMappings.empty());
     EXPECT_TRUE(memoryManager.physicalAllocationsWithParkedMappings.empty());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, firstGpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, secondGpuRange, mappingSize, nullptr));
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
 }
 
@@ -535,7 +611,7 @@ TEST(MemoryManagerTest, givenPhysicalAllocationWithParkedMappingWhenFreeingItThe
     MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
     ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
     const auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex);
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr));
     ASSERT_EQ(1u, memoryManager.physicalAllocationsWithParkedMappings.size());
 
     memoryManager.freeGraphicsMemory(physicalAllocation);
@@ -556,7 +632,7 @@ TEST(MemoryManagerTest, givenPhysicalAllocationWhoseParkedMappingsWereReleasedWh
 
     MultiGraphicsAllocation multiGraphicsAllocation(rootDeviceIndex);
     ASSERT_TRUE(memoryManager.mapPhysicalDeviceMemoryToVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, physicalAllocation, gpuRange, mappingSize, nullptr));
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
     ASSERT_EQ(1u, memoryManager.destroyedParkedMappings.size());
     ASSERT_NE(nullptr, physicalAllocation->peekPhysicalMappingsInfo());
@@ -584,16 +660,16 @@ TEST(MemoryManagerTest, givenMemoryManagerWithoutVirtualMemoryAccessFlagsWhenUpd
     MemoryFlags readOnlyFlags{};
     readOnlyFlags.readOnly = true;
     EXPECT_FALSE(memoryManager.appliesVirtualMemoryAccessFlags(physicalAllocation));
-    EXPECT_TRUE(memoryManager.updatePhysicalDeviceMemoryMappingAccess(*mappedAllocation, gpuRange, mappingSize, &readOnlyFlags, 0u, rootDeviceIndex));
+    EXPECT_TRUE(memoryManager.updatePhysicalDeviceMemoryMappingAccess(*mappedAllocation, gpuRange, &readOnlyFlags, 0u));
     EXPECT_EQ(mappedAllocation, multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex));
     EXPECT_EQ(gpuRange, mappedAllocation->getGpuAddress());
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr, 0u));
+    EXPECT_TRUE(memoryManager.unMapPhysicalDeviceMemoryFromVirtualMemory(multiGraphicsAllocation, &physicalAllocation, gpuRange, mappingSize, nullptr));
     memoryManager.releaseParkedPhysicalMemoryMappings(0u, std::numeric_limits<uint64_t>::max());
 }
 
 TEST(MemoryManagerTest, givenHostGraphicsAllocationWhenMapCalledThenDontResetCpuAddress) {
-    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
     MockMemoryManager memoryManager(false, false, executionEnvironment);
 
     uint8_t allocationStorage = 0;
@@ -604,14 +680,14 @@ TEST(MemoryManagerTest, givenHostGraphicsAllocationWhenMapCalledThenDontResetCpu
     rootDeviceIndices.pushUnique(0);
     rootDeviceIndices.pushUnique(1);
     MultiGraphicsAllocation multiGraphicsAllocation{static_cast<uint32_t>(rootDeviceIndices.size())};
-    EXPECT_TRUE(memoryManager.mapPhysicalHostMemoryToVirtualMemory(rootDeviceIndices, multiGraphicsAllocation, &allocation, 0x12300, 0, 0u, true));
+    EXPECT_TRUE(memoryManager.mapPhysicalHostMemoryToVirtualMemory(rootDeviceIndices, multiGraphicsAllocation, &allocation, 0x12300, MemoryConstants::pageSize, 0u, true));
     EXPECT_EQ(&allocationStorage, allocation.getUnderlyingBuffer());
     EXPECT_NE(0x12300u, allocation.getGpuAddress());
     for (size_t i = 0; i < rootDeviceIndices.size(); i++) {
         EXPECT_NE(multiGraphicsAllocation.getGraphicsAllocation(static_cast<uint32_t>(i)), nullptr);
     }
 
-    EXPECT_TRUE(memoryManager.unMapPhysicalHostMemoryFromVirtualMemory(multiGraphicsAllocation, static_cast<GraphicsAllocation *>(&allocation), 0x12300, 0, true));
+    EXPECT_TRUE(memoryManager.unMapPhysicalHostMemoryFromVirtualMemory(multiGraphicsAllocation, static_cast<GraphicsAllocation *>(&allocation), 0x12300, MemoryConstants::pageSize, true));
     EXPECT_EQ(&allocationStorage, allocation.getUnderlyingBuffer());
     EXPECT_NE(0x12300u, allocation.getGpuAddress());
     for (size_t i = 0; i < rootDeviceIndices.size(); i++) {
@@ -810,6 +886,43 @@ TEST(MemoryManagerTest, givenSingleDeviceModeAndContextsReservedForInternalEngin
 
         EXPECT_EQ(reservedOsContext1, executionEnvironment->memoryManager->getDefaultEngineContext(0, 2));
         EXPECT_EQ(osContext, executionEnvironment->memoryManager->getDefaultEngineContext(0, 1));
+    }
+}
+
+TEST(MemoryManagerTest, givenSingleDeviceModeAndUninitializedContextReservedForInternalEngineWhenGettingDefaultContextThenInitializedPrimaryContextOfGroupIsReturnedAsAFallback) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+
+    auto executionEnvironment = std::unique_ptr<ExecutionEnvironment>(MockDevice::prepareExecutionEnvironment(defaultHwInfo.get(), 0));
+    executionEnvironment->rootDeviceEnvironments[0]->setExposeSingleDeviceMode(true);
+
+    auto mockMemoryManager = new MockMemoryManager(false, false, *executionEnvironment);
+    executionEnvironment->memoryManager.reset(mockMemoryManager);
+
+    {
+        auto csr = std::make_unique<MockCommandStreamReceiver>(*executionEnvironment, 0, 1);
+        auto primaryCsr = std::make_unique<MockCommandStreamReceiver>(*executionEnvironment, 0, 2);
+        auto reservedCsr = std::make_unique<MockCommandStreamReceiver>(*executionEnvironment, 0, 2);
+
+        csr->internalAllocationStorage.reset(new MockInternalAllocationStorage(*csr));
+        primaryCsr->internalAllocationStorage.reset(new MockInternalAllocationStorage(*primaryCsr));
+        reservedCsr->internalAllocationStorage.reset(new MockInternalAllocationStorage(*reservedCsr));
+
+        auto osContext = executionEnvironment->memoryManager->createAndRegisterOsContext(csr.get(), EngineDescriptorHelper::getDefaultDescriptor({aub_stream::EngineType::ENGINE_CCS, EngineUsage::regular}, DeviceBitfield(0x1)));
+        osContext->setDefaultContext(false);
+
+        auto reservedOsContext = executionEnvironment->memoryManager->createAndRegisterOsContext(reservedCsr.get(), EngineDescriptorHelper::getDefaultDescriptor({aub_stream::EngineType::ENGINE_CCS, EngineUsage::regular}, DeviceBitfield(0x2)));
+        auto primaryOsContext = executionEnvironment->memoryManager->createAndRegisterOsContext(primaryCsr.get(), EngineDescriptorHelper::getDefaultDescriptor({aub_stream::EngineType::ENGINE_CCS, EngineUsage::regular}, DeviceBitfield(0x2)));
+        reservedOsContext->setDefaultContext(false);
+        primaryOsContext->setDefaultContext(false);
+        reservedOsContext->setReservedForInternalEngine(true);
+        reservedOsContext->setContextGroupCount(8);
+        primaryOsContext->setContextGroupCount(8);
+        primaryOsContext->setIsPrimaryEngine(true);
+        ASSERT_TRUE(primaryOsContext->ensureContextInitialized());
+
+        EXPECT_EQ(primaryOsContext, executionEnvironment->memoryManager->getDefaultEngineContext(0, 2));
+        EXPECT_FALSE(reservedOsContext->isInitialized());
     }
 }
 
@@ -1091,6 +1204,36 @@ TEST(OsAgnosticMemoryManager, givenOsAgnosticMemoryManagerWhenGpuAddressIsReserv
     EXPECT_GT(memoryManager.getGfxPartition(1)->getHeapLimit(HeapIndex::heapStandard), gmmHelper->decanonize(addressRange.address));
 
     memoryManager.freeGpuAddress(addressRange, 1);
+}
+
+TEST(MemoryManagerTest, givenRootDevicesWhenReservingAndFreeingGpuAddressOnThemThenRootDeviceThatReservedItIsReturnedAndFreesIt) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+    MockMemoryManager memoryManager(executionEnvironment);
+    RootDeviceIndicesContainer rootDeviceIndices;
+    rootDeviceIndices.pushUnique(1);
+    RootDeviceIndicesContainer reservedOnRootDeviceIndices;
+
+    auto addressRange = memoryManager.reserveGpuAddressOnRootDevices(0ull, MemoryConstants::pageSize, rootDeviceIndices, reservedOnRootDeviceIndices, HeapIndex::heapStandard, MemoryConstants::pageSize64k);
+    EXPECT_NE(0u, addressRange.address);
+    EXPECT_EQ(1u, reservedOnRootDeviceIndices.size());
+    EXPECT_EQ(1u, reservedOnRootDeviceIndices[0]);
+
+    memoryManager.freeGpuAddressOnRootDevices(addressRange, reservedOnRootDeviceIndices);
+    EXPECT_EQ(1u, memoryManager.freeGpuAddressRootDeviceIndicesPassed.size());
+    EXPECT_EQ(1u, memoryManager.freeGpuAddressRootDeviceIndicesPassed[0]);
+}
+
+TEST(MemoryManagerTest, givenFailingGpuAddressReservationWhenReservingOnRootDevicesThenNoRootDeviceIsReturned) {
+    MockExecutionEnvironment executionEnvironment;
+    MockMemoryManager memoryManager(executionEnvironment);
+    RootDeviceIndicesContainer rootDeviceIndices;
+    rootDeviceIndices.pushUnique(0);
+    RootDeviceIndicesContainer reservedOnRootDeviceIndices;
+    memoryManager.failReserveGpuAddressOnHeap = true;
+
+    auto addressRange = memoryManager.reserveGpuAddressOnRootDevices(0ull, MemoryConstants::pageSize, rootDeviceIndices, reservedOnRootDeviceIndices, HeapIndex::heapStandard, MemoryConstants::pageSize64k);
+    EXPECT_EQ(0u, addressRange.address);
+    EXPECT_EQ(0u, reservedOnRootDeviceIndices.size());
 }
 
 TEST(OsAgnosticMemoryManager, givenOsAgnosticMemoryManagerWhenGpuAddressReservationIsAttemptedWihtInvalidSizeThenFailureReturnsNullAddressRange) {
@@ -1698,9 +1841,9 @@ TEST_F(MemoryAllocatorTest, GivenEmptyMemoryManagerAndMisalingedHostPtrWithHugeS
 
     auto graphicsAllocation = mockMemoryManager.allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), false, size, device->getDeviceBitfield()}, cpuPtr);
     for (int i = 0; i < maxFragmentsCount; i++) {
-        EXPECT_NE(nullptr, graphicsAllocation->fragmentsStorage.fragmentStorageData[i].osHandleStorage);
-        EXPECT_EQ(reqs.allocationFragments[i].allocationPtr, graphicsAllocation->fragmentsStorage.fragmentStorageData[i].cpuPtr);
-        EXPECT_EQ(reqs.allocationFragments[i].allocationSize, graphicsAllocation->fragmentsStorage.fragmentStorageData[i].fragmentSize);
+        EXPECT_NE(nullptr, graphicsAllocation->fragmentsStorage->fragmentStorageData[i].osHandleStorage);
+        EXPECT_EQ(reqs.allocationFragments[i].allocationPtr, graphicsAllocation->fragmentsStorage->fragmentStorageData[i].cpuPtr);
+        EXPECT_EQ(reqs.allocationFragments[i].allocationSize, graphicsAllocation->fragmentsStorage->fragmentStorageData[i].fragmentSize);
     }
 
     EXPECT_EQ(3u, hostPtrManager->getFragmentCount());
@@ -1731,15 +1874,15 @@ TEST_F(MemoryAllocatorTest, GivenPointerAndSizeWhenAskedToCreateGrahicsAllocatio
     EXPECT_EQ(ptr, allocation->getUnderlyingBuffer());
     EXPECT_EQ(size, allocation->getUnderlyingBufferSize());
 
-    EXPECT_EQ(ptr, allocation->fragmentsStorage.fragmentStorageData[0].cpuPtr);
-    EXPECT_EQ(ptr2, allocation->fragmentsStorage.fragmentStorageData[1].cpuPtr);
-    EXPECT_EQ(nullptr, allocation->fragmentsStorage.fragmentStorageData[2].cpuPtr);
+    EXPECT_EQ(ptr, allocation->fragmentsStorage->fragmentStorageData[0].cpuPtr);
+    EXPECT_EQ(ptr2, allocation->fragmentsStorage->fragmentStorageData[1].cpuPtr);
+    EXPECT_EQ(nullptr, allocation->fragmentsStorage->fragmentStorageData[2].cpuPtr);
 
-    EXPECT_EQ(size, allocation->fragmentsStorage.fragmentStorageData[0].fragmentSize);
-    EXPECT_EQ(size * 2, allocation->fragmentsStorage.fragmentStorageData[1].fragmentSize);
-    EXPECT_EQ(size * 3, allocation->fragmentsStorage.fragmentStorageData[2].fragmentSize);
+    EXPECT_EQ(size, allocation->fragmentsStorage->fragmentStorageData[0].fragmentSize);
+    EXPECT_EQ(size * 2, allocation->fragmentsStorage->fragmentStorageData[1].fragmentSize);
+    EXPECT_EQ(size * 3, allocation->fragmentsStorage->fragmentStorageData[2].fragmentSize);
 
-    EXPECT_NE(&allocation->fragmentsStorage, &handleStorage);
+    EXPECT_NE(allocation->fragmentsStorage.get(), &handleStorage);
 }
 
 TEST_F(MemoryAllocatorTest, givenMemoryManagerWhenAskedFor32bitAllocationThen32bitGraphicsAllocationIsReturned) {
@@ -1790,7 +1933,7 @@ TEST_F(MemoryAllocatorTest, givenAllocationWithFragmentsWhenCallingFreeGraphicsM
     AllocationProperties properties{device->getRootDeviceIndex(), false, size, AllocationType::buffer, false, device->getDeviceBitfield()};
 
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, ptr);
-    EXPECT_EQ(3u, allocation->fragmentsStorage.fragmentCount);
+    EXPECT_EQ(3u, allocation->getFragmentCount());
 
     EXPECT_EQ(0u, memoryManager->handleFenceCompletionCalled);
     memoryManager->freeGraphicsMemory(allocation);
@@ -1815,7 +1958,7 @@ TEST_F(MemoryAllocatorTest, GivenShareableEnabledAndDisabledWhenAskedToCreateGra
 
 TEST_F(MemoryAllocatorTest, givenAllocationWithoutFragmentsWhenCallingFreeGraphicsMemoryThenCallHandleFenceCompletion) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties({device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::buffer, device->getDeviceBitfield()});
-    EXPECT_EQ(0u, allocation->fragmentsStorage.fragmentCount);
+    EXPECT_EQ(0u, allocation->getFragmentCount());
 
     EXPECT_EQ(0u, memoryManager->handleFenceCompletionCalled);
     memoryManager->freeGraphicsMemory(allocation);
@@ -1888,6 +2031,68 @@ TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerWhenItIsCreatedAndGfxPart
     EXPECT_FALSE(memoryManager.isInitialized());
 }
 
+class GfxPartitionRecordingReservationSizes : public MockGfxPartition {
+  public:
+    bool init(uint64_t gpuAddressSpace, size_t cpuAddressRangeSizeToReserve, uint32_t rootDeviceIndex, size_t numRootDevices, bool useExternalFrontWindowPool, uint64_t systemMemorySize, uint64_t gfxTop, const ProductHelper *productHelper) override {
+        requestedReservationSizes.push_back(cpuAddressRangeSizeToReserve);
+        return static_cast<uint64_t>(cpuAddressRangeSizeToReserve) <= maxReservationSizeToSucceed;
+    }
+
+    std::vector<size_t> requestedReservationSizes;
+    uint64_t maxReservationSizeToSucceed = std::numeric_limits<uint64_t>::max();
+};
+
+TEST(OsAgnosticMemoryManager, givenLargeCpuAddressRangeReservationSucceedsWhenInitializingThenOnlyLargeReservationIsRequested) {
+    if (is32bit) {
+        GTEST_SKIP();
+    }
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto gfxPartition = new GfxPartitionRecordingReservationSizes();
+    memoryManager.gfxPartitions[0].reset(gfxPartition);
+
+    memoryManager.initialize(false);
+
+    EXPECT_TRUE(memoryManager.isInitialized());
+    ASSERT_EQ(1u, gfxPartition->requestedReservationSizes.size());
+    EXPECT_EQ(OsAgnosticMemoryManager::heap32ReservationSize + OsAgnosticMemoryManager::standardHeapsCount * OsAgnosticMemoryManager::extendedStandardHeapReservationSize, gfxPartition->requestedReservationSizes[0]);
+}
+
+TEST(OsAgnosticMemoryManager, givenLargeCpuAddressRangeReservationFailsWhenInitializingThenDefaultReservationIsUsed) {
+    if (is32bit) {
+        GTEST_SKIP();
+    }
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+
+    for (auto aubUsage : {false, true}) {
+        auto gfxPartition = new GfxPartitionRecordingReservationSizes();
+        gfxPartition->maxReservationSizeToSucceed = 100 * MemoryConstants::gigaByte;
+        memoryManager.gfxPartitions[0].reset(gfxPartition);
+
+        memoryManager.initialize(aubUsage);
+
+        EXPECT_TRUE(memoryManager.isInitialized());
+        ASSERT_EQ(2u, gfxPartition->requestedReservationSizes.size());
+        EXPECT_EQ(OsAgnosticMemoryManager::heap32ReservationSize + OsAgnosticMemoryManager::standardHeapsCount * OsAgnosticMemoryManager::extendedStandardHeapReservationSize, gfxPartition->requestedReservationSizes[0]);
+        auto fallbackStandardHeapReservationSize = aubUsage ? OsAgnosticMemoryManager::aubStandardHeapReservationSize : OsAgnosticMemoryManager::defaultStandardHeapReservationSize;
+        EXPECT_EQ(OsAgnosticMemoryManager::heap32ReservationSize + OsAgnosticMemoryManager::defaultReservedStandardHeapsCount * fallbackStandardHeapReservationSize, gfxPartition->requestedReservationSizes[1]);
+    }
+}
+
+TEST(OsAgnosticMemoryManager, givenAllCpuAddressRangeReservationsFailWhenInitializingThenBothSizesAreTriedAndManagerIsNotInitialized) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto gfxPartition = new GfxPartitionRecordingReservationSizes();
+    gfxPartition->maxReservationSizeToSucceed = 0;
+    memoryManager.gfxPartitions[0].reset(gfxPartition);
+
+    memoryManager.initialize(false);
+
+    EXPECT_FALSE(memoryManager.isInitialized());
+    EXPECT_EQ(2u, gfxPartition->requestedReservationSizes.size());
+}
+
 TEST(OsAgnosticMemoryManager, givenMultipleRootDevicesWhenUpdateLatestContextIdForRootDeviceThenRootDeviceIndexToContextIdUpdateProperly) {
     class TestedOsAgnosticMemoryManager : public OsAgnosticMemoryManager {
       public:
@@ -1927,67 +2132,6 @@ TEST(OsAgnosticMemoryManager, givenCreateOrReleaseDeviceSpecificMemResourcesWhen
     TestedOsAgnosticMemoryManager memoryManager(executionEnvironment);
     memoryManager.releaseDeviceSpecificMemResources(1);
     memoryManager.createDeviceSpecificMemResources(1);
-}
-
-class MyOsAgnosticMemoryManager : public OsAgnosticMemoryManager {
-  public:
-    bool peek32bit() override {
-        return is32bit;
-    }
-    MyOsAgnosticMemoryManager(bool, ExecutionEnvironment &executionEnvironment) : OsAgnosticMemoryManager(false, executionEnvironment) {}
-    MyOsAgnosticMemoryManager(ExecutionEnvironment &executionEnvironment) : MyOsAgnosticMemoryManager(false, executionEnvironment) {}
-    bool is32bit = false;
-};
-
-TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenIsLimitedGPUIsCalledThenCorrectValueIsReturned) {
-    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-    MyOsAgnosticMemoryManager memoryManager(executionEnvironment);
-    memoryManager.is32bit = false;
-    EXPECT_FALSE(memoryManager.isLimitedGPU(mockRootDeviceIndex));
-    memoryManager.is32bit = true;
-    if (executionEnvironment.rootDeviceEnvironments[mockRootDeviceIndex]->isFullRangeSvm()) {
-        EXPECT_FALSE(memoryManager.isLimitedGPU(mockRootDeviceIndex));
-    } else {
-        EXPECT_TRUE(memoryManager.isLimitedGPU(mockRootDeviceIndex));
-    }
-}
-
-TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenIsLimitedGPUOnTypeIsCalledThenCorrectValueIsReturned) {
-    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-    MyOsAgnosticMemoryManager memoryManager(executionEnvironment);
-    memoryManager.is32bit = false;
-    EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::buffer));
-    EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::image));
-    EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::mapAllocation));
-
-    memoryManager.is32bit = true;
-    if (executionEnvironment.rootDeviceEnvironments[mockRootDeviceIndex]->isFullRangeSvm()) {
-        EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::buffer));
-        EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::image));
-        EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::mapAllocation));
-    } else {
-        EXPECT_TRUE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::buffer));
-        EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::image));
-        EXPECT_FALSE(memoryManager.isLimitedGPUOnType(mockRootDeviceIndex, AllocationType::mapAllocation));
-    }
-}
-
-TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenAskedForNon32BitAllocationWhenLimitedAllocationIsEnabledThenGpuRangeFromiStandardHeapIsAllocatiedAndBaseAddressIsNotSet) {
-    if (is32bit) {
-        GTEST_SKIP();
-    }
-
-    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-    MockMemoryManager memoryManager(executionEnvironment);
-    memoryManager.forceLimitedRangeAllocator(0, 0xFFFFFFFFF);
-
-    AllocationData allocationData;
-    memoryManager.getAllocationData(allocationData, {mockRootDeviceIndex, MemoryConstants::pageSize, AllocationType::buffer, mockDeviceBitfield}, nullptr, StorageInfo{});
-    auto gfxAllocation = memoryManager.allocateGraphicsMemoryWithAlignment(allocationData);
-    ASSERT_NE(gfxAllocation, nullptr);
-    EXPECT_EQ(gfxAllocation->getGpuBaseAddress(), 0ull);
-    EXPECT_EQ(gfxAllocation->getGpuAddress(), memoryManager.getGfxPartition(allocationData.rootDeviceIndex)->getHeapLimit(HeapIndex::heapStandard) + 1 - GfxPartition::heapGranularity - MemoryConstants::pageSize);
-    memoryManager.freeGraphicsMemory(gfxAllocation);
 }
 
 TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerWhenAllocateGraphicsMemoryForImageIsCalledThenGraphicsAllocationIsReturned) {
@@ -2030,7 +2174,7 @@ TEST(OsAgnosticMemoryManager, givenHostPtrAllocationWithDefaultGmmWhenAllocateGr
     imgDesc.imageHeight = 1u;
     imgDesc.imageType = ImageType::image1D;
     SurfaceFormatInfo surfaceFormat = {};
-    surfaceFormat.gmmSurfaceFormat = GMM_FORMAT_R8_UINT_TYPE;
+    surfaceFormat.gmmSurfaceFormat = GmmFormat::r8Uint;
     surfaceFormat.genxSurfaceFormat = SurfaceFormat::GFX3DSTATE_SURFACEFORMAT_R8_UINT;
     surfaceFormat.numChannels = 1u;
     surfaceFormat.perChannelSizeInBytes = sizeof(uint8_t);
@@ -2053,6 +2197,28 @@ TEST(OsAgnosticMemoryManager, givenHostPtrAllocationWithDefaultGmmWhenAllocateGr
     EXPECT_EQ(GMM_RESOURCE_USAGE_OCL_IMAGE, gmmResourceParams->Usage);
 
     memoryManager.freeGraphicsMemory(imageAllocation);
+}
+
+TEST(OsAgnosticMemoryManager, givenCompressedBuffersSupportedWhenAllocatingLinearImageThenImageGmmReplacesAndFreesBufferGmm) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    ImageDescriptor imgDesc = {};
+    imgDesc.imageType = ImageType::image1D;
+    imgDesc.imageWidth = MemoryConstants::pageSize;
+    auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
+    imgInfo.linearStorage = true;
+
+    AllocationData allocationData;
+    allocationData.imgInfo = &imgInfo;
+    allocationData.flags.preferCompressed = true;
+
+    auto imageAllocation = makeUniqueGraphicsAllocation(&memoryManager, memoryManager.allocateGraphicsMemoryForImage(allocationData));
+    ASSERT_NE(nullptr, imageAllocation);
+    ASSERT_NE(nullptr, imageAllocation->getDefaultGmm());
+    const auto *gmmResourceParams = reinterpret_cast<const GMM_RESCREATE_PARAMS *>(imageAllocation->getDefaultGmm()->resourceParamsData.data());
+    EXPECT_EQ(GMM_RESOURCE_USAGE_OCL_IMAGE, gmmResourceParams->Usage);
 }
 
 TEST(OsAgnosticMemoryManager, givenDestroyedTagAllocationWhenWaitForCompletiionThenWaitForTaskCountIsNotCalled) {
@@ -2098,11 +2264,11 @@ TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerAndUnifiedAuxCapableAlloc
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    auto gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), nullptr, 123, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, {}, gmmRequirements);
+    auto gmm = std::make_unique<Gmm>(executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper(), nullptr, 123, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements);
     auto allocation = memoryManager.allocateGraphicsMemoryWithProperties(MockAllocationProperties{0, MemoryConstants::pageSize});
-    allocation->setDefaultGmm(gmm);
+    allocation->setDefaultGmm(std::move(gmm));
 
-    auto mockGmmRes = reinterpret_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
+    auto mockGmmRes = reinterpret_cast<MockGmmResourceInfo *>(allocation->getDefaultGmm()->gmmResourceInfo.get());
     mockGmmRes->setUnifiedAuxTranslationCapable();
 
     EXPECT_FALSE(memoryManager.mapAuxGpuVA(allocation));
@@ -2113,9 +2279,6 @@ TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerAndUnifiedAuxCapableAlloc
 TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenAllocateGraphicsMemoryIsCalledThenMemoryPoolIsSystem4KBPages) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     MemoryManagerCreate<OsAgnosticMemoryManager> memoryManager(false, false, executionEnvironment);
-    if (memoryManager.isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     auto size = 4096u;
 
     auto allocation = memoryManager.allocateGraphicsMemoryWithProperties(MockAllocationProperties{0, size});
@@ -2199,7 +2362,7 @@ TEST(OsAgnosticMemoryManager, givenMemoryManagerWith64KBPagesEnabledWhenAllocate
         using OsAgnosticMemoryManager::allocateGraphicsMemory64kb;
         MockOsAgnosticManagerWithFailingAllocate(bool enable64kbPages, ExecutionEnvironment &executionEnvironment) : MemoryManagerCreate(enable64kbPages, false, executionEnvironment) {}
 
-        GraphicsAllocation *allocateGraphicsMemoryWithAlignment(const AllocationData &allocationData) override {
+        GraphicsAllocation *allocateSystemMemoryWithAlignment(const AllocationData &allocationData) override {
             return nullptr;
         }
     };
@@ -2215,9 +2378,6 @@ TEST(OsAgnosticMemoryManager, givenMemoryManagerWith64KBPagesEnabledWhenAllocate
 TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenAllocateGraphicsMemoryWithPtrIsCalledThenMemoryPoolIsSystem4KBPages) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     MemoryManagerCreate<OsAgnosticMemoryManager> memoryManager(false, false, executionEnvironment);
-    if (memoryManager.isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     void *ptr = reinterpret_cast<void *>(0x1001);
     auto size = MemoryConstants::pageSize;
 
@@ -2261,9 +2421,6 @@ TEST(OsAgnosticMemoryManager, givenMemoryManagerWith64KBPagesEnabledWhenAllocate
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     executionEnvironment.initGmm();
     MemoryManagerCreate<OsAgnosticMemoryManager> memoryManager(true, false, executionEnvironment);
-    if (memoryManager.isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     auto svmAllocation = memoryManager.allocateGraphicsMemoryWithProperties({mockRootDeviceIndex, MemoryConstants::pageSize, AllocationType::svmZeroCopy, mockDeviceBitfield});
     EXPECT_NE(nullptr, svmAllocation);
     EXPECT_EQ(MemoryPool::system64KBPages, svmAllocation->getMemoryPool());
@@ -2274,9 +2431,6 @@ TEST(OsAgnosticMemoryManager, givenMemoryManagerWith64KBPagesDisabledWhenAllocat
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     executionEnvironment.initGmm();
     MemoryManagerCreate<OsAgnosticMemoryManager> memoryManager(false, false, executionEnvironment);
-    if (memoryManager.isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     auto svmAllocation = memoryManager.allocateGraphicsMemoryWithProperties({mockRootDeviceIndex, MemoryConstants::pageSize, AllocationType::svmZeroCopy, mockDeviceBitfield});
     EXPECT_EQ(MemoryPool::system4KBPages, svmAllocation->getMemoryPool());
     memoryManager.freeGraphicsMemory(svmAllocation);
@@ -2386,12 +2540,6 @@ TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerWhenGraphicsAllocationCon
     EXPECT_EQ(offsetGraphicsAddressToPatch, graphicsAddressToPatch + graphicsAllocation->getAllocationOffset());
 
     memoryManager.freeGraphicsMemory(graphicsAllocation);
-}
-
-TEST(OsAgnosticMemoryManager, WhenPointerIsCreatedThenLeakIsDetected) {
-    void *ptr = new int[10];
-    EXPECT_NE(nullptr, ptr); // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
-    MemoryManagement::fastLeaksDetectionMode = MemoryManagement::LeakDetectionMode::EXPECT_TO_LEAK;
 }
 
 TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenAllocateMemoryWithNoAlignmentProvidedThenAllocationIsAlignedToPageSize) {
@@ -2629,18 +2777,17 @@ TEST(OsAgnosticMemoryManager, givenDefaultMemoryManagerWhenItIsCreatedThenAsyncD
 }
 
 TEST(OsAgnosticMemoryManager, givenEnabledAsyncDeleterFlagWhenMemoryManagerIsCreatedThenAsyncDeleterEnabledIsFalseAndDeleterIsNullptr) {
-    bool defaultEnableDeferredDeleterFlag = debugManager.flags.EnableDeferredDeleter.get();
-    debugManager.flags.EnableDeferredDeleter.set(true);
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableDeferredDeleter.set(1);
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     OsAgnosticMemoryManager memoryManager(executionEnvironment);
     EXPECT_FALSE(memoryManager.isAsyncDeleterEnabled());
     EXPECT_EQ(nullptr, memoryManager.getDeferredDeleter());
-    debugManager.flags.EnableDeferredDeleter.set(defaultEnableDeferredDeleterFlag);
 }
 
 TEST(OsAgnosticMemoryManager, givenDisabledAsyncDeleterFlagWhenMemoryManagerIsCreatedThenAsyncDeleterEnabledIsFalseAndDeleterIsNullptr) {
     DebugManagerStateRestore restorer;
-    debugManager.flags.EnableDeferredDeleter.set(false);
+    debugManager.flags.EnableDeferredDeleter.set(0);
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     OsAgnosticMemoryManager memoryManager(executionEnvironment);
     EXPECT_FALSE(memoryManager.isAsyncDeleterEnabled());
@@ -2653,9 +2800,6 @@ TEST(OsAgnosticMemoryManager, GivenEnabled64kbPagesWhenHostMemoryAllocationIsCre
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     executionEnvironment.initGmm();
     MemoryManagerCreate<OsAgnosticMemoryManager> memoryManager(true, false, executionEnvironment);
-    if (memoryManager.isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
 
     GraphicsAllocation *galloc = memoryManager.allocateGraphicsMemoryWithProperties({mockRootDeviceIndex, MemoryConstants::pageSize64k, AllocationType::bufferHostMemory, mockDeviceBitfield});
     EXPECT_NE(nullptr, galloc);
@@ -2693,61 +2837,122 @@ TEST(OsAgnosticMemoryManager, givenOsAgnosticMemoryManagerWhenAllocateGraphicsMe
     EXPECT_NE(nullptr, allocation);
     EXPECT_EQ(13u, allocation->getUnderlyingBufferSize());
     EXPECT_EQ(1u, allocation->getAllocationOffset());
+    EXPECT_EQ(allocationData.hostPtr, allocation->getUnderlyingBuffer());
+    EXPECT_EQ(castToUint64(allocationData.hostPtr), executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper()->decanonize(allocation->getGpuAddress()));
+    EXPECT_EQ(0u, static_cast<MemoryAllocation *>(allocation)->sizeToFree);
 
     memoryManager.freeGraphicsMemory(allocation);
 }
-using OsAgnosticMemoryManagerWithParams = ::testing::TestWithParam<bool>;
 
-TEST_P(OsAgnosticMemoryManagerWithParams, givenReducedGpuAddressSpaceWhenAllocateGraphicsMemoryForHostPtrIsCalledThenAllocationWithoutFragmentsIsCreated) {
-    bool requiresL3Flush = GetParam();
+TEST(OsAgnosticMemoryManager, givenAllocationMemorySharedWithSimulatorWhenAllocateGraphicsMemoryForNonSvmHostPtrIsCalledThenPrivateGpuRangeFromStandardHeapIsUsedAsGpuAddress) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-    executionEnvironment.rootDeviceEnvironments[0]->setHwInfoAndInitHelpers(defaultHwInfo.get());
-    if (executionEnvironment.rootDeviceEnvironments[0]->isFullRangeSvm() || is32bit) {
-        return;
-    }
-    OsAgnosticMemoryManager memoryManager(executionEnvironment);
-    auto hostPtr = reinterpret_cast<const void *>(0x5001);
-    AllocationProperties properties{0, false, 13, AllocationType::externalHostPtr, false, mockDeviceBitfield};
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = requiresL3Flush;
-    auto allocation = memoryManager.allocateGraphicsMemoryWithProperties(properties, hostPtr);
-    EXPECT_NE(nullptr, allocation);
-    EXPECT_EQ(0u, allocation->fragmentsStorage.fragmentCount);
-    EXPECT_EQ(requiresL3Flush, allocation->isFlushL3Required());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto mockAubCenter = new MockAubCenter(*executionEnvironment.rootDeviceEnvironments[0], false, "", CommandStreamReceiverType::tbx);
+    mockAubCenter->aubStreamMode = aub_stream::mode::tbxShm4;
+    executionEnvironment.rootDeviceEnvironments[0]->aubCenter.reset(mockAubCenter);
+    auto gmmHelper = executionEnvironment.rootDeviceEnvironments[0]->getGmmHelper();
+    auto gfxPartition = memoryManager.getGfxPartition(0);
+    AllocationData allocationData;
+    allocationData.size = MemoryConstants::pageSize;
+    allocationData.hostPtr = reinterpret_cast<const void *>(0x5001);
+
+    auto allocation = static_cast<MemoryAllocation *>(memoryManager.allocateGraphicsMemoryForNonSvmHostPtr(allocationData));
+    ASSERT_NE(nullptr, allocation);
+
+    auto gpuRangeStart = gmmHelper->decanonize(allocation->getGpuAddressWithoutOffset());
+    EXPECT_NE(reinterpret_cast<uint64_t>(alignDown(allocationData.hostPtr, MemoryConstants::pageSize)), gpuRangeStart);
+    EXPECT_LE(gfxPartition->getHeapBase(HeapIndex::heapStandard), gpuRangeStart);
+    EXPECT_GT(gfxPartition->getHeapLimit(HeapIndex::heapStandard), gpuRangeStart);
+    EXPECT_LE(2 * MemoryConstants::pageSize, allocation->sizeToFree);
+    EXPECT_EQ(allocationData.hostPtr, allocation->getUnderlyingBuffer());
+    EXPECT_EQ(gpuRangeStart + 1u, gmmHelper->decanonize(allocation->getGpuAddress()));
 
     memoryManager.freeGraphicsMemory(allocation);
 }
 
-TEST_P(OsAgnosticMemoryManagerWithParams, givenDisabledHostPtrTrackingWhenAllocateGraphicsMemoryForHostPtrIsCalledThenAllocationWithoutFragmentsIsCreated) {
+TEST(OsAgnosticMemoryManager, givenAllocationMemorySharedWithSimulatorAndTwoHostPtrsSharingPageWhenAllocateGraphicsMemoryForNonSvmHostPtrIsCalledThenGpuRangesDoNotOverlap) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto mockAubCenter = new MockAubCenter(*executionEnvironment.rootDeviceEnvironments[0], false, "", CommandStreamReceiverType::tbx);
+    mockAubCenter->aubStreamMode = aub_stream::mode::tbxShm4;
+    executionEnvironment.rootDeviceEnvironments[0]->aubCenter.reset(mockAubCenter);
+    AllocationData firstAllocationData;
+    firstAllocationData.size = 16;
+    firstAllocationData.hostPtr = reinterpret_cast<const void *>(0x5000);
+    AllocationData secondAllocationData;
+    secondAllocationData.size = 16;
+    secondAllocationData.hostPtr = reinterpret_cast<const void *>(0x5010);
+
+    auto firstAllocation = static_cast<MemoryAllocation *>(memoryManager.allocateGraphicsMemoryForNonSvmHostPtr(firstAllocationData));
+    auto secondAllocation = static_cast<MemoryAllocation *>(memoryManager.allocateGraphicsMemoryForNonSvmHostPtr(secondAllocationData));
+    ASSERT_NE(nullptr, firstAllocation);
+    ASSERT_NE(nullptr, secondAllocation);
+
+    auto firstGpuRangeStart = firstAllocation->getGpuAddressWithoutOffset();
+    auto secondGpuRangeStart = secondAllocation->getGpuAddressWithoutOffset();
+    EXPECT_TRUE(firstGpuRangeStart + firstAllocation->sizeToFree <= secondGpuRangeStart ||
+                secondGpuRangeStart + secondAllocation->sizeToFree <= firstGpuRangeStart);
+
+    memoryManager.freeGraphicsMemory(firstAllocation);
+    memoryManager.freeGraphicsMemory(secondAllocation);
+}
+
+TEST(OsAgnosticMemoryManager, givenAllocationMemorySharedWithSimulatorAndNonSvmHostPtrAllocationWhenFreeingThenPrivateGpuRangeIsReleased) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto mockAubCenter = new MockAubCenter(*executionEnvironment.rootDeviceEnvironments[0], false, "", CommandStreamReceiverType::tbx);
+    mockAubCenter->aubStreamMode = aub_stream::mode::tbxShm4;
+    executionEnvironment.rootDeviceEnvironments[0]->aubCenter.reset(mockAubCenter);
+    AllocationData allocationData;
+    allocationData.size = 13;
+    allocationData.hostPtr = reinterpret_cast<const void *>(0x5001);
+
+    auto allocation = memoryManager.allocateGraphicsMemoryForNonSvmHostPtr(allocationData);
+    ASSERT_NE(nullptr, allocation);
+
+    auto gfxPartition = new MockGfxPartition();
+    NonCopyableVariableBackup<std::unique_ptr<GfxPartition>> gfxPartitionBackup(&memoryManager.gfxPartitions[0], std::unique_ptr<GfxPartition>(gfxPartition));
+
+    memoryManager.freeGraphicsMemory(allocation);
+    EXPECT_EQ(1u, gfxPartition->freeGpuAddressRangeCalled);
+}
+
+TEST(OsAgnosticMemoryManager, givenAllocationMemorySharedWithSimulatorAndStandardHeapExhaustedWhenAllocateGraphicsMemoryForNonSvmHostPtrIsCalledThenNullptrIsReturned) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
+    MockMemoryManager memoryManager(executionEnvironment);
+    auto mockAubCenter = new MockAubCenter(*executionEnvironment.rootDeviceEnvironments[0], false, "", CommandStreamReceiverType::tbx);
+    mockAubCenter->aubStreamMode = aub_stream::mode::tbxShm4;
+    executionEnvironment.rootDeviceEnvironments[0]->aubCenter.reset(mockAubCenter);
+    auto gfxPartition = new MockGfxPartition();
+    gfxPartition->initHeap(HeapIndex::heapStandard, MemoryConstants::pageSize64k, MemoryConstants::pageSize, MemoryConstants::pageSize);
+    memoryManager.gfxPartitions[0].reset(gfxPartition);
+    AllocationData allocationData;
+    allocationData.size = MemoryConstants::pageSize;
+    allocationData.hostPtr = reinterpret_cast<const void *>(0x5001);
+
+    EXPECT_EQ(nullptr, memoryManager.allocateGraphicsMemoryForNonSvmHostPtr(allocationData));
+}
+
+TEST(OsAgnosticMemoryManager, givenDisabledHostPtrTrackingWhenAllocateGraphicsMemoryForHostPtrIsCalledThenAllocationWithoutFragmentsIsCreated) {
     if (is32bit) {
         GTEST_SKIP();
     }
     DebugManagerStateRestore restore;
     debugManager.flags.EnableHostPtrTracking.set(0);
 
-    bool requiresL3Flush = GetParam();
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
-    executionEnvironment.rootDeviceEnvironments[0]->setHwInfoAndInitHelpers(defaultHwInfo.get());
-    if (!executionEnvironment.rootDeviceEnvironments[0]->isFullRangeSvm()) {
-        return;
-    }
     OsAgnosticMemoryManager memoryManager(executionEnvironment);
     auto hostPtr = reinterpret_cast<const void *>(0x5001);
 
     AllocationProperties properties{0, false, 13, AllocationType::externalHostPtr, false, mockDeviceBitfield};
-    properties.flags.flushL3RequiredForRead = properties.flags.flushL3RequiredForWrite = requiresL3Flush;
     auto allocation = memoryManager.allocateGraphicsMemoryWithProperties(properties, hostPtr);
     EXPECT_NE(nullptr, allocation);
-    EXPECT_EQ(0u, allocation->fragmentsStorage.fragmentCount);
-    EXPECT_EQ(requiresL3Flush, allocation->isFlushL3Required());
+    EXPECT_EQ(0u, allocation->getFragmentCount());
 
     memoryManager.freeGraphicsMemory(allocation);
 }
 
-INSTANTIATE_TEST_SUITE_P(OsAgnosticMemoryManagerWithParams,
-                         OsAgnosticMemoryManagerWithParams,
-                         ::testing::Values(false, true));
-
-TEST(OsAgnosticMemoryManager, givenFreeMemoryEnabledAndNonExternalHostPtrAllocationWhenGraphicsAllocationIsDestroyedThenFreeMemoryOnAubManagerShouldBeCalled) {
+TEST(OsAgnosticMemoryManager, givenFreeMemoryEnabledWhenGraphicsAllocationIsDestroyedThenFreeMemoryOnAubManagerIsCalledUnlessExternalHostPtrSharesHostGpuVa) {
     DebugManagerStateRestore dbgRestore;
     debugManager.flags.EnableFreeMemory.set(true);
     MockExecutionEnvironment executionEnvironment;
@@ -2786,6 +2991,22 @@ TEST(OsAgnosticMemoryManager, givenFreeMemoryEnabledAndNonExternalHostPtrAllocat
         memoryManager.freeGraphicsMemory(gfxAllocation);
         EXPECT_FALSE(mockManager->freeMemoryCalled);
         EXPECT_EQ(0u, mockManager->freedGfxAddress);
+    }
+
+    mockAubCenter->aubStreamMode = aub_stream::mode::tbxShm4;
+    memoryManager.setForceNonSvmForExternalHostPtr(true);
+
+    {
+        MockAllocationProperties properties{0, MemoryConstants::pageSize};
+        properties.allocationType = AllocationType::externalHostPtr;
+
+        auto gfxAllocation = memoryManager.allocateGraphicsMemoryWithProperties(properties);
+        EXPECT_FALSE(mockManager->freeMemoryCalled);
+        auto decanonizedGpuAddress = gmmHelper->decanonize(gfxAllocation->getGpuAddress());
+
+        memoryManager.freeGraphicsMemory(gfxAllocation);
+        EXPECT_TRUE(mockManager->freeMemoryCalled);
+        EXPECT_EQ(decanonizedGpuAddress, mockManager->freedGfxAddress);
     }
 }
 
@@ -2828,9 +3049,6 @@ TEST(OsAgnosticMemoryManager, givenOsAgnosticMemoryManagerWhenisNTHandleThenRetu
 TEST(OsAgnosticMemoryManager, givenMemoryManagerWhenGpuAddressIsSetThenAllocationWithSpecifiedGpuAddressInSystemMemoryIsCreated) {
     MockExecutionEnvironment executionEnvironment(defaultHwInfo.get());
     auto memoryManager = new OsAgnosticMemoryManager(executionEnvironment);
-    if (memoryManager->isLimitedGPU(0)) {
-        GTEST_SKIP();
-    }
     DeviceBitfield deviceBitfield(1);
     std::unique_ptr<CommandStreamReceiver> csr(createCommandStream(executionEnvironment, 0u, deviceBitfield));
     executionEnvironment.memoryManager.reset(memoryManager);
@@ -2888,43 +3106,6 @@ TEST(MemoryManager, givenSharedResourceCopyWhenAllocatingGraphicsMemoryThenAlloc
     EXPECT_NE(nullptr, imageAllocation);
     EXPECT_TRUE(memoryManager.allocateForImageCalled);
     memoryManager.freeGraphicsMemory(imageAllocation);
-}
-
-TEST(MemoryManager, givenImageAndLimitedGPUWhenAllocatingGraphicsMemoryThenAllocate32BitGraphicsMemoryImplIsNotCalled) {
-    MockExecutionEnvironment executionEnvironment{};
-    MockMemoryManager memoryManager(false, true, executionEnvironment);
-    memoryManager.limitedGPU = true;
-    ImageDescriptor imgDesc = {};
-    imgDesc.imageHeight = 1;
-    imgDesc.imageWidth = 1;
-    imgDesc.imageType = ImageType::image2D;
-    auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
-
-    AllocationData allocationData;
-    allocationData.imgInfo = &imgInfo;
-    allocationData.type = AllocationType::image;
-
-    auto imageAllocation = memoryManager.allocateGraphicsMemory(allocationData);
-    EXPECT_NE(nullptr, imageAllocation);
-    EXPECT_TRUE(memoryManager.allocateForImageCalled);
-    EXPECT_FALSE(memoryManager.allocate32BitGraphicsMemoryImplCalled);
-    memoryManager.freeGraphicsMemory(imageAllocation);
-}
-
-TEST(MemoryManager, givenBufferAndLimitedGPUWhenAllocatingGraphicsMemoryThenAllocate32BitGraphicsMemoryImplIsCalled) {
-    MockExecutionEnvironment executionEnvironment{};
-    MockMemoryManager memoryManager(false, true, executionEnvironment);
-    memoryManager.limitedGPU = true;
-
-    AllocationData allocationData;
-    allocationData.size = 4096u;
-    allocationData.type = AllocationType::buffer;
-
-    auto bufferAllocation = memoryManager.allocateGraphicsMemory(allocationData);
-    EXPECT_NE(nullptr, bufferAllocation);
-    EXPECT_FALSE(memoryManager.allocateForImageCalled);
-    EXPECT_TRUE(memoryManager.allocate32BitGraphicsMemoryImplCalled);
-    memoryManager.freeGraphicsMemory(bufferAllocation);
 }
 
 TEST(MemoryManager, givenBufferHostMemoryWhenAllocatingGraphicsMemoryThenAllocateGraphicsMemoryForNonSvmHostPtrIsCalled) {
@@ -2995,9 +3176,9 @@ TEST_F(MemoryManagerWithCsrTest, GivenAllocationsInHostPtrManagerWhenBiggerOverl
     EXPECT_NE(nullptr, graphicsAllocation2);
     EXPECT_EQ(nullptr, graphicsAllocation3);
 
-    EXPECT_EQ((uintptr_t)cpuPtr1 & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation1->fragmentsStorage.fragmentStorageData[0].cpuPtr);
-    EXPECT_EQ((uintptr_t)cpuPtr2 & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation2->fragmentsStorage.fragmentStorageData[0].cpuPtr);
-    EXPECT_EQ(((uintptr_t)cpuPtr2 + MemoryConstants::pageSize) & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation2->fragmentsStorage.fragmentStorageData[1].cpuPtr);
+    EXPECT_EQ((uintptr_t)cpuPtr1 & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation1->fragmentsStorage->fragmentStorageData[0].cpuPtr);
+    EXPECT_EQ((uintptr_t)cpuPtr2 & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation2->fragmentsStorage->fragmentStorageData[0].cpuPtr);
+    EXPECT_EQ(((uintptr_t)cpuPtr2 + MemoryConstants::pageSize) & ~MemoryConstants::pageMask, (uintptr_t)graphicsAllocation2->fragmentsStorage->fragmentStorageData[1].cpuPtr);
 
     memoryManager->freeGraphicsMemory(graphicsAllocation1);
     memoryManager->freeGraphicsMemory(graphicsAllocation2);
@@ -3045,8 +3226,8 @@ TEST_F(MemoryManagerWithCsrTest, GivenAllocationsInHostPtrManagerReadyForCleanin
     EXPECT_NE(nullptr, graphicsAllocation3);
 
     // no more overlapping allocation, previous allocations cleaned
-    EXPECT_EQ(1u, graphicsAllocation3->fragmentsStorage.fragmentCount);
-    EXPECT_EQ(cpuPtr3, graphicsAllocation3->fragmentsStorage.fragmentStorageData[0].cpuPtr);
+    EXPECT_EQ(1u, graphicsAllocation3->getFragmentCount());
+    EXPECT_EQ(cpuPtr3, graphicsAllocation3->fragmentsStorage->fragmentStorageData[0].cpuPtr);
 
     memoryManager->freeGraphicsMemory(graphicsAllocation3);
 }
@@ -3084,7 +3265,7 @@ TEST_F(MemoryManagerWithCsrTest, givenAllocationThatWasUsedAndIsNotCompletedWhen
     memoryManager->checkGpuUsageAndDestroyGraphicsAllocations(usedAllocationAndNotGpuCompleted);
     EXPECT_TRUE(csr->getTemporaryAllocations().peekIsEmpty());
     EXPECT_FALSE(csr->getDeferredAllocations().peekIsEmpty());
-    EXPECT_EQ(csr->getDeferredAllocations().peekHead(), usedAllocationAndNotGpuCompleted);
+    EXPECT_EQ(MockAllocationsList::whiteboxCast(csr->getDeferredAllocations()).peekFront(), usedAllocationAndNotGpuCompleted);
 
     // change task count so cleanup will not clear alloc in use
     usedAllocationAndNotGpuCompleted->updateTaskCount(csr->peekLatestFlushedTaskCount(), csr->getOsContext().getContextId());
@@ -3205,7 +3386,7 @@ HWTEST_F(GraphicsAllocationDestroyTests, givenAllocationUsedOnlyByNonDefaultCsrW
     graphicsAllocation->updateTaskCount(*nonDefaultCsr->getTagAddress() + 1, nonDefaultOsContext->getContextId());
 
     memoryManager->checkGpuUsageAndDestroyGraphicsAllocations(graphicsAllocation);
-    EXPECT_NE(nullptr, nonDefaultCsr->getInternalAllocationStorage()->getDeferredAllocations().peekHead());
+    EXPECT_NE(nullptr, MockAllocationsList::whiteboxCast(nonDefaultCsr->getInternalAllocationStorage()->getDeferredAllocations()).peekFront());
     auto newTag = *nonDefaultCsr->getTagAddress() + 1;
     (*nonDefaultCsr->getTagAddress()) = newTag;
     // no need to call freeGraphicsAllocation
@@ -3454,40 +3635,35 @@ class HeapSelectorTest : public ::Test<DeviceFixture> {
 TEST_F(HeapSelectorTest, given32bitInternalAllocationWhenSelectingHeapThenInternalHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::kernelIsa, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     allocation.set32BitAllocation(true);
-    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false, false));
+    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false));
 
     GraphicsAllocation allocation2{0, 1u /*num gmms*/, AllocationType::kernelIsaInternal, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     allocation2.set32BitAllocation(true);
-    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation2.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation2, false, false, false));
+    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation2.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation2, false, false));
 }
 
 TEST_F(HeapSelectorTest, givenNon32bitInternalAllocationWhenSelectingHeapThenInternalHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::kernelIsa, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     allocation.set32BitAllocation(false);
-    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false, false));
+    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false));
 
     GraphicsAllocation allocation2{0, 1u /*num gmms*/, AllocationType::kernelIsaInternal, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     allocation2.set32BitAllocation(false);
-    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation2.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation2, false, false, false));
+    EXPECT_EQ(MemoryManager::selectInternalHeap(allocation2.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation2, false, false));
 }
 
 TEST_F(HeapSelectorTest, given32bitExternalAllocationWhenSelectingHeapThenExternalHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     allocation.set32BitAllocation(true);
-    EXPECT_EQ(MemoryManager::selectExternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false, false));
+    EXPECT_EQ(MemoryManager::selectExternalHeap(allocation.isAllocatedInLocalMemoryPool()), memoryManager->selectHeap(&allocation, false, false));
 }
 
-TEST_F(HeapSelectorTest, givenLimitedAddressSpaceWhenSelectingHeapForExternalAllocationThenStandardHeapIsUsed) {
+TEST_F(HeapSelectorTest, whenSelectingHeapForExternalAllocationWithPtrThenSvmHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
-    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(&allocation, true, false, false));
+    EXPECT_EQ(HeapIndex::heapSvm, memoryManager->selectHeap(&allocation, true, false));
 }
 
-TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForExternalAllocationWithPtrThenSvmHeapIsUsed) {
-    GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
-    EXPECT_EQ(HeapIndex::heapSvm, memoryManager->selectHeap(&allocation, true, true, false));
-}
-
-TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForExternalAllocationWithoutPtrAndResourceIs64KSuitableThenStandard64kHeapIsUsed) {
+TEST_F(HeapSelectorTest, whenSelectingHeapForExternalAllocationWithoutPtrAndResourceIs64KSuitableThenStandard64kHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     auto rootDeviceEnvironment = executionEnvironment->rootDeviceEnvironments[0].get();
     GmmRequirements gmmRequirements{};
@@ -3496,11 +3672,11 @@ TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForExternalAlloca
     auto gmm = std::make_unique<Gmm>(rootDeviceEnvironment->getGmmHelper(), nullptr, 0, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements);
     auto resourceInfo = static_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
     resourceInfo->is64KBPageSuitableValue = true;
-    allocation.setDefaultGmm(gmm.get());
-    EXPECT_EQ(HeapIndex::heapStandard64KB, memoryManager->selectHeap(&allocation, false, true, false));
+    allocation.setDefaultGmm(std::move(gmm));
+    EXPECT_EQ(HeapIndex::heapStandard64KB, memoryManager->selectHeap(&allocation, false, false));
 }
 
-TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForExternalAllocationWithoutPtrAndResourceIsNot64KSuitableThenStandardHeapIsUsed) {
+TEST_F(HeapSelectorTest, whenSelectingHeapForExternalAllocationWithoutPtrAndResourceIsNot64KSuitableThenStandardHeapIsUsed) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu};
     auto rootDeviceEnvironment = executionEnvironment->rootDeviceEnvironments[0].get();
     GmmRequirements gmmRequirements{};
@@ -3509,40 +3685,36 @@ TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForExternalAlloca
     auto gmm = std::make_unique<Gmm>(rootDeviceEnvironment->getGmmHelper(), nullptr, 0, 0, GMM_RESOURCE_USAGE_OCL_BUFFER, StorageInfo{}, gmmRequirements);
     auto resourceInfo = static_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
     resourceInfo->is64KBPageSuitableValue = false;
-    allocation.setDefaultGmm(gmm.get());
-    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(&allocation, false, true, false));
+    allocation.setDefaultGmm(std::move(gmm));
+    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(&allocation, false, false));
 }
 
-TEST_F(HeapSelectorTest, givenFullAddressSpaceWhenSelectingHeapForNullAllocationWithoutPtrThenStandardHeapIsUsed) {
-    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(nullptr, false, true, false));
-}
-
-TEST_F(HeapSelectorTest, givenLimitedAddressSpaceWhenSelectingHeapForNullAllocationWithoutPtrThenStandardHeapIsUsed) {
-    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(nullptr, false, false, false));
+TEST_F(HeapSelectorTest, whenSelectingHeapForNullAllocationWithoutPtrThenStandardHeapIsUsed) {
+    EXPECT_EQ(HeapIndex::heapStandard, memoryManager->selectHeap(nullptr, false, false));
 }
 
 TEST_F(HeapSelectorTest, givenDebugModuleAreaAllocationAndUseFrontWindowWhenSelectingHeapThenInternalFrontWindowHeapIsReturned) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::debugModuleArea, nullptr, 0, 0, 0, MemoryPool::memoryNull, 1};
     allocation.set32BitAllocation(true);
-    EXPECT_EQ(HeapIndex::heapInternalFrontWindow, memoryManager->selectHeap(&allocation, false, false, true));
+    EXPECT_EQ(HeapIndex::heapInternalFrontWindow, memoryManager->selectHeap(&allocation, false, true));
 }
 
 TEST_F(HeapSelectorTest, givenDebugModuleAreaAllocationInLocalMemoryAndUseFrontWindowWhenSelectingHeapThenInternalDeviceFrontWindowHeapIsReturned) {
     GraphicsAllocation allocation{0, 1u /*num gmms*/, AllocationType::debugModuleArea, nullptr, 0, 0, 0, MemoryPool::localMemory, 1};
     allocation.set32BitAllocation(true);
     EXPECT_TRUE(allocation.isAllocatedInLocalMemoryPool());
-    EXPECT_EQ(HeapIndex::heapInternalDeviceFrontWindow, memoryManager->selectHeap(&allocation, false, false, true));
+    EXPECT_EQ(HeapIndex::heapInternalDeviceFrontWindow, memoryManager->selectHeap(&allocation, false, true));
 }
 
 TEST(MemoryAllocationTest, givenAllocationTypeWhenPassedToMemoryAllocationConstructorThenAllocationTypeIsStored) {
     MemoryAllocation allocation{0, 1u /*num gmms*/, AllocationType::commandBuffer, nullptr, nullptr, 0, 0, 0,
-                                MemoryPool::memoryNull, false, false, MemoryManager::maxOsContextCount};
+                                MemoryPool::memoryNull, false, MemoryManager::maxOsContextCount};
     EXPECT_EQ(AllocationType::commandBuffer, allocation.getAllocationType());
 }
 
 TEST(MemoryAllocationTest, givenMemoryPoolWhenPassedToMemoryAllocationConstructorThenMemoryPoolIsStored) {
     MemoryAllocation allocation{0, 1u /*num gmms*/, AllocationType::commandBuffer, nullptr, nullptr, 0, 0, 0,
-                                MemoryPool::system64KBPages, false, false, MemoryManager::maxOsContextCount};
+                                MemoryPool::system64KBPages, false, MemoryManager::maxOsContextCount};
     EXPECT_EQ(MemoryPool::system64KBPages, allocation.getMemoryPool());
 }
 
@@ -3690,28 +3862,29 @@ TEST(MemoryManagerTest, givenFirstCpuReservationFailsAndRequiredStartAddressIsZe
     EXPECT_EQ(1, failFirstMemoryManager->cpuReservationCallCount);
 }
 
-TEST(MemoryManagerImportFdHandleTest, givenPhysicalOffsetAndNoBasePointerAndUncachedBiasWhenImportingFdHandleThenPhysicalOffsetForwardedAndSvmAllocInsertedWithUncachedFlag) {
+TEST(MemoryManagerImportFdHandleTest, givenPhysicalOffsetAndNoBasePointerAndUncachedBiasWhenImportingFdHandleThenPhysicalOffsetForwardedAndImportedAllocDataIsPopulatedWithUncachedFlagAndNotInsertedIntoManager) {
     auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
     auto memoryManager = static_cast<MockMemoryManager *>(device->getMemoryManager());
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager);
 
     NEO::GraphicsAllocation *importedAlloc = nullptr;
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     const uint64_t physicalOffset = 0x9000u;
 
-    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), 1u, AllocationType::buffer, false, nullptr, &importedAlloc, mappedPeerAllocData, false, true, physicalOffset);
+    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), 1u, AllocationType::buffer, false, nullptr, &importedAlloc, importedAllocData, false, true, physicalOffset);
     EXPECT_NE(nullptr, ptr);
     EXPECT_EQ(physicalOffset, memoryManager->capturedPhysicalOffset);
     ASSERT_NE(nullptr, importedAlloc);
     EXPECT_TRUE(importedAlloc->getIsImported());
 
-    auto allocData = svmManager->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    EXPECT_FALSE(allocData->mappedAllocData);
-    EXPECT_EQ(1u, allocData->allocationFlagsProperty.flags.locallyUncachedResource);
-    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, allocData->memoryType);
+    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
+    EXPECT_EQ(importedAlloc, importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
+    EXPECT_FALSE(importedAllocData.mappedAllocData);
+    EXPECT_TRUE(importedAllocData.isImportedAllocation);
+    EXPECT_EQ(1u, importedAllocData.allocationFlagsProperty.flags.locallyUncachedResource);
+    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, importedAllocData.memoryType);
 
-    svmManager->freeSVMAlloc(ptr);
+    memoryManager->freeGraphicsMemory(importedAlloc);
 }
 
 TEST(MemoryManagerImportFdHandleTest, givenBasePointerWhenImportingFdHandleThenMappedPeerAllocDataIsPopulatedAndNotInsertedIntoManager) {
@@ -3719,17 +3892,17 @@ TEST(MemoryManagerImportFdHandleTest, givenBasePointerWhenImportingFdHandleThenM
     auto memoryManager = static_cast<MockMemoryManager *>(device->getMemoryManager());
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager);
 
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     uint64_t basePointer = 0x1234u;
 
-    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), 1u, AllocationType::bufferHostMemory, true, reinterpret_cast<void *>(basePointer), nullptr, mappedPeerAllocData, false, false, 0u);
+    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), 1u, AllocationType::bufferHostMemory, true, reinterpret_cast<void *>(basePointer), nullptr, importedAllocData, false, false, 0u);
     EXPECT_NE(nullptr, ptr);
     EXPECT_EQ(0u, memoryManager->capturedPhysicalOffset);
-    EXPECT_TRUE(mappedPeerAllocData.mappedAllocData);
-    EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, mappedPeerAllocData.memoryType);
+    EXPECT_TRUE(importedAllocData.mappedAllocData);
+    EXPECT_EQ(InternalMemoryType::hostUnifiedMemory, importedAllocData.memoryType);
     EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
 
-    memoryManager->freeGraphicsMemory(mappedPeerAllocData.gpuAllocations.getDefaultGraphicsAllocation());
+    memoryManager->freeGraphicsMemory(importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
 }
 
 TEST(MemoryManagerImportFdHandleTest, givenInvalidSharedHandleWhenImportingFdHandleThenNullptrReturned) {
@@ -3737,9 +3910,9 @@ TEST(MemoryManagerImportFdHandleTest, givenInvalidSharedHandleWhenImportingFdHan
     auto memoryManager = static_cast<MockMemoryManager *>(device->getMemoryManager());
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager);
 
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
 
-    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), static_cast<uint64_t>(MockMemoryManager::invalidSharedHandle), AllocationType::buffer, false, nullptr, nullptr, mappedPeerAllocData, false, false, 0x1000u);
+    void *ptr = memoryManager->importFdHandle(device.get(), svmManager.get(), static_cast<uint64_t>(MockMemoryManager::invalidSharedHandle), AllocationType::buffer, false, nullptr, nullptr, importedAllocData, false, false, 0x1000u);
     EXPECT_EQ(nullptr, ptr);
     EXPECT_EQ(0x1000u, memoryManager->capturedPhysicalOffset);
     EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
@@ -3758,7 +3931,7 @@ class MockMemoryManagerMultipleImport : public MockMemoryManager {
         void *gpuPtr = mapPointer ? mapPointer : reinterpret_cast<void *>(0x1000);
         return createMemoryAllocation(properties.allocationType, nullptr, gpuPtr, castToUint64(gpuPtr), 4096u,
                                       static_cast<uint64_t>(handles[0]), MemoryPool::systemCpuInaccessible, properties.rootDeviceIndex,
-                                      false, false, false);
+                                      false);
     }
 
     uint32_t createFromMultipleSharedHandlesCalled = 0u;
@@ -3766,28 +3939,29 @@ class MockMemoryManagerMultipleImport : public MockMemoryManager {
     std::vector<uint64_t> capturedPhysicalOffsets;
 };
 
-TEST(MemoryManagerImportFdHandlesTest, givenPhysicalOffsetsAndNoBasePointerWhenImportingFdHandlesThenOffsetsForwardedAndSvmAllocInserted) {
+TEST(MemoryManagerImportFdHandlesTest, givenPhysicalOffsetsAndNoBasePointerWhenImportingFdHandlesThenOffsetsForwardedAndImportedAllocDataIsPopulatedAndNotInsertedIntoManager) {
     auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
     auto memoryManager = std::make_unique<MockMemoryManagerMultipleImport>(*device->getExecutionEnvironment());
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager.get());
 
     NEO::GraphicsAllocation *importedAlloc = nullptr;
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     std::vector<osHandle> handles = {10u, 11u};
     std::vector<uint64_t> physicalOffsets = {0x1000u, 0x2000u};
 
-    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, mappedPeerAllocData, false, false, physicalOffsets);
+    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, importedAllocData, false, false, physicalOffsets);
     EXPECT_NE(nullptr, ptr);
     ASSERT_NE(nullptr, importedAlloc);
     EXPECT_TRUE(importedAlloc->getIsImported());
     EXPECT_EQ(physicalOffsets, memoryManager->capturedPhysicalOffsets);
 
-    auto allocData = svmManager->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    EXPECT_FALSE(allocData->mappedAllocData);
-    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, allocData->memoryType);
+    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
+    EXPECT_EQ(importedAlloc, importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
+    EXPECT_FALSE(importedAllocData.mappedAllocData);
+    EXPECT_TRUE(importedAllocData.isImportedAllocation);
+    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, importedAllocData.memoryType);
 
-    svmManager->freeSVMAlloc(ptr);
+    memoryManager->freeGraphicsMemory(importedAlloc);
 }
 
 TEST(MemoryManagerImportFdHandlesTest, givenBasePointerWhenImportingFdHandlesThenMappedPeerAllocDataIsPopulatedAndNotInsertedIntoManager) {
@@ -3795,19 +3969,19 @@ TEST(MemoryManagerImportFdHandlesTest, givenBasePointerWhenImportingFdHandlesThe
     auto memoryManager = std::make_unique<MockMemoryManagerMultipleImport>(*device->getExecutionEnvironment());
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager.get());
 
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     std::vector<osHandle> handles = {10u};
     std::vector<uint64_t> physicalOffsets = {};
     uint64_t basePointer = 0x4000u;
 
-    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, reinterpret_cast<void *>(basePointer), nullptr, mappedPeerAllocData, false, false, physicalOffsets);
+    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, reinterpret_cast<void *>(basePointer), nullptr, importedAllocData, false, false, physicalOffsets);
     EXPECT_NE(nullptr, ptr);
-    EXPECT_TRUE(mappedPeerAllocData.mappedAllocData);
-    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, mappedPeerAllocData.memoryType);
+    EXPECT_TRUE(importedAllocData.mappedAllocData);
+    EXPECT_EQ(InternalMemoryType::deviceUnifiedMemory, importedAllocData.memoryType);
     EXPECT_EQ(nullptr, svmManager->getSVMAlloc(ptr));
     EXPECT_TRUE(memoryManager->capturedPhysicalOffsets.empty());
 
-    memoryManager->freeGraphicsMemory(mappedPeerAllocData.gpuAllocations.getDefaultGraphicsAllocation());
+    memoryManager->freeGraphicsMemory(importedAllocData.gpuAllocations.getDefaultGraphicsAllocation());
 }
 
 TEST(MemoryManagerImportFdHandlesTest, givenFailingMergeWhenImportingFdHandlesThenNullptrReturned) {
@@ -3817,11 +3991,11 @@ TEST(MemoryManagerImportFdHandlesTest, givenFailingMergeWhenImportingFdHandlesTh
     memoryManager->returnNullFromMultipleSharedHandles = true;
 
     NEO::GraphicsAllocation *importedAlloc = nullptr;
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     std::vector<osHandle> handles = {10u};
     std::vector<uint64_t> physicalOffsets = {0u};
 
-    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, mappedPeerAllocData, false, false, physicalOffsets);
+    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, importedAllocData, false, false, physicalOffsets);
     EXPECT_EQ(nullptr, ptr);
     EXPECT_EQ(nullptr, importedAlloc);
     EXPECT_EQ(1u, memoryManager->createFromMultipleSharedHandlesCalled);
@@ -3833,19 +4007,17 @@ TEST(MemoryManagerImportFdHandlesTest, givenUncachedBiasWhenImportingFdHandlesTh
     auto svmManager = std::make_unique<SVMAllocsManager>(memoryManager.get());
 
     NEO::GraphicsAllocation *importedAlloc = nullptr;
-    SvmAllocationData mappedPeerAllocData(device->getRootDeviceIndex());
+    SvmAllocationData importedAllocData(device->getRootDeviceIndex());
     std::vector<osHandle> handles = {10u};
     std::vector<uint64_t> physicalOffsets = {};
 
-    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, mappedPeerAllocData, false, true, physicalOffsets);
+    void *ptr = memoryManager->importFdHandles(device.get(), svmManager.get(), handles, nullptr, &importedAlloc, importedAllocData, false, true, physicalOffsets);
     EXPECT_NE(nullptr, ptr);
     ASSERT_NE(nullptr, importedAlloc);
 
-    auto allocData = svmManager->getSVMAlloc(ptr);
-    ASSERT_NE(nullptr, allocData);
-    EXPECT_EQ(1u, allocData->allocationFlagsProperty.flags.locallyUncachedResource);
+    EXPECT_EQ(1u, importedAllocData.allocationFlagsProperty.flags.locallyUncachedResource);
 
-    svmManager->freeSVMAlloc(ptr);
+    memoryManager->freeGraphicsMemory(importedAlloc);
 }
 
 TEST(MemoryManagerImportFdHandlesTest, givenNonDrmMemoryManagerWhenCreateHostAllocationFromMultipleSharedHandlesThenNullptrReturned) {
@@ -3929,45 +4101,66 @@ HWTEST_F(MemoryAllocatorTest, givenMemoryManagerWhenEnableHostPtrTrackingFlagIsS
 }
 
 HWTEST_F(MemoryAllocatorTest, givenMemoryManagerWhen64BitAndHostPtrTrackingDisabledThenNonSvmHostPtrUsageIsSet) {
-
     DebugManagerStateRestore dbgRestore;
     debugManager.flags.EnableHostPtrTracking.set(0);
 
-    bool expectedValue = !is32bit;
+    int hostPtr = 0;
+    AllocationData allocationData;
+    allocationData.hostPtr = &hostPtr;
 
-    auto result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::externalHostPtr, 0u);
-    EXPECT_EQ(expectedValue, result);
-
-    result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::mapAllocation, 0u);
-    EXPECT_EQ(expectedValue, result);
+    allocationData.type = AllocationType::externalHostPtr;
+    EXPECT_EQ(!is32bit, memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::mapAllocation;
+    EXPECT_EQ(!is32bit, memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::buffer;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::bufferHostMemory;
+    EXPECT_TRUE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.hostPtr = nullptr;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
 }
 
 HWTEST_F(MemoryAllocatorTest, givenMemoryManagerWhenHostPtrTrackingModeThenNonSvmHostPtrUsageIsSet) {
     memoryManager->setForceNonSvmForExternalHostPtr(true);
 
-    auto result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::externalHostPtr, 0u);
-    EXPECT_EQ(true, result);
-    result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::bufferHostMemory, 0u);
-    EXPECT_EQ(false, result);
+    AllocationData allocationData;
+    allocationData.type = AllocationType::externalHostPtr;
+    EXPECT_TRUE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::bufferHostMemory;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
 }
 
-HWTEST_F(MemoryAllocatorTest, givenMemoryManagerThenNonSvmBufferIsSetForBufferHostMemory) {
-    HardwareInfo hwInfoLocal = *defaultHwInfo;
-    memoryManager->peekExecutionEnvironment().rootDeviceEnvironments[0u]->setHwInfoAndInitHelpers(&hwInfoLocal);
-    int buffer = 0;
-    EXPECT_FALSE(memoryManager->isNonSvmBuffer(&buffer, AllocationType::externalHostPtr, 0u));
-    EXPECT_EQ(!is32bit, memoryManager->isNonSvmBuffer(&buffer, AllocationType::bufferHostMemory, 0u));
+HWTEST_F(MemoryAllocatorTest, givenUsmHostAllocationWhenHostPtrIsSetThenNonSvmHostPtrIsNotUsed) {
+    DebugManagerStateRestore dbgRestore;
+    debugManager.flags.EnableHostPtrTracking.set(0);
+    memoryManager->setForceNonSvmForExternalHostPtr(true);
+
+    int hostPtr = 0;
+    AllocationData allocationData;
+    allocationData.flags.isUSMHostAllocation = true;
+    allocationData.type = AllocationType::externalHostPtr;
+    EXPECT_TRUE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+
+    allocationData.hostPtr = &hostPtr;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::bufferHostMemory;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
 }
 
-HWTEST_F(MemoryAllocatorTest, givenMemoryManagerWhenHostPtrTrackingEnabledThenNonSvmHostPtrUsageDependsOnFullRangeSvm) {
+HWTEST_F(MemoryAllocatorTest, givenMemoryManagerWhenHostPtrTrackingEnabledThenNonSvmHostPtrIsNotUsed) {
     DebugManagerStateRestore dbgRestore;
     debugManager.flags.EnableHostPtrTracking.set(1);
 
-    auto result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::externalHostPtr, 0u);
-    EXPECT_EQ(!executionEnvironment->rootDeviceEnvironments[0]->isFullRangeSvm() && !is32bit, result);
+    int hostPtr = 0;
+    AllocationData allocationData;
+    allocationData.hostPtr = &hostPtr;
 
-    result = memoryManager->useNonSvmHostPtrAlloc(AllocationType::mapAllocation, 0u);
-    EXPECT_EQ(!executionEnvironment->rootDeviceEnvironments[0]->isFullRangeSvm() && !is32bit, result);
+    allocationData.type = AllocationType::externalHostPtr;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::mapAllocation;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
+    allocationData.type = AllocationType::bufferHostMemory;
+    EXPECT_FALSE(memoryManager->useNonSvmHostPtrAlloc(allocationData));
 }
 
 using PageTableManagerTest = ::testing::Test;
@@ -4002,9 +4195,9 @@ HWTEST_F(PageTableManagerTest, givenPageTableManagerWhenMapAuxGpuVaThenForAllEng
     memoryManager->getRegisteredEngines(1)[1].commandStreamReceiver->pageTableManager.reset(mockMngr2);
 
     MockGraphicsAllocation allocation(1u, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu);
-    MockGmm gmm(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
-    gmm.setCompressionEnabled(true);
-    allocation.setDefaultGmm(&gmm);
+    auto gmm = std::make_unique<MockGmm>(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
+    gmm->setCompressionEnabled(true);
+    allocation.setDefaultGmm(std::move(gmm));
     GMM_DDI_UPDATEAUXTABLE expectedDdiUpdateAuxTable = {};
     expectedDdiUpdateAuxTable.BaseGpuVA = allocation.getGpuAddress();
     expectedDdiUpdateAuxTable.BaseResInfo = allocation.getDefaultGmm()->gmmResourceInfo->peekGmmResourceInfo();
@@ -4051,9 +4244,9 @@ HWTEST_F(PageTableManagerTest, givenPageTableManagerWhenUpdateAuxTableGmmErrorTh
     memoryManager->getRegisteredEngines(1)[0].commandStreamReceiver->pageTableManager.reset(mockMngr);
 
     MockGraphicsAllocation allocation(1u, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu);
-    MockGmm gmm(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
-    gmm.setCompressionEnabled(true);
-    allocation.setDefaultGmm(&gmm);
+    auto gmm = std::make_unique<MockGmm>(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
+    gmm->setCompressionEnabled(true);
+    allocation.setDefaultGmm(std::move(gmm));
 
     bool result = memoryManager->mapAuxGpuVA(&allocation);
     EXPECT_FALSE(result);
@@ -4083,9 +4276,9 @@ HWTEST_F(PageTableManagerTest, givenNullPageTableManagerWhenMapAuxGpuVaThenNoThr
     memoryManager->getRegisteredEngines(1)[0].commandStreamReceiver->pageTableManager.reset(nullptr);
 
     MockGraphicsAllocation allocation(1u, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu);
-    MockGmm gmm(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
-    gmm.setCompressionEnabled(true);
-    allocation.setDefaultGmm(&gmm);
+    auto gmm = std::make_unique<MockGmm>(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
+    gmm->setCompressionEnabled(true);
+    allocation.setDefaultGmm(std::move(gmm));
 
     EXPECT_NO_THROW(memoryManager->mapAuxGpuVA(&allocation));
 }
@@ -4128,8 +4321,7 @@ HWTEST_F(PageTableManagerTest, givenMemoryManagerThatSupportsPageTableManagerWhe
     auto memoryManager = new MockMemoryManager(false, false, executionEnvironment);
     executionEnvironment.memoryManager.reset(memoryManager);
     MockGraphicsAllocation allocation(1u, 1u /*num gmms*/, AllocationType::unknown, nullptr, 0, 0, MemoryPool::memoryNull, MemoryManager::maxOsContextCount, 0llu);
-    MockGmm gmm(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper());
-    allocation.setDefaultGmm(&gmm);
+    allocation.setDefaultGmm(std::make_unique<MockGmm>(executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getGmmHelper()));
     bool mapped = memoryManager->mapAuxGpuVA(&allocation);
     auto &hwInfo = *executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getHardwareInfo();
     auto &productHelper = executionEnvironment.rootDeviceEnvironments[allocation.getRootDeviceIndex()]->getHelper<ProductHelper>();
@@ -4633,22 +4825,149 @@ TEST(MemoryManagerTest, givenMemoryAllocationWhenFreedThenFreeCalledOnMemoryOper
 }
 
 TEST(AllocationListTest, givenAllocationInListWhenFreeAllGraphicsAllocationsCalledThenHeadAndTailIsNullptr) {
-    AllocationsList allocList;
-    EXPECT_EQ(nullptr, allocList.peekHead());
-    EXPECT_EQ(nullptr, allocList.peekTail());
+    MockAllocationsList allocList;
+    EXPECT_EQ(nullptr, allocList.peekFront());
+    EXPECT_EQ(nullptr, allocList.peekBack());
     EXPECT_TRUE(allocList.peekIsEmpty());
 
     auto mockGfxAllocation = std::make_unique<MockGraphicsAllocation>();
-    allocList.pushFrontOne(*mockGfxAllocation.release());
-    EXPECT_NE(nullptr, allocList.peekHead());
-    EXPECT_NE(nullptr, allocList.peekTail());
+    allocList.pushTailOne(*mockGfxAllocation.release());
+    EXPECT_NE(nullptr, allocList.peekFront());
+    EXPECT_NE(nullptr, allocList.peekBack());
     EXPECT_FALSE(allocList.peekIsEmpty());
 
     MockDevice mockDevice;
     allocList.freeAllGraphicsAllocations(&mockDevice);
-    EXPECT_EQ(nullptr, allocList.peekHead());
-    EXPECT_EQ(nullptr, allocList.peekTail());
+    EXPECT_EQ(nullptr, allocList.peekFront());
+    EXPECT_EQ(nullptr, allocList.peekBack());
     EXPECT_TRUE(allocList.peekIsEmpty());
+}
+
+namespace {
+GraphicsAllocation *pushAllocationOfType(MockAllocationsList &allocList, AllocationType allocationType) {
+    auto allocation = new MockGraphicsAllocation();
+    allocation->setAllocationType(allocationType);
+    allocList.pushTailOne(*allocation);
+    return allocation;
+}
+
+std::unique_ptr<GraphicsAllocation> detachAllocationOfType(MockAllocationsList &allocList, AllocationType allocationType) {
+    return allocList.detachAllocation(0u, nullptr, nullptr, allocationType);
+}
+} // namespace
+
+TEST(AllocationListTest, givenDefaultListWhenDetachingAllocationsThenOldestAllocationIsReturnedFirst) {
+    MockAllocationsList allocList;
+    auto first = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto second = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto third = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+
+    EXPECT_EQ(first, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(second, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(third, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(nullptr, detachAllocationOfType(allocList, AllocationType::commandBuffer));
+    EXPECT_TRUE(allocList.peekIsEmpty());
+    EXPECT_TRUE(allocList.allocations.empty());
+    EXPECT_EQ(0u, allocList.oldestAllocationIndex);
+}
+
+TEST(AllocationListTest, givenNewestFirstListWhenDetachingAllocationsThenNewestAllocationIsReturnedFirst) {
+    MockAllocationsList allocList(AllocationsList::ReuseOrder::newestFirst);
+    auto first = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto second = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto third = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+
+    EXPECT_EQ(third, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(second, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(first, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(nullptr, detachAllocationOfType(allocList, AllocationType::commandBuffer));
+    EXPECT_TRUE(allocList.peekIsEmpty());
+}
+
+TEST(AllocationListTest, givenDefaultListWhenMatchingAllocationIsNotOldestThenOrderOfRemainingAllocationsIsKept) {
+    MockAllocationsList allocList;
+    auto first = pushAllocationOfType(allocList, AllocationType::buffer);
+    auto second = pushAllocationOfType(allocList, AllocationType::buffer);
+    auto matching = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto last = pushAllocationOfType(allocList, AllocationType::buffer);
+
+    EXPECT_EQ(matching, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    ASSERT_EQ(3u, allocList.peekSize());
+    EXPECT_EQ(first, allocList.peekAt(0));
+    EXPECT_EQ(second, allocList.peekAt(1));
+    EXPECT_EQ(last, allocList.peekAt(2));
+
+    EXPECT_EQ(first, detachAllocationOfType(allocList, AllocationType::buffer).get());
+    EXPECT_EQ(second, detachAllocationOfType(allocList, AllocationType::buffer).get());
+    EXPECT_EQ(last, detachAllocationOfType(allocList, AllocationType::buffer).get());
+    EXPECT_TRUE(allocList.peekIsEmpty());
+}
+
+TEST(AllocationListTest, givenNewestFirstListWhenMatchingAllocationIsNotNewestThenOrderOfRemainingAllocationsIsKept) {
+    MockAllocationsList allocList(AllocationsList::ReuseOrder::newestFirst);
+    auto first = pushAllocationOfType(allocList, AllocationType::buffer);
+    auto matching = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto third = pushAllocationOfType(allocList, AllocationType::buffer);
+    auto last = pushAllocationOfType(allocList, AllocationType::buffer);
+
+    EXPECT_EQ(matching, detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    ASSERT_EQ(3u, allocList.peekSize());
+    EXPECT_EQ(first, allocList.peekAt(0));
+    EXPECT_EQ(third, allocList.peekAt(1));
+    EXPECT_EQ(last, allocList.peekAt(2));
+}
+
+TEST(AllocationListTest, givenDefaultListWhenNoAllocationMatchesThenNothingIsDetached) {
+    MockAllocationsList allocList;
+    pushAllocationOfType(allocList, AllocationType::buffer);
+    pushAllocationOfType(allocList, AllocationType::buffer);
+
+    EXPECT_EQ(nullptr, detachAllocationOfType(allocList, AllocationType::commandBuffer));
+    EXPECT_EQ(2u, allocList.peekSize());
+    EXPECT_EQ(0u, allocList.oldestAllocationIndex);
+}
+
+TEST(AllocationListTest, givenDefaultListWhenOldestAllocationsAreDetachedThenStorageIsCompactedOnceDetachedSlotsOutnumberRemainingAllocations) {
+    MockAllocationsList allocList;
+    std::vector<GraphicsAllocation *> pushedAllocations;
+    for (auto i = 0u; i < 5u; i++) {
+        pushedAllocations.push_back(pushAllocationOfType(allocList, AllocationType::commandBuffer));
+    }
+
+    EXPECT_EQ(pushedAllocations[0], detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(pushedAllocations[1], detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(2u, allocList.oldestAllocationIndex);
+    EXPECT_EQ(5u, allocList.allocations.size());
+
+    EXPECT_EQ(pushedAllocations[2], detachAllocationOfType(allocList, AllocationType::commandBuffer).get());
+    EXPECT_EQ(0u, allocList.oldestAllocationIndex);
+    ASSERT_EQ(2u, allocList.allocations.size());
+    EXPECT_EQ(pushedAllocations[3], allocList.peekFront());
+    EXPECT_EQ(pushedAllocations[4], allocList.peekBack());
+}
+
+TEST(AllocationListTest, givenDefaultListWithDetachedOldestAllocationWhenAllocationsAreAddedAndKeptThenOnlyRemainingAllocationsAreKeptInOrder) {
+    MockAllocationsList allocList;
+    pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto second = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto third = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    auto fourth = pushAllocationOfType(allocList, AllocationType::commandBuffer);
+    detachAllocationOfType(allocList, AllocationType::commandBuffer);
+    EXPECT_EQ(1u, allocList.oldestAllocationIndex);
+
+    MockAllocationsList otherList;
+    auto spliced = pushAllocationOfType(otherList, AllocationType::commandBuffer);
+    allocList.spliceFrom(otherList);
+    EXPECT_TRUE(otherList.peekIsEmpty());
+
+    allocList.freeOrKeepAllocations([](GraphicsAllocation &) { return false; }, [](GraphicsAllocation *) {});
+
+    EXPECT_EQ(0u, allocList.oldestAllocationIndex);
+    ASSERT_EQ(4u, allocList.allocations.size());
+    EXPECT_EQ(second, allocList.peekAt(0));
+    EXPECT_EQ(third, allocList.peekAt(1));
+    EXPECT_EQ(fourth, allocList.peekAt(2));
+    EXPECT_EQ(spliced, allocList.peekAt(3));
 }
 
 TEST(MemoryManagerTest, givenIsCompressionSupportedForShareableThenReturnTrue) {
@@ -4761,6 +5080,42 @@ TEST(MemoryManagerTest, givenSnapshotWhenCheckingCompletionThenActivePartitionCo
     EXPECT_TRUE(isEngineCompletionSnapshotReady(snapshot));
     csr.tagAddress = nullptr;
     EXPECT_TRUE(isEngineCompletionSnapshotReady(snapshot));
+}
+
+TEST(MemoryManagerTest, givenSnapshotWhenUncachedTagIsCompletedAndCachedTagIsNotThenSnapshotIsReady) {
+    MockExecutionEnvironment executionEnvironment;
+    executionEnvironment.memoryManager = std::make_unique<MockMemoryManager>(executionEnvironment);
+    MockCommandStreamReceiver csr(executionEnvironment, 0, 1);
+    constexpr TaskCountType taskCount = 7;
+    TagAddressType cachedTags[] = {taskCount - 1, taskCount - 1};
+    TagAddressType uncachedTags[] = {taskCount, taskCount - 1};
+    VariableBackup<volatile TagAddressType *> tagBackup(&csr.tagAddress, cachedTags);
+    VariableBackup<volatile TagAddressType *> ucTagBackup(&csr.ucTagAddress, uncachedTags);
+    csr.immWritePostSyncWriteOffset = sizeof(TagAddressType);
+    const EngineCompletionSnapshot snapshot{{&csr, taskCount}};
+
+    csr.setActivePartitions(1);
+    EXPECT_TRUE(isEngineCompletionSnapshotReady(snapshot));
+    csr.setActivePartitions(2);
+    EXPECT_FALSE(isEngineCompletionSnapshotReady(snapshot));
+    uncachedTags[1] = taskCount;
+    EXPECT_TRUE(isEngineCompletionSnapshotReady(snapshot));
+}
+
+TEST(MemoryManagerTest, givenSnapshotWhenUncachedTagIsNotCompletedAndCachedTagIsThenSnapshotIsReady) {
+    MockExecutionEnvironment executionEnvironment;
+    executionEnvironment.memoryManager = std::make_unique<MockMemoryManager>(executionEnvironment);
+    MockCommandStreamReceiver csr(executionEnvironment, 0, 1);
+    constexpr TaskCountType taskCount = 7;
+    TagAddressType cachedTag = taskCount;
+    TagAddressType uncachedTag = taskCount - 1;
+    VariableBackup<volatile TagAddressType *> tagBackup(&csr.tagAddress, &cachedTag);
+    VariableBackup<volatile TagAddressType *> ucTagBackup(&csr.ucTagAddress, &uncachedTag);
+    const EngineCompletionSnapshot snapshot{{&csr, taskCount}};
+
+    EXPECT_TRUE(isEngineCompletionSnapshotReady(snapshot));
+    cachedTag = taskCount - 1;
+    EXPECT_FALSE(isEngineCompletionSnapshotReady(snapshot));
 }
 
 TEST(MemoryManagerTest, givenGpuHangWhenAllocInUseCalledThenReturnFalse) {
@@ -4924,4 +5279,228 @@ TEST_F(InstructionCacheFlushRegistrationTests, givenOneCsrClearsItsFlushWhenRegi
     registerFlush(allocation);
 
     expectPendingFlushes({engines->primary, engines->secondary, engines->sibling});
+}
+
+class MemoryTransferFromAllocationTest : public ::testing::Test {
+  public:
+    void SetUp() override {
+        for (uint8_t i = 0u; i < dataSize; i++) {
+            srcData[i] = i;
+        }
+    }
+
+    static constexpr uint32_t dataSize = 16;
+    uint8_t srcData[dataSize] = {};
+    uint8_t destData[dataSize] = {};
+};
+
+TEST_F(MemoryTransferFromAllocationTest, givenAllocationWithCpuPointerWhenBlitterIsNotSupportedThenTransferMemoryFromAllocationCopiesOnCpu) {
+    MockGraphicsAllocation graphicsAllocation{srcData, sizeof(srcData)};
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.blitterOperationsSupported = false;
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo));
+
+    EXPECT_EQ(BlitOperationResult::unsupported, BlitHelper::blitMemoryFromAllocation(*device, &graphicsAllocation, 0, destData, {dataSize, 1, 1}));
+
+    constexpr size_t srcOffset = 4u;
+    EXPECT_TRUE(MemoryTransferHelper::transferMemoryFromAllocation(true, *device, &graphicsAllocation, srcOffset, destData, dataSize - srcOffset));
+    EXPECT_EQ(0, memcmp(destData, srcData + srcOffset, dataSize - srcOffset));
+}
+
+TEST_F(MemoryTransferFromAllocationTest, givenLockedAllocationWithoutCpuPointerWhenTransferringMemoryFromAllocationThenLockedMemoryIsCopiedAndAllocationStaysLocked) {
+    MockGraphicsAllocation graphicsAllocation{nullptr, sizeof(srcData)};
+    graphicsAllocation.lock(srcData);
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
+
+    EXPECT_TRUE(MemoryTransferHelper::transferMemoryFromAllocation(false, *device, &graphicsAllocation, 0u, destData, dataSize));
+    EXPECT_EQ(0, memcmp(destData, srcData, dataSize));
+    EXPECT_TRUE(graphicsAllocation.isLocked());
+    graphicsAllocation.unlock();
+}
+
+TEST_F(MemoryTransferFromAllocationTest, givenUnlockedAllocationWithoutCpuPointerWhenTransferringMemoryFromAllocationThenAllocationIsLockedForCopyAndStaysLocked) {
+    struct LockingMemoryManager : public MockMemoryManager {
+        using MockMemoryManager::MockMemoryManager;
+        void *lockResourceImpl(GraphicsAllocation &gfxAllocation) override {
+            lockResourceCalled++;
+            return lockedMemory;
+        }
+        void *lockedMemory = nullptr;
+    };
+
+    auto executionEnvironment = MockDevice::prepareExecutionEnvironment(defaultHwInfo.get(), 0u);
+    auto memoryManager = new LockingMemoryManager(*executionEnvironment);
+    memoryManager->lockedMemory = srcData;
+    executionEnvironment->memoryManager.reset(memoryManager);
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithExecutionEnvironment<MockDevice>(defaultHwInfo.get(), executionEnvironment, 0u));
+
+    MockGraphicsAllocation graphicsAllocation{nullptr, sizeof(srcData)};
+    EXPECT_TRUE(MemoryTransferHelper::transferMemoryFromAllocation(false, *device, &graphicsAllocation, 0u, destData, dataSize));
+    EXPECT_EQ(0, memcmp(destData, srcData, dataSize));
+    EXPECT_EQ(1u, memoryManager->lockResourceCalled);
+    EXPECT_EQ(0u, memoryManager->unlockResourceCalled);
+    EXPECT_TRUE(graphicsAllocation.isLocked());
+    graphicsAllocation.unlock();
+}
+
+TEST_F(MemoryTransferFromAllocationTest, givenAllocationWithoutCpuPointerWhenLockFailsThenTransferMemoryFromAllocationReturnsFalse) {
+    MockGraphicsAllocation graphicsAllocation{nullptr, dataSize};
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
+
+    EXPECT_FALSE(MemoryTransferHelper::transferMemoryFromAllocation(false, *device, &graphicsAllocation, 0u, destData, dataSize));
+    EXPECT_FALSE(graphicsAllocation.isLocked());
+}
+
+TEST_F(MemoryTransferFromAllocationTest, givenBlitOperationSupportedWhenBcsEngineNotAvailableThenBlitMemoryFromAllocationReturnsUnsupported) {
+    MockGraphicsAllocation graphicsAllocation{srcData, sizeof(srcData)};
+    graphicsAllocation.storageInfo.memoryBanks = 1;
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+    hwInfo.featureTable.ftrBcsInfo = 0;
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo));
+
+    EXPECT_EQ(BlitOperationResult::unsupported, BlitHelper::blitMemoryFromAllocation(*device, &graphicsAllocation, 0, destData, {dataSize, 1, 1}));
+}
+
+class MemoryTransferFromAllocationBlitTest : public MemoryTransferFromAllocationTest {
+  public:
+    void SetUp() override {
+        MemoryTransferFromAllocationTest::SetUp();
+        backupHwInfo = std::make_unique<VariableBackup<HardwareInfo>>(defaultHwInfo.get());
+        defaultHwInfo->capabilityTable.blitterOperationsSupported = true;
+        deviceFactory = std::make_unique<UltDeviceFactory>(1, 0);
+        REQUIRE_BLITTER_OR_SKIP(deviceFactory->rootDevices[0]->getRootDeviceEnvironment());
+        bcsEngine = deviceFactory->rootDevices[0]->getNearestGenericSubDevice(0)->getInternalLinkCopyEngine();
+        ASSERT_NE(nullptr, bcsEngine);
+        graphicsAllocation.storageInfo.memoryBanks = 1;
+    }
+
+    template <typename FamilyType>
+    UltCommandStreamReceiver<FamilyType> &getBcsCsr() {
+        auto &bcsCsr = static_cast<UltCommandStreamReceiver<FamilyType> &>(*bcsEngine->commandStreamReceiver);
+        bcsCsr.callBaseFlushBcsTask = false;
+        return bcsCsr;
+    }
+
+    void expectSingleBlitFromAllocationAndReleaseHostPtr(BlitPropertiesContainer &receivedBlitProperties) {
+        ASSERT_EQ(1u, receivedBlitProperties.size());
+        EXPECT_EQ(BlitterConstants::BlitDirection::bufferToHostPtr, receivedBlitProperties[0].blitDirection);
+        auto hostAllocation = receivedBlitProperties[0].dstAllocation;
+        ASSERT_NE(nullptr, hostAllocation);
+        EXPECT_EQ(1u, hostAllocation->getHostPtrTaskCountAssignment());
+        hostAllocation->decrementHostPtrTaskCountAssignment();
+    }
+
+    std::unique_ptr<VariableBackup<HardwareInfo>> backupHwInfo;
+    std::unique_ptr<UltDeviceFactory> deviceFactory;
+    EngineControl *bcsEngine = nullptr;
+    MockGraphicsAllocation graphicsAllocation{nullptr, 0x1000u, dataSize};
+};
+
+HWTEST_F(MemoryTransferFromAllocationBlitTest, givenBlitterWhenTransferringMemoryFromAllocationThenBufferToHostPtrBlitIsFlushedAndCpuCopyIsNotUsed) {
+    auto &bcsCsr = getBcsCsr<FamilyType>();
+    constexpr size_t srcOffset = 8u;
+
+    EXPECT_TRUE(MemoryTransferHelper::transferMemoryFromAllocation(true, *deviceFactory->rootDevices[0], &graphicsAllocation, srcOffset, destData, dataSize - srcOffset));
+
+    EXPECT_EQ(1u, bcsCsr.blitBufferCalled);
+    expectSingleBlitFromAllocationAndReleaseHostPtr(bcsCsr.receivedBlitProperties);
+    EXPECT_EQ(graphicsAllocation.getGpuAddress() + srcOffset, bcsCsr.receivedBlitProperties[0].srcGpuAddress);
+}
+
+HWTEST_F(MemoryTransferFromAllocationBlitTest, givenAllocationInMultipleBanksWhenBlitMemoryFromAllocationIsCalledThenOnlyOneBankIsRead) {
+    auto &bcsCsr = getBcsCsr<FamilyType>();
+    graphicsAllocation.storageInfo.memoryBanks = 0b11;
+
+    EXPECT_EQ(BlitOperationResult::success, BlitHelper::blitMemoryFromAllocation(*deviceFactory->rootDevices[0], &graphicsAllocation, 0u, destData, {dataSize, 1, 1}));
+
+    expectSingleBlitFromAllocationAndReleaseHostPtr(bcsCsr.receivedBlitProperties);
+}
+
+HWTEST_F(MemoryTransferFromAllocationBlitTest, givenGpuHangOnFlushBcsTaskWhenBlitMemoryFromAllocationIsCalledThenGpuHangIsReturned) {
+    auto &bcsCsr = getBcsCsr<FamilyType>();
+    bcsCsr.flushBcsTaskReturnValue = CompletionStamp::gpuHang;
+
+    EXPECT_EQ(BlitOperationResult::gpuHang, BlitHelper::blitMemoryFromAllocation(*deviceFactory->rootDevices[0], &graphicsAllocation, 0u, destData, {dataSize, 1, 1}));
+
+    expectSingleBlitFromAllocationAndReleaseHostPtr(bcsCsr.receivedBlitProperties);
+}
+
+struct MemoryManagerEnginesUsingAllocationTest : public ::testing::Test {
+    void SetUp() override {
+        memoryManager = new MockMemoryManager(false, false, executionEnvironment);
+        executionEnvironment.memoryManager.reset(memoryManager);
+    }
+
+    void TearDown() override {
+        if (engineThatMustNotBeVisitedAdded) {
+            memoryManager->allRegisteredEngines[0].pop_back();
+        }
+    }
+
+    template <typename FamilyType>
+    UltCommandStreamReceiver<FamilyType> &createEngineWithNotCompletedTag() {
+        auto ultCommandStreamReceiver = new UltCommandStreamReceiver<FamilyType>(executionEnvironment, 0u, DeviceBitfield(1));
+        commandStreamReceiver.reset(ultCommandStreamReceiver);
+        ultCommandStreamReceiver->callBaseWaitForCompletionWithTimeout = false;
+        ultCommandStreamReceiver->initializeTagAllocation();
+        *ultCommandStreamReceiver->getTagAddress() = 0u;
+        auto &gfxCoreHelper = executionEnvironment.rootDeviceEnvironments[0]->getHelper<GfxCoreHelper>();
+        osContext = memoryManager->createAndRegisterOsContext(ultCommandStreamReceiver, EngineDescriptorHelper::getDefaultDescriptor(gfxCoreHelper.getGpgpuEngineInstances(*executionEnvironment.rootDeviceEnvironments[0])[0],
+                                                                                                                                     PreemptionHelper::getDefaultPreemptionMode(*defaultHwInfo)));
+        return *ultCommandStreamReceiver;
+    }
+
+    void addEngineThatMustNotBeVisited() {
+        memoryManager->allRegisteredEngines[0].push_back(EngineControl{nullptr, nullptr});
+        engineThatMustNotBeVisitedAdded = true;
+    }
+
+    static constexpr TaskCountType allocationTaskCount = 7u;
+    MockExecutionEnvironment executionEnvironment{defaultHwInfo.get()};
+    MockMemoryManager *memoryManager = nullptr;
+    std::unique_ptr<CommandStreamReceiver> commandStreamReceiver;
+    OsContext *osContext = nullptr;
+    MockGraphicsAllocation allocation;
+    bool engineThatMustNotBeVisitedAdded = false;
+};
+
+HWTEST_F(MemoryManagerEnginesUsingAllocationTest, givenAllocationNotUsedByAnyContextWhenWaitingForEnginesCompletionAndCapturingSnapshotThenNoRegisteredEngineIsVisited) {
+    auto &ultCommandStreamReceiver = createEngineWithNotCompletedTag<FamilyType>();
+    addEngineThatMustNotBeVisited();
+
+    memoryManager->waitForEnginesCompletion(allocation);
+    EXPECT_EQ(0u, ultCommandStreamReceiver.waitForCompletionWithTimeoutTaskCountCalled);
+
+    EngineCompletionSnapshot snapshot;
+    memoryManager->captureEngineCompletionSnapshot(allocation, snapshot);
+    EXPECT_TRUE(snapshot.empty());
+}
+
+HWTEST_F(MemoryManagerEnginesUsingAllocationTest, givenAllocationUsedByRegisteredContextWhenWaitingForEnginesCompletionAndCapturingSnapshotThenCompletionOfUsingEngineIsWaitedAndCaptured) {
+    auto &ultCommandStreamReceiver = createEngineWithNotCompletedTag<FamilyType>();
+    allocation.updateTaskCount(allocationTaskCount, osContext->getContextId());
+
+    memoryManager->waitForEnginesCompletion(allocation);
+    EXPECT_EQ(1u, ultCommandStreamReceiver.waitForCompletionWithTimeoutTaskCountCalled);
+    EXPECT_EQ(allocationTaskCount, ultCommandStreamReceiver.latestWaitForCompletionWithTimeoutTaskCount);
+
+    EngineCompletionSnapshot snapshot;
+    memoryManager->captureEngineCompletionSnapshot(allocation, snapshot);
+    ASSERT_EQ(1u, snapshot.size());
+    EXPECT_EQ(&ultCommandStreamReceiver, snapshot[0].first);
+    EXPECT_EQ(allocationTaskCount, snapshot[0].second);
+}
+
+HWTEST_F(MemoryManagerEnginesUsingAllocationTest, givenAllocationUsedOnlyByNotRegisteredContextWhenWaitingForEnginesCompletionAndCapturingSnapshotThenNothingIsWaitedAndSnapshotIsEmpty) {
+    auto &ultCommandStreamReceiver = createEngineWithNotCompletedTag<FamilyType>();
+    const auto notRegisteredContextId = osContext->getContextId() + 1;
+    allocation.updateTaskCount(allocationTaskCount, notRegisteredContextId);
+
+    memoryManager->waitForEnginesCompletion(allocation);
+    EXPECT_EQ(0u, ultCommandStreamReceiver.waitForCompletionWithTimeoutTaskCountCalled);
+
+    EngineCompletionSnapshot snapshot;
+    memoryManager->captureEngineCompletionSnapshot(allocation, snapshot);
+    EXPECT_TRUE(snapshot.empty());
 }

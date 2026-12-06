@@ -99,6 +99,14 @@ TEST_F(IoctlHelperXeTest, whenCheckingIfLocalMemorySizeIsNetOfKmdReservationsThe
     EXPECT_TRUE(ioctlHelper.isLocalMemorySizeNetOfKmdReservations());
 }
 
+TEST_F(IoctlHelperXeTest, whenCheckingIfCcsModeIsReflectedInEngineQueryThenTrueIsReturned) {
+    MockExecutionEnvironment executionEnvironment{};
+    std::unique_ptr<Drm> drm{Drm::create(std::make_unique<HwDeviceIdDrm>(0, ""), *executionEnvironment.rootDeviceEnvironments[0])};
+    IoctlHelperXe ioctlHelper{*drm};
+
+    EXPECT_TRUE(ioctlHelper.isCcsModeReflectedInEngineQuery());
+}
+
 TEST_F(IoctlHelperXeTest, givenXeDrmWhenGetPciBarrierMmapThenReturnsSuccess) {
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
@@ -1126,6 +1134,14 @@ TEST_F(IoctlHelperXeTest, whenGettingFileNamesForFrequencyThenProperStringIsRetu
     EXPECT_STREQ("/device/tile1/memory/freq0/max_freq", ioctlHelper->getFileForMaxMemoryFrequencyOfSubDevice(1).c_str());
 }
 
+TEST_F(IoctlHelperXeTest, whenGettingFileNameForMaxMemoryBandwidthThenProperStringIsReturned) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
+    auto ioctlHelper = std::make_unique<IoctlHelperXe>(*drm);
+    ioctlHelper->initialize();
+    EXPECT_STREQ("/device/tile1/memory/max_bw", ioctlHelper->getFileForMaxMemoryBandwidthOfSubDevice(1).c_str());
+}
+
 TEST_F(IoctlHelperXeTest, whenCallingIoctlThenProperValueIsReturned) {
     int ret;
     DebugManagerStateRestore restorer;
@@ -2146,14 +2162,20 @@ TEST_F(IoctlHelperXeTest, whenCreatingMemoryInfoThenProperMemoryBanksAreDiscover
     EXPECT_EQ(0u, memoryRegions[0].region.memoryInstance);
     EXPECT_EQ(MemoryConstants::gigaByte, memoryRegions[0].probedSize);
     EXPECT_EQ(MemoryConstants::gigaByte - MemoryConstants::kiloByte, memoryRegions[0].unallocatedSize);
+    EXPECT_EQ(MemoryConstants::gigaByte, memoryRegions[0].cpuVisibleSize);
+    EXPECT_EQ(0u, memoryRegions[0].cpuVisibleUsed);
 
     EXPECT_EQ(2u, memoryRegions[2].region.memoryInstance);
     EXPECT_EQ(4 * MemoryConstants::gigaByte, memoryRegions[2].probedSize);
     EXPECT_EQ(3 * MemoryConstants::gigaByte, memoryRegions[2].unallocatedSize);
+    EXPECT_EQ(4 * MemoryConstants::gigaByte, memoryRegions[2].cpuVisibleSize);
+    EXPECT_EQ(256 * MemoryConstants::megaByte, memoryRegions[2].cpuVisibleUsed);
 
     EXPECT_EQ(1u, memoryRegions[1].region.memoryInstance);
     EXPECT_EQ(2 * MemoryConstants::gigaByte, memoryRegions[1].probedSize);
     EXPECT_EQ(2 * MemoryConstants::gigaByte - MemoryConstants::megaByte, memoryRegions[1].unallocatedSize);
+    EXPECT_EQ(2 * MemoryConstants::gigaByte, memoryRegions[1].cpuVisibleSize);
+    EXPECT_EQ(512 * MemoryConstants::kiloByte, memoryRegions[1].cpuVisibleUsed);
 }
 
 TEST_F(IoctlHelperXeTest, givenXeDrmMemoryManagerWhenGetLocalMemorySizeIsCalledThenReturnMemoryRegionSizeCorrectly) {
@@ -2230,6 +2252,82 @@ TEST_F(IoctlHelperXeTest, givenIoctlFailureWhenCreatingEngineInfoThenNoEnginesAr
     drm->testMode(1, -1);
     auto engineInfo = xeIoctlHelper->createEngineInfo(true);
     EXPECT_EQ(nullptr, engineInfo);
+}
+
+TEST_F(IoctlHelperXeTest, givenExecQueueDestroyIoctlFailureWhenDestroyingDrmContextThenNoAbortAndFailureIsPrinted) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
+    auto xeIoctlHelper = static_cast<MockIoctlHelperXe *>(drm->getIoctlHelper());
+    xeIoctlHelper->initialize();
+
+    {
+        StreamCapture capture;
+        capture.captureStderr();
+        DebugManagerStateRestore restorer;
+        debugManager.flags.PrintDebugMessages.set(true);
+
+        drm->gemDestroyContextCalled = 0;
+        drm->destroyDrmContext(drm->mockExecQueueId);
+        std::string output = capture.getCapturedStderr();
+
+        EXPECT_EQ(1, drm->gemDestroyContextCalled);
+        EXPECT_EQ(std::string::npos, output.find("ioctl(GEM_CONTEXT_DESTROY) failed")) << output;
+    }
+
+    for (auto destroyErrno : {ECANCELED, ENODEV, ENOTTY}) {
+        drm->testMode(1, -1);
+        drm->errnoValue = destroyErrno;
+
+        StreamCapture capture;
+        capture.captureStderr();
+        DebugManagerStateRestore restorer;
+        debugManager.flags.PrintDebugMessages.set(true);
+
+        EXPECT_NO_THROW(drm->destroyDrmContext(drm->mockExecQueueId));
+        std::string output = capture.getCapturedStderr();
+
+        std::string expectedOutput = "ioctl(GEM_CONTEXT_DESTROY) failed with -1. errno=" + std::to_string(destroyErrno) + "(";
+        EXPECT_NE(std::string::npos, output.find(expectedOutput)) << output;
+    }
+    drm->testMode(0);
+    drm->errnoValue = 0;
+}
+
+TEST_F(IoctlHelperXeTest, givenVmDestroyIoctlFailureWhenDestroyingDrmVirtualMemoryThenNoAbortAndFailureIsPrinted) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
+    auto xeIoctlHelper = static_cast<MockIoctlHelperXe *>(drm->getIoctlHelper());
+    xeIoctlHelper->initialize();
+
+    {
+        StreamCapture capture;
+        capture.captureStderr();
+        DebugManagerStateRestore restorer;
+        debugManager.flags.PrintDebugMessages.set(true);
+
+        drm->destroyDrmVirtualMemory(static_cast<uint32_t>(testValueVmId));
+        std::string output = capture.getCapturedStderr();
+
+        EXPECT_EQ(std::string::npos, output.find("ioctl(GEM_VM_DESTROY) failed")) << output;
+    }
+
+    for (auto destroyErrno : {ECANCELED, ENODEV, ENOTTY}) {
+        drm->testMode(1, -1);
+        drm->errnoValue = destroyErrno;
+
+        StreamCapture capture;
+        capture.captureStderr();
+        DebugManagerStateRestore restorer;
+        debugManager.flags.PrintDebugMessages.set(true);
+
+        EXPECT_NO_THROW(drm->destroyDrmVirtualMemory(static_cast<uint32_t>(testValueVmId)));
+        std::string output = capture.getCapturedStderr();
+
+        std::string expectedOutput = "ioctl(GEM_VM_DESTROY) failed with -1. errno=" + std::to_string(destroyErrno) + "(";
+        EXPECT_NE(std::string::npos, output.find(expectedOutput)) << output;
+    }
+    drm->testMode(0);
+    drm->errnoValue = 0;
 }
 
 TEST_F(IoctlHelperXeTest, givenEnabledFtrMultiTileArchWhenCreatingEngineInfoThenMultiTileArchInfoIsProperlySet) {
@@ -2490,7 +2588,7 @@ TEST_F(IoctlHelperXeTest, whenGemVmBindFailsThenErrorIsPropagated) {
     EXPECT_EQ(0u, drm->waitUserFenceInputs.size());
 }
 
-TEST_F(IoctlHelperXeTest, whenUserFenceFailsThenErrorIsPropagated) {
+TEST_F(IoctlHelperXeTest, whenUserFenceFailsThenBindReturnsErrorAndUnbindReturnsSuccess) {
     DebugManagerStateRestore restorer;
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
@@ -2513,7 +2611,8 @@ TEST_F(IoctlHelperXeTest, whenUserFenceFailsThenErrorIsPropagated) {
     drm->waitUserFenceReturn = errorValue;
 
     EXPECT_EQ(errorValue, xeIoctlHelper->vmBind(vmBindParams));
-    EXPECT_EQ(errorValue, xeIoctlHelper->vmUnbind(vmBindParams));
+    EXPECT_EQ(0, xeIoctlHelper->vmUnbind(vmBindParams));
+    EXPECT_EQ(2u, drm->waitUserFenceInputs.size());
 }
 
 TEST_F(IoctlHelperXeTest, WhenQueryHwIpVersionAndSetupIpVersionAreCalledThenIpVersionIsCorrect) {
@@ -2837,6 +2936,7 @@ TEST_F(IoctlHelperXeTest, whenCallingVmUnbindAndSharedSystemAddressRangeExceeded
 
 TEST_F(IoctlHelperXeTest, whenCallingVmUnbindAndSharedSystemUsmEnabledThenTwoBindOps) {
     DebugManagerStateRestore restorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
     auto xeIoctlHelper = static_cast<MockIoctlHelperXe *>(drm->getIoctlHelper());
@@ -2882,6 +2982,8 @@ TEST_F(IoctlHelperXeTest, whenCallingVmUnbindAndSharedSystemUsmEnabledThenTwoBin
 }
 
 TEST_F(IoctlHelperXeTest, givenSharedSystemUsmAndNoGmmWhenCreatingVirtualMemoryThenCpuAddressMirrorUsesSharedSystemPatIndex) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(1);
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto &rootDeviceEnvironment = *executionEnvironment->rootDeviceEnvironments[0];
     auto mockProductHelper = std::make_unique<MockProductHelper>();
@@ -2903,6 +3005,25 @@ TEST_F(IoctlHelperXeTest, givenSharedSystemUsmAndNoGmmWhenCreatingVirtualMemoryT
     EXPECT_EQ(rootDeviceEnvironment.getProductHelper().getSharedSystemPatIndex(), drm->vmBindInputs[0].bind.pat_index);
     EXPECT_TRUE(drm->isSharedSystemAllocEnabled());
     EXPECT_EQ(nullptr, rootDeviceEnvironment.getGmmHelper());
+}
+
+TEST_F(IoctlHelperXeTest, givenSharedSystemUsmAndNoGmmWhenCreatingVirtualMemoryThenAbortOccursForUnsupportedPatIndex) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(-1);
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    auto &rootDeviceEnvironment = *executionEnvironment->rootDeviceEnvironments[0];
+    auto mockProductHelper = std::make_unique<MockProductHelper>();
+    mockProductHelper->isL3FlushAfterPostSyncSupportedResult = true;
+    rootDeviceEnvironment.productHelper = std::move(mockProductHelper);
+
+    auto drm = DrmMockXe::create(rootDeviceEnvironment);
+    drm->setSharedSystemAllocEnable(true);
+    drm->setSharedSystemAllocAddressRange(MemoryConstants::pageSize);
+    rootDeviceEnvironment.gmmHelper.reset();
+    ASSERT_EQ(nullptr, rootDeviceEnvironment.getGmmHelper());
+
+    uint32_t vmId = 0;
+    EXPECT_THROW(drm->createDrmVirtualMemory(vmId), std::exception);
 }
 
 TEST_F(IoctlHelperXeTest, whenCallingVmUnbindAndSharedSystemUsmEnabledWithNonZeroOffsetThenCpuAddrMirrorMapOpHasNoBackingObject) {
@@ -3524,32 +3645,10 @@ TEST_F(IoctlHelperXeTest, givenPageFaultSupportIsSetWhenCallingIsPageFaultSuppor
     }
 }
 
-TEST_F(IoctlHelperXeTest, givenKmdSupportingFaultModeVmWhenCheckingDebugAttachThenItIsAvailable) {
-    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
-    auto drm = DrmMockXePageFault::create(*executionEnvironment->rootDeviceEnvironments[0]);
-    drm->supportsRecoverablePageFault = true;
-    auto xeIoctlHelper = std::make_unique<MockIoctlHelperXe>(*drm);
-    xeIoctlHelper->initialize();
-
-    EXPECT_TRUE(xeIoctlHelper->isDebugAttachAvailable());
-}
-
-TEST_F(IoctlHelperXeTest, givenKmdRejectingFaultModeVmWhenCheckingDebugAttachThenItIsNotAvailable) {
+TEST_F(IoctlHelperXeTest, givenXeIoctlHelperWhenCheckingDebugAttachThenItIsAvailableWithoutProbingFaultModeVmSupport) {
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto drm = DrmMockXePageFault::create(*executionEnvironment->rootDeviceEnvironments[0]);
     drm->supportsRecoverablePageFault = false;
-    auto xeIoctlHelper = std::make_unique<MockIoctlHelperXe>(*drm);
-    xeIoctlHelper->initialize();
-
-    EXPECT_FALSE(xeIoctlHelper->isDebugAttachAvailable());
-}
-
-TEST_F(IoctlHelperXeTest, givenRecoverablePageFaultsDisabledAndKmdSupportingFaultModeVmWhenCheckingDebugAttachThenItIsAvailable) {
-    DebugManagerStateRestore restorer;
-    debugManager.flags.EnableRecoverablePageFaults.set(0);
-    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
-    auto drm = DrmMockXePageFault::create(*executionEnvironment->rootDeviceEnvironments[0]);
-    drm->supportsRecoverablePageFault = true;
     auto xeIoctlHelper = std::make_unique<MockIoctlHelperXe>(*drm);
     xeIoctlHelper->initialize();
 
@@ -4720,6 +4819,40 @@ TEST_F(IoctlHelperXeTest, givenContextGroupEnabledWhenCreatingHighPriorityDrmCon
     EXPECT_EQ(osContext.getDrmContextIds()[0], drm->execQueueProperties[2].value);
     EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_QUEUE_PRIORITY), drm->execQueueProperties[3].property);
     EXPECT_EQ(2u, drm->execQueueProperties[3].value);
+}
+
+TEST_F(IoctlHelperXeTest, givenContextGroupEnabledWhenCreatingLowPriorityPrimaryAndSecondaryDrmContextsThenPriorityIsSetOnlyForPrimaryContext) {
+    auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
+    auto drm = DrmMockXe::create(*executionEnvironment->rootDeviceEnvironments[0]);
+
+    drm->ioctlHelper = std::make_unique<MockIoctlHelperXe>(*drm);
+    drm->ioctlHelper->initialize();
+    drm->memoryInfoQueried = true;
+    drm->queryEngineInfo();
+    executionEnvironment->rootDeviceEnvironments[0]->getMutableHardwareInfo()->gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1;
+
+    OsContextLinux primaryOsContext(*drm, 0, 5u, NEO::EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::lowPriority}));
+    OsContextLinux secondaryOsContext(*drm, 0, 6u, NEO::EngineDescriptorHelper::getDefaultDescriptor({aub_stream::ENGINE_CCS, EngineUsage::lowPriority}));
+
+    primaryOsContext.setContextGroupCount(8);
+    primaryOsContext.ensureContextInitialized();
+
+    ASSERT_EQ(3u, drm->execQueueProperties.size());
+    EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_PRIORITY), drm->execQueueProperties[0].property);
+    EXPECT_EQ(0u, drm->execQueueProperties[0].value);
+    EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP), drm->execQueueProperties[1].property);
+    EXPECT_EQ(DRM_XE_MULTI_GROUP_CREATE, drm->execQueueProperties[1].value);
+    EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_QUEUE_PRIORITY), drm->execQueueProperties[2].property);
+    EXPECT_EQ(0u, drm->execQueueProperties[2].value);
+
+    secondaryOsContext.setPrimaryContext(&primaryOsContext);
+    secondaryOsContext.ensureContextInitialized();
+
+    ASSERT_EQ(5u, drm->execQueueProperties.size());
+    EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_GROUP), drm->execQueueProperties[3].property);
+    EXPECT_EQ(primaryOsContext.getDrmContextIds()[0], drm->execQueueProperties[3].value);
+    EXPECT_EQ(static_cast<uint32_t>(DRM_XE_EXEC_QUEUE_SET_PROPERTY_MULTI_QUEUE_PRIORITY), drm->execQueueProperties[4].property);
+    EXPECT_EQ(0u, drm->execQueueProperties[4].value);
 }
 
 TEST_F(IoctlHelperXeTest, givenContextGroupEnabledWhenSettingPriorityThenExecQueueSetPropertyForMultiQueuePriorityIsSet) {

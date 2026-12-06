@@ -5,6 +5,7 @@
  *
  */
 
+#include "shared/source/helpers/image_plane.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_gmm_resource_info.h"
@@ -35,8 +36,7 @@ class MockMM : public OsAgnosticMemoryManager {
     MockMM(const ExecutionEnvironment &executionEnvironment) : OsAgnosticMemoryManager(const_cast<ExecutionEnvironment &>(executionEnvironment)) {};
     GraphicsAllocation *createGraphicsAllocationFromSharedHandle(const OsHandleData &osHandleData, const AllocationProperties &properties, bool requireSpecificBitness, bool isHostIpcAllocation, bool reuseSharedAllocation, void *mapPointer) override {
         auto alloc = OsAgnosticMemoryManager::createGraphicsAllocationFromSharedHandle(osHandleData, properties, requireSpecificBitness, isHostIpcAllocation, reuseSharedAllocation, mapPointer);
-        alloc->setDefaultGmm(forceGmm);
-        gmmOwnershipPassed = true;
+        alloc->setDefaultGmm(std::move(forceGmm));
         return alloc;
     }
     GraphicsAllocation *allocateGraphicsMemoryForImage(const AllocationData &allocationData) override {
@@ -44,8 +44,7 @@ class MockMM : public OsAgnosticMemoryManager {
         AllocationProperties properties(allocationData.rootDeviceIndex, false, nullptr, AllocationType::sharedImage, DeviceBitfield{});
         OsAgnosticMemoryManager::OsHandleData osHandleData{1u};
         auto alloc = OsAgnosticMemoryManager::createGraphicsAllocationFromSharedHandle(osHandleData, properties, false, false, true, nullptr);
-        alloc->setDefaultGmm(forceGmm);
-        gmmOwnershipPassed = true;
+        alloc->setDefaultGmm(std::move(forceGmm));
         return alloc;
     }
 
@@ -63,8 +62,7 @@ class MockMM : public OsAgnosticMemoryManager {
     int32_t unlockResourceCalled = 0;
     GraphicsAllocation *expectedLockingAllocation = nullptr;
     void *lockResourceReturnValue = nullptr;
-    Gmm *forceGmm = nullptr;
-    bool gmmOwnershipPassed = false;
+    std::unique_ptr<Gmm> forceGmm;
 };
 
 class D3D9Tests : public PlatformFixture, public ::testing::Test {
@@ -84,10 +82,8 @@ class D3D9Tests : public PlatformFixture, public ::testing::Test {
         imgDesc.imageDepth = 1;
         imgDesc.imageType = ImageType::image2D;
         auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
-        gmm = MockGmm::queryImgParams(pPlatform->getClDevice(0)->getGmmHelper(), imgInfo, false).release();
-        mockGmmResInfo = static_cast<MockGmmResourceInfo *>(gmm->gmmResourceInfo.get());
-
-        memoryManager->forceGmm = gmm;
+        memoryManager->forceGmm = MockGmm::queryImgParams(pPlatform->getClDevice(0)->getGmmHelper(), imgInfo, false);
+        mockGmmResInfo = static_cast<MockGmmResourceInfo *>(memoryManager->forceGmm->gmmResourceInfo.get());
     }
 
     void SetUp() override {
@@ -114,9 +110,6 @@ class D3D9Tests : public PlatformFixture, public ::testing::Test {
     void TearDown() override {
         delete cmdQ;
         delete context;
-        if (!memoryManager->gmmOwnershipPassed) {
-            delete gmm;
-        }
         PlatformFixture::tearDown();
     }
 
@@ -128,7 +121,6 @@ class D3D9Tests : public PlatformFixture, public ::testing::Test {
     uint64_t dummyD3DSurfaceStaging{};
     cl_dx9_surface_info_khr surfaceInfo = {};
 
-    Gmm *gmm = nullptr;
     MockGmmResourceInfo *mockGmmResInfo = nullptr;
     std::unique_ptr<MockMM> memoryManager;
 };
@@ -247,7 +239,7 @@ TEST_F(D3D9Tests, WhenCreatingSurfaceIntelThenImagePropertiesAreSetCorrectly) {
 }
 
 TEST_F(D3D9Tests, givenD3DHandleWhenCreatingSharedSurfaceThenAllocationTypeImageIsSet) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = reinterpret_cast<HANDLE>(1);
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -263,7 +255,7 @@ TEST_F(D3D9Tests, givenD3DHandleWhenCreatingSharedSurfaceThenAllocationTypeImage
 }
 
 TEST_F(D3D9Tests, givenUPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)1;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -280,7 +272,7 @@ TEST_F(D3D9Tests, givenUPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
 }
 
 TEST_F(D3D9Tests, givenVPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)1;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -297,7 +289,7 @@ TEST_F(D3D9Tests, givenVPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
 }
 
 TEST_F(D3D9Tests, givenUVPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)1;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -314,7 +306,7 @@ TEST_F(D3D9Tests, givenUVPlaneWhenCreateSurfaceThenChangeWidthHeightAndPitch) {
 }
 
 TEST_F(D3D9Tests, givenYPlaneWhenCreateSurfaceThenDontChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)1;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -331,7 +323,7 @@ TEST_F(D3D9Tests, givenYPlaneWhenCreateSurfaceThenDontChangeWidthHeightAndPitch)
 }
 
 TEST_F(D3D9Tests, givenUPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -348,7 +340,7 @@ TEST_F(D3D9Tests, givenUPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAndP
 }
 
 TEST_F(D3D9Tests, givenVPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -365,7 +357,7 @@ TEST_F(D3D9Tests, givenVPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAndP
 }
 
 TEST_F(D3D9Tests, givenUVPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -382,7 +374,7 @@ TEST_F(D3D9Tests, givenUVPlaneWhenCreateNonSharedSurfaceThenChangeWidthHeightAnd
 }
 
 TEST_F(D3D9Tests, givenYPlaneWhenCreateNonSharedSurfaceThenDontChangeWidthHeightAndPitch) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -400,7 +392,7 @@ TEST_F(D3D9Tests, givenYPlaneWhenCreateNonSharedSurfaceThenDontChangeWidthHeight
 
 TEST_F(D3D9Tests, givenNV12FormatAndInvalidPlaneWhenSurfaceIsCreatedThenReturnError) {
     cl_int retVal = CL_SUCCESS;
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('N', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -413,7 +405,7 @@ TEST_F(D3D9Tests, givenNV12FormatAndInvalidPlaneWhenSurfaceIsCreatedThenReturnEr
 
 TEST_F(D3D9Tests, givenYV12FormatAndInvalidPlaneWhenSurfaceIsCreatedThenReturnError) {
     cl_int retVal = CL_SUCCESS;
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -473,7 +465,7 @@ TEST_F(D3D9Tests, givenAlreadyUsedSurfaceWhenSurfaceIsCreatedThenReturnError) {
 
 TEST_F(D3D9Tests, givenNotSupportedFormatWhenSurfaceIsCreatedThenReturnError) {
     cl_int retVal = CL_SUCCESS;
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('I', '4', '2', '0'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('I', '4', '2', '0');
     surfaceInfo.shared_handle = (HANDLE)0;
 
     mockSharingFcns->getTexture2dDescSetParams = true;
@@ -485,7 +477,7 @@ TEST_F(D3D9Tests, givenNotSupportedFormatWhenSurfaceIsCreatedThenReturnError) {
 }
 
 TEST_F(D3D9Tests, GivenMediaSurfaceInfoKhrWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint expectedPlane = 2;
     cl_dx9_surface_info_khr getSurfaceInfo = {};
@@ -508,7 +500,7 @@ TEST_F(D3D9Tests, GivenMediaSurfaceInfoKhrWhenGetMemObjInfoThenCorrectInfoIsRetu
 }
 
 TEST_F(D3D9Tests, GivenResourceIntelWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint expectedPlane = 2;
     cl_dx9_surface_info_khr getSurfaceInfo = {};
@@ -531,7 +523,7 @@ TEST_F(D3D9Tests, GivenResourceIntelWhenGetMemObjInfoThenCorrectInfoIsReturned) 
 }
 
 TEST_F(D3D9Tests, GivenSharedHandleIntelWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint expectedPlane = 2;
     cl_dx9_surface_info_khr getSurfaceInfo = {};
@@ -553,7 +545,7 @@ TEST_F(D3D9Tests, GivenSharedHandleIntelWhenGetMemObjInfoThenCorrectInfoIsReturn
 }
 
 TEST_F(D3D9Tests, GivenMediaAdapterTypeKhrWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr adapterType = 0;
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint expectedPlane = 2;
@@ -575,7 +567,7 @@ TEST_F(D3D9Tests, GivenMediaAdapterTypeKhrWhenGetMemObjInfoThenCorrectInfoIsRetu
 }
 
 TEST_F(D3D9Tests, GivenMediaPlaneKhrWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint plane = 0;
     cl_uint expectedPlane = 2;
@@ -597,7 +589,7 @@ TEST_F(D3D9Tests, GivenMediaPlaneKhrWhenGetMemObjInfoThenCorrectInfoIsReturned) 
 }
 
 TEST_F(D3D9Tests, GivenPlaneIntelWhenGetMemObjInfoThenCorrectInfoIsReturned) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     cl_dx9_media_adapter_type_khr expectedAdapterType = 5;
     cl_uint plane = 0;
     cl_uint expectedPlane = 2;
@@ -1089,7 +1081,7 @@ TEST_F(D3D9Tests, givenInvalidContextWhenImageIsCreatedThenErrorIsReturned) {
 }
 
 TEST_F(D3D9Tests, givenTheSameResourceAndPlaneWhenSurfaceIsCreatedThenReturnError) {
-    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2'); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange), code supplied by vendor
+    mockSharingFcns->mockTexture2dDesc.Format = (D3DFORMAT)MAKEFOURCC('Y', 'V', '1', '2');
     surfaceInfo.shared_handle = (HANDLE)1;
     cl_int retVal = CL_SUCCESS;
     cl_uint plane = 0;
@@ -1315,10 +1307,8 @@ TEST_F(D3D9MultiRootDeviceTest, givenD3DHandleIsNullWhenCreatingSharedSurfaceAnd
     imgDesc.imageDepth = 1;
     imgDesc.imageType = ImageType::image2D;
     auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
-    auto gmm = MockGmm::queryImgParams(device1->getGmmHelper(), imgInfo, false).release();
-
     auto memoryManager = std::make_unique<MockMM>(*device1->executionEnvironment);
-    memoryManager->forceGmm = gmm;
+    memoryManager->forceGmm = MockGmm::queryImgParams(device1->getGmmHelper(), imgInfo, false);
 
     auto mockSharingFcns = new MockD3DSharingFunctions<D3DTypesHelper::D3D9>();
     mockSharingFcns->mockTexture2dDesc.Format = D3DFMT_R32F;
@@ -1349,10 +1339,8 @@ TEST_F(D3D9MultiRootDeviceTest, givenD3DHandleIsNotNullWhenCreatingSharedSurface
     imgDesc.imageDepth = 1;
     imgDesc.imageType = ImageType::image2D;
     auto imgInfo = MockGmm::initImgInfo(imgDesc, 0, nullptr);
-    auto gmm = MockGmm::queryImgParams(device1->getGmmHelper(), imgInfo, false).release();
-
     auto memoryManager = std::make_unique<MockMM>(*device1->executionEnvironment);
-    memoryManager->forceGmm = gmm;
+    memoryManager->forceGmm = MockGmm::queryImgParams(device1->getGmmHelper(), imgInfo, false);
 
     auto mockSharingFcns = new MockD3DSharingFunctions<D3DTypesHelper::D3D9>();
     mockSharingFcns->mockTexture2dDesc.Format = D3DFMT_R32F;

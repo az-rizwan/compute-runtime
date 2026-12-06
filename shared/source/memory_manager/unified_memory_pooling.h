@@ -83,6 +83,7 @@ class UsmMemAllocPool : NEO::NonCopyableAndNonMovableClass {
     MOCKABLE_VIRTUAL void *createUnifiedMemoryAllocation(size_t size, const UnifiedMemoryProperties &memoryProperties);
     bool isInPoolRange(const void *ptr) const;
     bool isEmpty() const;
+    bool isMemoryBackingGuaranteed() const;
     std::optional<bool> isCompressed() const;
     MOCKABLE_VIRTUAL UsmPoolFreeResult freeSVMAlloc(const void *ptr, FreePolicyType policy);
     void reclaimDeferredFreeChunks();
@@ -93,6 +94,7 @@ class UsmMemAllocPool : NEO::NonCopyableAndNonMovableClass {
     std::vector<MemFreeCallback> takeMemFreeCallbacks(const void *ptr);
     size_t getOffsetInPool(const void *ptr) const;
     uint64_t getPoolAddress() const;
+    uint32_t getStorageOwnerRootDeviceIndex() const { return this->storageOwnerRootDeviceIndex; }
     std::mutex &getMutex() noexcept { return mtx; }
     void enableResidencyTracking() { this->trackResidency = true; }
 
@@ -137,6 +139,7 @@ class UsmMemAllocPool : NEO::NonCopyableAndNonMovableClass {
     GraphicsAllocation *allocation{};
     SvmAllocationData *allocationData{};
     PoolInfo poolInfo{};
+    uint32_t storageOwnerRootDeviceIndex{};
     std::unordered_map<Device *, uint64_t> residencyCounts;
     // handles are per adapter, so a peer device is resident through its own allocation
     std::unordered_map<Device *, GraphicsAllocation *> residentPoolAllocations;
@@ -148,6 +151,7 @@ class UsmMemAllocPoolsManager : NEO::NonCopyableAndNonMovableClass {
     using CustomCleanupFn = UsmMemAllocPool::CustomCleanupFn;
     using PeerAllocationsFn = UsmMemAllocPool::PeerAllocationsFn;
     static constexpr size_t maxEmptyPoolsPerBucket = 1u;
+    static constexpr size_t noEmptyPoolsKept = 0u;
 
     UsmMemAllocPoolsManager(InternalMemoryType memoryType,
                             const RootDeviceIndicesContainer &rootDeviceIndices,
@@ -163,7 +167,9 @@ class UsmMemAllocPoolsManager : NEO::NonCopyableAndNonMovableClass {
     const std::array<const PoolInfo, 3> getPoolInfos();
     size_t getMaxPoolableSize();
     MOCKABLE_VIRTUAL bool canAddPool(PoolInfo poolInfo);
-    void trimEmptyPools(PoolInfo poolInfo);
+    void trimEmptyPools(PoolInfo poolInfo, size_t maxEmptyPools);
+    void trimAllEmptyPools();
+    size_t getEmptyPoolsSize();
     bool freeSVMAlloc(const void *ptr, FreePolicyType policy);
     UsmPoolLookupResult getPoolContainingAlloc(const void *ptr);
     void enableResidencyTracking() { this->trackResidency = true; }

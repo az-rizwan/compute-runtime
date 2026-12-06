@@ -43,6 +43,7 @@
 #include "encode_surface_state_args.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace NEO {
 
@@ -59,6 +60,7 @@ uint32_t EncodeStates<Family>::copySamplerState(IndirectHeap *dsh,
                                                 const void *fnDynamicStateHeap,
                                                 BindlessHeapsHelper *bindlessHeapHelper,
                                                 const RootDeviceEnvironment &rootDeviceEnvironment) {
+    using SAMPLER_STATE = typename Family::SAMPLER_STATE;
     auto sizeSamplerState = sizeof(SAMPLER_STATE) * samplerCount;
     auto borderColorSize = samplerStateOffset - borderColorOffset;
 
@@ -67,7 +69,7 @@ uint32_t EncodeStates<Family>::copySamplerState(IndirectHeap *dsh,
 
     dsh->align(NEO::EncodeDispatchKernel<Family>::getDefaultDshAlignment());
     uint32_t borderColorOffsetInDsh = 0;
-    auto borderColor = reinterpret_cast<const SAMPLER_BORDER_COLOR_STATE *>(ptrOffset(fnDynamicStateHeap, borderColorOffset));
+    auto borderColor = ptrOffset(fnDynamicStateHeap, borderColorOffset);
 
     auto &compilerProductHelper = rootDeviceEnvironment.getHelper<CompilerProductHelper>();
     auto &hwInfo = *rootDeviceEnvironment.getHardwareInfo();
@@ -87,16 +89,7 @@ uint32_t EncodeStates<Family>::copySamplerState(IndirectHeap *dsh,
 
         dstSamplerState = reinterpret_cast<SAMPLER_STATE *>(dsh->getSpace(sizeSamplerState));
     } else {
-        if (borderColor->getBorderColorRed() != 0.0f ||
-            borderColor->getBorderColorGreen() != 0.0f ||
-            borderColor->getBorderColorBlue() != 0.0f ||
-            (borderColor->getBorderColorAlpha() != 0.0f && borderColor->getBorderColorAlpha() != 1.0f)) {
-            UNRECOVERABLE_IF(true);
-        } else if (borderColor->getBorderColorAlpha() == 0.0f) {
-            borderColorOffsetInDsh = bindlessHeapHelper->getDefaultBorderColorOffset();
-        } else {
-            borderColorOffsetInDsh = bindlessHeapHelper->getAlphaBorderColorOffset();
-        }
+        borderColorOffsetInDsh = getBindlessBorderColorOffset(borderColor, bindlessHeapHelper->getDefaultBorderColorOffset(), bindlessHeapHelper->getAlphaBorderColorOffset());
         dshAlign(dsh);
         auto samplerStateInDsh = bindlessHeapHelper->allocateSSInHeap(sizeSamplerState, nullptr, BindlessHeapsHelper::BindlesHeapType::globalDsh);
         UNRECOVERABLE_IF(samplerStateInDsh.ssPtr == nullptr);
@@ -111,15 +104,41 @@ uint32_t EncodeStates<Family>::copySamplerState(IndirectHeap *dsh,
         state = srcSamplerState[i];
 
         if (heaplessEnabled) {
-            EncodeStates<Family>::adjustSamplerStateBorderColor(state, *borderColor);
+            EncodeStates<Family>::adjustSamplerStateBorderColor(&state, borderColor);
         } else {
-            state.setIndirectStatePointer(static_cast<uint32_t>(borderColorOffsetInDsh));
+            EncodeStates<Family>::setSamplerStateBorderColorOffset(&state, borderColorOffsetInDsh);
         }
         helper.adjustSamplerState(&state, hwInfo);
         dstSamplerState[i] = state;
     }
 
     return samplerStateOffsetInDsh;
+}
+
+template <typename Family>
+uint32_t EncodeStates<Family>::getBindlessBorderColorOffset(const void *borderColor, uint32_t defaultBorderColorOffset, uint32_t alphaBorderColorOffset) {
+    auto borderColorState = static_cast<const typename Family::SAMPLER_BORDER_COLOR_STATE *>(borderColor);
+    const auto borderColorAlpha = std::bit_cast<float>(borderColorState->getBorderColorAlpha());
+    if (std::bit_cast<float>(borderColorState->getBorderColorRed()) != 0.0f ||
+        std::bit_cast<float>(borderColorState->getBorderColorGreen()) != 0.0f ||
+        std::bit_cast<float>(borderColorState->getBorderColorBlue()) != 0.0f ||
+        (borderColorAlpha != 0.0f && borderColorAlpha != 1.0f)) {
+        UNRECOVERABLE_IF(true);
+    }
+    return borderColorAlpha == 0.0f ? defaultBorderColorOffset : alphaBorderColorOffset;
+}
+
+template <typename Family>
+void EncodeStates<Family>::setSamplerStateBorderColorOffset(void *samplerState, uint32_t borderColorOffset) {
+    auto state = static_cast<typename Family::SAMPLER_STATE *>(samplerState);
+    state->setExtendedIndirectStatePointer(borderColorOffset >> extendedIndirectStatePointerShift);
+    state->setIndirectStatePointer(borderColorOffset);
+}
+
+template <typename Family>
+uint32_t EncodeStates<Family>::getSamplerStateBorderColorOffset(const void *samplerState) {
+    auto state = static_cast<const typename Family::SAMPLER_STATE *>(samplerState);
+    return (state->getExtendedIndirectStatePointer() << extendedIndirectStatePointerShift) | state->getIndirectStatePointer();
 }
 
 template <typename Family>
@@ -247,11 +266,8 @@ uint32_t *EncodeMath<Family>::commandReserve(LinearStream &cmdStream) {
     size_t size = sizeof(MI_MATH) + sizeof(MI_MATH_ALU_INST_INLINE) * RegisterConstants::numAluInstForReadModifyWrite;
 
     auto cmd = reinterpret_cast<uint32_t *>(cmdStream.getSpace(size));
-    MI_MATH mathBuffer;
-    mathBuffer.DW0.Value = 0x0;
-    mathBuffer.DW0.BitField.InstructionType = MI_MATH::COMMAND_TYPE_MI_COMMAND;
-    mathBuffer.DW0.BitField.InstructionOpcode = MI_MATH::MI_COMMAND_OPCODE_MI_MATH;
-    mathBuffer.DW0.BitField.DwordLength = RegisterConstants::numAluInstForReadModifyWrite - 1;
+    MI_MATH mathBuffer = MI_MATH::sInit();
+    mathBuffer.setDwordLength(RegisterConstants::numAluInstForReadModifyWrite - 1);
     *reinterpret_cast<MI_MATH *>(cmd) = mathBuffer;
     cmd++;
 
@@ -502,12 +518,12 @@ void EncodeSurfaceState<Family>::encodeBuffer(EncodeSurfaceStateArgs &args) {
 
     surfaceState->setAuxiliarySurfaceMode(AUXILIARY_SURFACE_MODE::AUXILIARY_SURFACE_MODE_AUX_NONE);
 
-    setCoherencyType(surfaceState, args.cpuCoherent ? R_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT : R_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);
+    setCoherencyType(surfaceState, args.cpuCoherent);
 
     auto compressionEnabled = args.allocation ? args.allocation->isCompressionEnabled() : false;
     if (compressionEnabled && !args.forceNonAuxMode) {
         // Its expected to not program pitch/qpitch/baseAddress for Aux surface in CCS scenarios
-        setCoherencyType(surfaceState, R_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT);
+        setCoherencyType(surfaceState, false);
         setBufferAuxParamsForCCS(surfaceState);
     }
 
@@ -837,7 +853,7 @@ void EncodeDispatchKernelWithHeap<Family>::adjustBindingTablePrefetch(InterfaceD
 
 template <typename Family>
 size_t EncodeDispatchKernel<Family>::getSizeRequiredDsh(const KernelDescriptor &kernelDescriptor, uint32_t iddCount) {
-    constexpr auto samplerStateSize = sizeof(typename Family::SAMPLER_STATE);
+    constexpr auto samplerStateSize = EncodeStates<Family>::getSamplerStateSize();
     const auto numSamplers = kernelDescriptor.payloadMappings.samplerTable.numSamplers;
     const auto additionalDshSize = additionalSizeRequiredDsh(iddCount);
     if (numSamplers == 0U) {
@@ -862,13 +878,8 @@ size_t EncodeDispatchKernel<Family>::getSizeRequiredDsh(const KernelDescriptor &
 
 template <typename Family>
 size_t EncodeDispatchKernel<Family>::getSizeRequiredSsh(const KernelInfo &kernelInfo) {
-    size_t requiredSshSize = kernelInfo.heapInfo.surfaceStateHeapSize;
-    bool isBindlessKernel = NEO::KernelDescriptor ::isBindlessAddressingKernel(kernelInfo.kernelDescriptor);
-    if (isBindlessKernel) {
-        requiredSshSize = std::max(requiredSshSize, kernelInfo.kernelDescriptor.kernelAttributes.numArgsStateful * sizeof(typename Family::RENDER_SURFACE_STATE));
-    }
-    requiredSshSize = alignUp(requiredSshSize, EncodeDispatchKernel<Family>::getDefaultSshAlignment());
-    return requiredSshSize;
+    const auto requiredSshSize = kernelInfo.getSurfaceStateHeapSize(sizeof(typename Family::RENDER_SURFACE_STATE));
+    return alignUp(requiredSshSize, EncodeDispatchKernel<Family>::getDefaultSshAlignment());
 }
 
 template <typename Family>
@@ -971,7 +982,7 @@ void EncodeSemaphore<Family>::programMiSemaphoreWaitCommand(LinearStream *comman
 template <typename Family>
 void EncodeAtomic<Family>::programMiAtomic(MI_ATOMIC *atomic,
                                            uint64_t writeAddress,
-                                           ATOMIC_OPCODES opcode,
+                                           ATOMIC_OPCODE opcode,
                                            DATA_SIZE dataSize,
                                            uint32_t returnDataControl,
                                            uint32_t csStall,
@@ -980,11 +991,11 @@ void EncodeAtomic<Family>::programMiAtomic(MI_ATOMIC *atomic,
     MI_ATOMIC cmd = Family::cmdInitAtomic;
     cmd.setAtomicOpcode(opcode);
     cmd.setDataSize(dataSize);
-    EncodeAtomic<Family>::setMiAtomicAddress(cmd, writeAddress);
+    cmd.setMemoryAddress(writeAddress);
     cmd.setReturnDataControl(returnDataControl);
     cmd.setCsStall(csStall);
 
-    if (opcode == ATOMIC_OPCODES::ATOMIC_4B_MOVE || opcode == ATOMIC_OPCODES::ATOMIC_8B_MOVE || opcode == ATOMIC_OPCODES::ATOMIC_8B_CMP_WR || opcode == ATOMIC_OPCODES::ATOMIC_8B_ADD) {
+    if (opcode == ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_MOVE || opcode == ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_MOVE8B || opcode == ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_CMPWR8B || opcode == ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_ADD8B) {
         cmd.setDwordLength(MI_ATOMIC::DWORD_LENGTH::DWORD_LENGTH_INLINE_DATA_1);
         cmd.setInlineData(0x1);
 
@@ -1002,7 +1013,7 @@ void EncodeAtomic<Family>::programMiAtomic(MI_ATOMIC *atomic,
 template <typename Family>
 void EncodeAtomic<Family>::programMiAtomic(LinearStream &commandStream,
                                            uint64_t writeAddress,
-                                           ATOMIC_OPCODES opcode,
+                                           ATOMIC_OPCODE opcode,
                                            DATA_SIZE dataSize,
                                            uint32_t returnDataControl,
                                            uint32_t csStall,

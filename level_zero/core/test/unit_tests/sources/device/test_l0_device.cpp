@@ -123,7 +123,7 @@ TEST(L0DeviceTest, GivenCreatedDeviceHandleWhenCallingdeviceReinitThenNewDeviceH
     delete device;
 }
 
-TEST(L0DeviceTest, GivenDualStorageSharedMemorySupportedWhenCreatingDeviceThenPageFaultCmdListImmediateWithInitializedCmdQIsCreated) {
+TEST(L0DeviceTest, GivenDualStorageSharedMemorySupportedWhenPageFaultCmdListIsFirstUsedThenPageFaultCmdListImmediateWithInitializedCmdQIsCreated) {
     ze_result_t returnValue = ZE_RESULT_SUCCESS;
     DebugManagerStateRestore restorer;
     NEO::debugManager.flags.AllocateSharedAllocationsWithCpuAndGpuStorage.set(1);
@@ -135,7 +135,9 @@ TEST(L0DeviceTest, GivenDualStorageSharedMemorySupportedWhenCreatingDeviceThenPa
 
     auto device = std::unique_ptr<L0::Device>(Device::create(driverHandle.get(), neoDevice.release(), false, &returnValue));
     ASSERT_NE(nullptr, device);
-    ASSERT_NE(nullptr, device->pageFaultCommandList);
+    EXPECT_EQ(nullptr, device->pageFaultCommandList);
+    ASSERT_NE(nullptr, device->getPageFaultCommandList());
+    EXPECT_EQ(device->pageFaultCommandList, device->getPageFaultCommandList());
 
     ASSERT_NE(nullptr, CommandList::whiteboxCast(device->pageFaultCommandList)->cmdQImmediate);
     EXPECT_NE(nullptr, CommandList::whiteboxCast(device->pageFaultCommandList)->cmdQImmediate->getCsr());
@@ -155,7 +157,7 @@ TEST(L0DeviceTest, GivenPageFaultCmdListCreatedWhenCreatingFirstUserImmediateCmd
 
     auto device = std::unique_ptr<L0::Device>(Device::create(driverHandle.get(), neoDevice.release(), false, &returnValue));
     ASSERT_NE(nullptr, device);
-    ASSERT_NE(nullptr, device->pageFaultCommandList);
+    ASSERT_NE(nullptr, device->getPageFaultCommandList());
     EXPECT_FALSE(device->getFirstImmCmdlistCreated());
 
     ze_command_queue_desc_t desc = {};
@@ -166,7 +168,7 @@ TEST(L0DeviceTest, GivenPageFaultCmdListCreatedWhenCreatingFirstUserImmediateCmd
     EXPECT_NE(nullptr, CommandList::whiteboxCast(userCommandList.get())->cmdQImmediate);
 }
 
-TEST(L0DeviceTest, GivenDualStorageSharedMemoryAndImplicitScalingThenPageFaultCmdListImmediateWithInitializedCmdQIsCreatedAgainstSubDeviceZero) {
+TEST(L0DeviceTest, GivenDualStorageSharedMemoryAndImplicitScalingWhenPageFaultCmdListIsFirstUsedThenPageFaultCmdListImmediateWithInitializedCmdQIsCreatedAgainstSubDeviceZero) {
     ze_result_t returnValue = ZE_RESULT_SUCCESS;
     DebugManagerStateRestore restorer;
     NEO::debugManager.flags.AllocateSharedAllocationsWithCpuAndGpuStorage.set(1);
@@ -180,12 +182,27 @@ TEST(L0DeviceTest, GivenDualStorageSharedMemoryAndImplicitScalingThenPageFaultCm
 
     auto device = std::unique_ptr<L0::Device>(Device::create(driverHandle.get(), neoDevice.release(), false, &returnValue));
     ASSERT_NE(nullptr, device);
-    ASSERT_NE(nullptr, device->pageFaultCommandList);
+    EXPECT_EQ(nullptr, device->pageFaultCommandList);
+    ASSERT_NE(nullptr, device->getPageFaultCommandList());
+    EXPECT_EQ(device->pageFaultCommandList, device->getPageFaultCommandList());
 
     ASSERT_NE(nullptr, CommandList::whiteboxCast(device->pageFaultCommandList)->cmdQImmediate);
     EXPECT_NE(nullptr, CommandList::whiteboxCast(device->pageFaultCommandList)->cmdQImmediate->getCsr());
     EXPECT_EQ(ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS, CommandList::whiteboxCast(device->pageFaultCommandList)->cmdQImmediate->getCommandQueueMode());
     EXPECT_EQ(CommandList::whiteboxCast(device->pageFaultCommandList)->device, device->subDevices[0]);
+}
+
+TEST(L0DeviceTest, GivenDualStorageSharedMemoryNotSupportedWhenGettingPageFaultCmdListThenNullptrIsReturned) {
+    ze_result_t returnValue = ZE_RESULT_SUCCESS;
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.AllocateSharedAllocationsWithCpuAndGpuStorage.set(0);
+
+    std::unique_ptr<DriverHandle> driverHandle(new DriverHandle);
+    auto neoDevice = std::unique_ptr<NEO::Device>(NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
+
+    auto device = std::unique_ptr<L0::Device>(Device::create(driverHandle.get(), neoDevice.release(), false, &returnValue));
+    ASSERT_NE(nullptr, device);
+    EXPECT_EQ(nullptr, device->getPageFaultCommandList());
 }
 
 TEST(L0DeviceTest, givenMultipleMaskedSubDevicesWhenCreatingL0DeviceThenDontAddDisabledNeoDevies) {
@@ -901,7 +918,6 @@ TEST_F(DeviceTest, givenEmptySVmAllocStorageWhenAllocateMemoryFromHostPtrThenVal
 
     EXPECT_EQ(allocation->getAllocationOffset(), offsetInPage);
     EXPECT_EQ(allocation->getUnderlyingBufferSize(), allocationSize);
-    EXPECT_EQ(allocation->isFlushL3Required(), true);
 
     neoDevice->getMemoryManager()->freeGraphicsMemory(allocation);
 }
@@ -923,6 +939,24 @@ TEST_F(DeviceTest, givenNonEmptyAllocationsListWhenRequestingAllocationSmallerOr
     EXPECT_NE(nullptr, obtaindedAllocation);
     EXPECT_EQ(allocation, obtaindedAllocation);
     neoDevice->getMemoryManager()->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DeviceTest, givenTwoStoredReusableAllocationsWhenRequestingAllocationsThenMostRecentlyStoredAllocationIsReturnedFirst) {
+    constexpr size_t allocationSize = MemoryConstants::pageSize;
+    auto memoryManager = neoDevice->getMemoryManager();
+    const NEO::AllocationProperties properties{neoDevice->getRootDeviceIndex(), allocationSize, NEO::AllocationType::fillPattern, neoDevice->getDeviceBitfield()};
+
+    auto olderAllocation = memoryManager->allocateGraphicsMemoryWithProperties(properties);
+    auto newerAllocation = memoryManager->allocateGraphicsMemoryWithProperties(properties);
+    device->storeReusableAllocation(*olderAllocation);
+    device->storeReusableAllocation(*newerAllocation);
+
+    EXPECT_EQ(newerAllocation, device->obtainReusableAllocation(allocationSize, NEO::AllocationType::fillPattern));
+    EXPECT_EQ(olderAllocation, device->obtainReusableAllocation(allocationSize, NEO::AllocationType::fillPattern));
+    EXPECT_TRUE(device->allocationsForReuse->peekIsEmpty());
+
+    memoryManager->freeGraphicsMemory(olderAllocation);
+    memoryManager->freeGraphicsMemory(newerAllocation);
 }
 
 TEST_F(DeviceTest, givenNonEmptyAllocationsListWhenRequestingAllocationBiggerInSizeThenNullptrIsReturned) {
@@ -1011,7 +1045,6 @@ TEST_F(DeviceHostPointerTest, givenHostPointerNotAcceptedByKernelThenNewAllocati
     EXPECT_NE(allocation->getUnderlyingBuffer(), reinterpret_cast<void *>(buffer));
     EXPECT_EQ(alignUp(size, MemoryConstants::pageSize), allocation->getUnderlyingBufferSize());
     EXPECT_EQ(0, memcmp(buffer, allocation->getUnderlyingBuffer(), size));
-    EXPECT_FALSE(allocation->isFlushL3Required());
 
     neoDevice->getMemoryManager()->freeGraphicsMemory(allocation);
     delete[] buffer;
@@ -4178,6 +4211,9 @@ HWTEST_F(DeviceTest, givenCooperativeDispatchSupportedWhenQueryingPropertiesFlag
 }
 
 HWTEST_F(DeviceTest, givenContextGroupSupportedWhenGettingLowPriorityCsrThenCorrectCsrAndContextIsReturned) {
+    if (!neoDevice->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
     struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
 
         const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
@@ -4229,7 +4265,7 @@ HWTEST_F(DeviceTest, givenContextGroupSupportedWhenGettingLowPriorityCsrThenCorr
         MockDeviceImp mockDevice(neoMockDevice);
 
         NEO::CommandStreamReceiver *lowPriorityCsr = nullptr;
-        auto result = mockDevice.getCsrForLowPriority(&lowPriorityCsr, false);
+        auto result = mockDevice.getCsrForLowPriority(&lowPriorityCsr, aub_stream::ENGINE_CCS);
         EXPECT_EQ(ZE_RESULT_SUCCESS, result);
         ASSERT_NE(nullptr, lowPriorityCsr);
 
@@ -4241,8 +4277,297 @@ HWTEST_F(DeviceTest, givenContextGroupSupportedWhenGettingLowPriorityCsrThenCorr
             EXPECT_NE(secondaryEngines.engines[i].commandStreamReceiver, lowPriorityCsr);
         }
 
-        EXPECT_FALSE(lowPriorityCsr->getOsContext().isPartOfContextGroup());
+        EXPECT_TRUE(lowPriorityCsr->getOsContext().isPartOfContextGroup());
         EXPECT_EQ(nullptr, lowPriorityCsr->getOsContext().getPrimaryContext());
+    }
+}
+
+HWTEST_F(DeviceTest, givenContextGroupSupportedWhenGettingCsrForLowPriorityQueuesThenSecondaryContextsFromLowPriorityContextGroupsAreReturned) {
+    if (!neoDevice->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
+
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            EngineInstancesContainer engines;
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::lowPriority});
+            engines.push_back({aub_stream::ENGINE_BCS1, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_BCS1, EngineUsage::lowPriority});
+            return engines;
+        }
+        EngineGroupType getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const override {
+            if (engineType == aub_stream::ENGINE_BCS1) {
+                return EngineGroupType::copy;
+            }
+            return EngineGroupType::compute;
+        }
+    };
+
+    DebugManagerStateRestore restorer;
+    constexpr uint32_t contextGroupSize = 8;
+    debugManager.flags.ContextGroupSize.set(contextGroupSize);
+
+    const uint32_t rootDeviceIndex = 0u;
+    auto hwInfo = *NEO::defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1;
+    hwInfo.featureTable.ftrBcsInfo = 0b10;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+
+    MockExecutionEnvironment mockExecutionEnvironment{&hwInfo};
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelper> raii(*mockExecutionEnvironment.rootDeviceEnvironments[rootDeviceIndex]);
+
+    MockExecutionEnvironment *executionEnvironment = new MockExecutionEnvironment{&hwInfo};
+    auto *neoMockDevice = NEO::MockDevice::createWithExecutionEnvironment<NEO::MockDevice>(&hwInfo, executionEnvironment, rootDeviceIndex);
+    MockDeviceImp mockDevice(neoMockDevice);
+
+    auto &engineGroups = neoMockDevice->getRegularEngineGroups();
+    uint32_t computeOrdinal = 0u;
+    uint32_t copyOrdinal = 0u;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(engineGroups.size()); i++) {
+        if (engineGroups[i].engineGroupType == NEO::EngineGroupType::compute) {
+            computeOrdinal = i;
+        } else if (engineGroups[i].engineGroupType == NEO::EngineGroupType::copy) {
+            copyOrdinal = i;
+        }
+    }
+    ASSERT_EQ(NEO::EngineGroupType::compute, engineGroups[computeOrdinal].engineGroupType);
+    ASSERT_EQ(NEO::EngineGroupType::copy, engineGroups[copyOrdinal].engineGroupType);
+
+    auto &computeLowPriorityEngines = neoMockDevice->lowPrioritySecondaryEngines[aub_stream::ENGINE_CCS];
+    ASSERT_EQ(contextGroupSize, computeLowPriorityEngines.engines.size());
+
+    for (uint32_t i = 0; i < contextGroupSize; i++) {
+        NEO::CommandStreamReceiver *csr = nullptr;
+        bool queueOwnershipTaken = false;
+        auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, computeOrdinal, 0, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+        EXPECT_TRUE(queueOwnershipTaken);
+        EXPECT_EQ(computeLowPriorityEngines.engines[i].commandStreamReceiver, csr);
+        EXPECT_TRUE(csr->getOsContext().isLowPriority());
+        EXPECT_TRUE(csr->getOsContext().isPartOfContextGroup());
+    }
+
+    auto &copyLowPriorityEngines = neoMockDevice->lowPrioritySecondaryEngines[aub_stream::ENGINE_BCS1];
+    ASSERT_EQ(contextGroupSize, copyLowPriorityEngines.engines.size());
+
+    for (uint32_t i = 0; i < 2; i++) {
+        NEO::CommandStreamReceiver *csr = nullptr;
+        bool queueOwnershipTaken = false;
+        auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, copyOrdinal, 0, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+        EXPECT_TRUE(queueOwnershipTaken);
+        EXPECT_EQ(copyLowPriorityEngines.engines[i].commandStreamReceiver, csr);
+        EXPECT_TRUE(csr->getOsContext().isLowPriority());
+        EXPECT_EQ(aub_stream::ENGINE_BCS1, csr->getOsContext().getEngineType());
+    }
+}
+
+HWTEST_F(DeviceTest, givenLowPriorityEngineNotPartOfContextGroupWhenGettingCsrForLowPriorityQueueThenLowPriorityEngineIsReturnedWithoutOwnership) {
+    struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
+
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            EngineInstancesContainer engines;
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::lowPriority});
+            return engines;
+        }
+        EngineGroupType getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const override {
+            return EngineGroupType::compute;
+        }
+    };
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ContextGroupSize.set(8);
+    debugManager.flags.SecondaryContextEngineTypeMask.set(~(1 << static_cast<int32_t>(aub_stream::ENGINE_CCS)));
+
+    const uint32_t rootDeviceIndex = 0u;
+    auto hwInfo = *NEO::defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1;
+    hwInfo.featureTable.ftrBcsInfo = 0;
+
+    MockExecutionEnvironment mockExecutionEnvironment{&hwInfo};
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelper> raii(*mockExecutionEnvironment.rootDeviceEnvironments[rootDeviceIndex]);
+
+    MockExecutionEnvironment *executionEnvironment = new MockExecutionEnvironment{&hwInfo};
+    auto *neoMockDevice = NEO::MockDevice::createWithExecutionEnvironment<NEO::MockDevice>(&hwInfo, executionEnvironment, rootDeviceIndex);
+    MockDeviceImp mockDevice(neoMockDevice);
+
+    auto lowPriorityEngine = neoMockDevice->tryGetEngine(aub_stream::ENGINE_CCS, EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, lowPriorityEngine);
+    EXPECT_FALSE(lowPriorityEngine->osContext->isPartOfContextGroup());
+
+    NEO::CommandStreamReceiver *csr = nullptr;
+    bool queueOwnershipTaken = true;
+    auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, 0u, 0u, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_FALSE(queueOwnershipTaken);
+    EXPECT_EQ(lowPriorityEngine->commandStreamReceiver, csr);
+}
+
+HWTEST_F(DeviceTest, givenLowPriorityEnginePerEngineWhenGettingCsrForLowPriorityQueuesWithDifferentIndicesThenLowPriorityContextOfRequestedEngineIsReturned) {
+    if (!neoDevice->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
+
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            EngineInstancesContainer engines;
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS1, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::lowPriority});
+            engines.push_back({aub_stream::ENGINE_CCS1, EngineUsage::lowPriority});
+            engines.push_back({aub_stream::ENGINE_BCS1, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_BCS1, EngineUsage::lowPriority});
+            engines.push_back({aub_stream::ENGINE_BCS2, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_BCS2, EngineUsage::lowPriority});
+            return engines;
+        }
+        EngineGroupType getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const override {
+            if (NEO::EngineHelpers::isBcs(engineType)) {
+                return EngineGroupType::copy;
+            }
+            return EngineGroupType::compute;
+        }
+    };
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ContextGroupSize.set(8);
+
+    const uint32_t rootDeviceIndex = 0u;
+    auto hwInfo = *NEO::defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 2;
+    hwInfo.featureTable.ftrBcsInfo = 0b110;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+
+    MockExecutionEnvironment mockExecutionEnvironment{&hwInfo};
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelper> raii(*mockExecutionEnvironment.rootDeviceEnvironments[rootDeviceIndex]);
+
+    MockExecutionEnvironment *executionEnvironment = new MockExecutionEnvironment{&hwInfo};
+    auto *neoMockDevice = NEO::MockDevice::createWithExecutionEnvironment<NEO::MockDevice>(&hwInfo, executionEnvironment, rootDeviceIndex);
+    MockDeviceImp mockDevice(neoMockDevice);
+
+    auto &engineGroups = neoMockDevice->getRegularEngineGroups();
+    for (uint32_t ordinal = 0; ordinal < static_cast<uint32_t>(engineGroups.size()); ordinal++) {
+        auto &engines = engineGroups[ordinal].engines;
+        ASSERT_EQ(2u, engines.size());
+
+        for (uint32_t index = 0; index < static_cast<uint32_t>(engines.size()); index++) {
+            NEO::CommandStreamReceiver *csr = nullptr;
+            bool queueOwnershipTaken = false;
+            auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, ordinal, index, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+            EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+            EXPECT_TRUE(queueOwnershipTaken);
+            ASSERT_NE(nullptr, csr);
+            EXPECT_TRUE(csr->getOsContext().isLowPriority());
+            EXPECT_EQ(engines[index].getEngineType(), csr->getOsContext().getEngineType());
+            EXPECT_EQ(neoMockDevice->lowPrioritySecondaryEngines[engines[index].getEngineType()].engines[0].commandStreamReceiver, csr);
+        }
+
+        NEO::CommandStreamReceiver *csr = nullptr;
+        bool queueOwnershipTaken = false;
+        auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, ordinal, static_cast<uint32_t>(engines.size()), ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt, 0u, &queueOwnershipTaken);
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, result);
+        EXPECT_FALSE(queueOwnershipTaken);
+    }
+}
+
+HWTEST_F(DeviceTest, givenLowPriorityEnginesForSomeEnginesWhenGettingCsrForLowPriorityQueueForEngineWithoutLowPriorityEngineThenFirstLowPriorityContextOfEngineClassIsReturned) {
+    struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
+
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            EngineInstancesContainer engines;
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS1, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS2, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::lowPriority});
+            engines.push_back({aub_stream::ENGINE_CCS1, EngineUsage::lowPriority});
+            return engines;
+        }
+        EngineGroupType getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const override {
+            return EngineGroupType::compute;
+        }
+    };
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ContextGroupSize.set(0);
+
+    const uint32_t rootDeviceIndex = 0u;
+    auto hwInfo = *NEO::defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 3;
+    hwInfo.featureTable.ftrBcsInfo = 0;
+
+    MockExecutionEnvironment mockExecutionEnvironment{&hwInfo};
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelper> raii(*mockExecutionEnvironment.rootDeviceEnvironments[rootDeviceIndex]);
+
+    MockExecutionEnvironment *executionEnvironment = new MockExecutionEnvironment{&hwInfo};
+    auto *neoMockDevice = NEO::MockDevice::createWithExecutionEnvironment<NEO::MockDevice>(&hwInfo, executionEnvironment, rootDeviceIndex);
+    MockDeviceImp mockDevice(neoMockDevice);
+
+    auto firstLowPriorityEngine = neoMockDevice->tryGetEngine(aub_stream::ENGINE_CCS, EngineUsage::lowPriority);
+    auto secondLowPriorityEngine = neoMockDevice->tryGetEngine(aub_stream::ENGINE_CCS1, EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, firstLowPriorityEngine);
+    ASSERT_NE(nullptr, secondLowPriorityEngine);
+
+    NEO::CommandStreamReceiver *csr = nullptr;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, mockDevice.getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS2));
+    EXPECT_EQ(firstLowPriorityEngine->commandStreamReceiver, csr);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, mockDevice.getCsrForOrdinalAndIndex(&csr, 0u, 2u, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt));
+    EXPECT_EQ(firstLowPriorityEngine->commandStreamReceiver, csr);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, mockDevice.getCsrForOrdinalAndIndex(&csr, 0u, 1u, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt));
+    EXPECT_EQ(secondLowPriorityEngine->commandStreamReceiver, csr);
+}
+
+HWTEST_F(DeviceTest, givenLowPriorityEngineOnlyForFirstEngineWhenGettingCsrForLowPriorityQueueWithOtherIndexThenLowPriorityContextOfEngineClassIsReturned) {
+    struct MockGfxCoreHelper : NEO::GfxCoreHelperHw<FamilyType> {
+
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            EngineInstancesContainer engines;
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS1, EngineUsage::regular});
+            engines.push_back({aub_stream::ENGINE_CCS, EngineUsage::lowPriority});
+            return engines;
+        }
+        EngineGroupType getEngineGroupType(aub_stream::EngineType engineType, EngineUsage engineUsage, const HardwareInfo &hwInfo) const override {
+            return EngineGroupType::compute;
+        }
+    };
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.ContextGroupSize.set(0);
+
+    const uint32_t rootDeviceIndex = 0u;
+    auto hwInfo = *NEO::defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 2;
+    hwInfo.featureTable.ftrBcsInfo = 0;
+
+    MockExecutionEnvironment mockExecutionEnvironment{&hwInfo};
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelper> raii(*mockExecutionEnvironment.rootDeviceEnvironments[rootDeviceIndex]);
+
+    MockExecutionEnvironment *executionEnvironment = new MockExecutionEnvironment{&hwInfo};
+    auto *neoMockDevice = NEO::MockDevice::createWithExecutionEnvironment<NEO::MockDevice>(&hwInfo, executionEnvironment, rootDeviceIndex);
+    MockDeviceImp mockDevice(neoMockDevice);
+
+    auto lowPriorityEngine = neoMockDevice->tryGetEngine(aub_stream::ENGINE_CCS, EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, lowPriorityEngine);
+
+    for (uint32_t index = 0; index < 2u; index++) {
+        NEO::CommandStreamReceiver *csr = nullptr;
+        auto result = mockDevice.getCsrForOrdinalAndIndex(&csr, 0u, index, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+        EXPECT_EQ(lowPriorityEngine->commandStreamReceiver, csr);
     }
 }
 
@@ -4583,7 +4908,7 @@ TEST(zeDevice, givenImagesSupportedWhenGettingImagePropertiesThenValidValuesAreR
     deviceInfo.image2DMaxWidth = 1;
     deviceInfo.image2DMaxHeight = 2;
     deviceInfo.image3DMaxDepth = 3;
-    deviceInfo.imageMaxBufferSize = 4;
+    deviceInfo.maxMemAllocSize = 64;
     deviceInfo.imageMaxArraySize = 5;
     deviceInfo.maxSamplers = 6;
     deviceInfo.maxReadImageArgs = 7;
@@ -4595,11 +4920,27 @@ TEST(zeDevice, givenImagesSupportedWhenGettingImagePropertiesThenValidValuesAreR
     EXPECT_EQ(deviceInfo.image2DMaxWidth, static_cast<uint64_t>(properties.maxImageDims1D));
     EXPECT_EQ(deviceInfo.image2DMaxHeight, static_cast<uint64_t>(properties.maxImageDims2D));
     EXPECT_EQ(deviceInfo.image3DMaxDepth, static_cast<uint64_t>(properties.maxImageDims3D));
-    EXPECT_EQ(deviceInfo.imageMaxBufferSize, properties.maxImageBufferSize);
+    EXPECT_EQ(deviceInfo.maxMemAllocSize, properties.maxImageBufferSize);
     EXPECT_EQ(deviceInfo.imageMaxArraySize, static_cast<uint64_t>(properties.maxImageArraySlices));
     EXPECT_EQ(deviceInfo.maxSamplers, properties.maxSamplers);
     EXPECT_EQ(deviceInfo.maxReadImageArgs, properties.maxReadImageArgs);
     EXPECT_EQ(deviceInfo.maxWriteImageArgs, properties.maxWriteImageArgs);
+}
+
+TEST(zeDevice, givenMaxMemAllocSizeAboveBufferImageSizeLimitWhenGettingImagePropertiesThenMaxImageBufferSizeIsBufferImageSizeLimit) {
+    ze_result_t errorValue;
+
+    DriverHandle driverHandle{};
+    NEO::MockDevice *neoDevice = (NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0));
+    auto device = std::unique_ptr<L0::Device>(Device::create(&driverHandle, neoDevice, false, &errorValue));
+    DeviceInfo &deviceInfo = neoDevice->deviceInfo;
+
+    deviceInfo.imageSupport = true;
+    deviceInfo.maxMemAllocSize = 2 * L0::Image::maxBufferImageSizeInBytes;
+
+    ze_device_image_properties_t properties{};
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zeDeviceGetImageProperties(device->toHandle(), &properties));
+    EXPECT_EQ(L0::Image::maxBufferImageSizeInBytes, properties.maxImageBufferSize);
 }
 
 TEST(zeDevice, givenNoImagesSupportedWhenGettingImagePropertiesThenZeroValuesAreReturned) {
@@ -4693,7 +5034,7 @@ TEST_F(MultiSubDeviceEnabledImplicitScalingTest, GivenEnabledImplicitScalingWhen
     auto &defaultEngine = device->getActiveDevice()->getDefaultEngine();
 
     NEO::CommandStreamReceiver *csr = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, false));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS));
 
     auto ret = device->getCsrForOrdinalAndIndex(&csr, 0, 0, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt);
 
@@ -4716,7 +5057,7 @@ HWTEST2_F(MultiSubDeviceWithContextGroupAndImplicitScalingTest, GivenRootDeviceW
     auto &defaultEngine = device->getActiveDevice()->getDefaultEngine();
 
     NEO::CommandStreamReceiver *csr = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, false));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, aub_stream::ENGINE_CCS));
 
     auto ret = device->getCsrForOrdinalAndIndex(&csr, 0, 0, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt);
 
@@ -4726,7 +5067,7 @@ HWTEST2_F(MultiSubDeviceWithContextGroupAndImplicitScalingTest, GivenRootDeviceW
 
 HWTEST2_F(MultiSubDeviceWithContextGroupAndImplicitScalingTest, GivenRootDeviceWhenGettingLowPriorityCsrForCopyEngineThenRegularBcsIsReturned, IsAtMostXe3Core) {
     NEO::CommandStreamReceiver *csr = nullptr;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, true));
+    EXPECT_EQ(ZE_RESULT_ERROR_UNKNOWN, device->getCsrForLowPriority(&csr, aub_stream::ENGINE_BCS));
 
     auto ordinal = device->getCopyEngineOrdinal();
     auto ret = device->getCsrForOrdinalAndIndex(&csr, ordinal, 0, ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW, std::nullopt);
@@ -6594,6 +6935,21 @@ TEST_F(L0DeviceGetCmdlistCreateFunTest, GivenQueryDeviceRecordReplayGraphWhenRet
     EXPECT_EQ(deviceRecordReplayGraphCapability, recordReplayGraphProperties.graphFlags);
 }
 
+TEST_F(L0DeviceGetCmdlistCreateFunTest, GivenQueryDeviceMutableGraphWhenReturnMutableGraphPropertiesThenProvidePerDeviceCapability) {
+    DebugManagerStateRestore restorer;
+    const ze_mutable_graph_node_exp_flags_t expectedMutableGraphCapability = ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_SIGNAL_EVENT;
+    debugManager.flags.OverrideMutableGraphCapability.set(static_cast<int32_t>(expectedMutableGraphCapability));
+
+    ze_mutable_graph_exp_properties_t mutableGraphProperties{ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_EXP_PROPERTIES};
+
+    ze_device_properties_t deviceProperties{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+    deviceProperties.pNext = &mutableGraphProperties;
+
+    device->getProperties(&deviceProperties);
+    EXPECT_EQ(expectedMutableGraphCapability, mutableGraphProperties.flags);
+    EXPECT_EQ(L0GfxCoreHelper::getMutableGraphCapabilities(device->getNEODevice()->getRootDeviceEnvironment()), mutableGraphProperties.flags);
+}
+
 using MultipleDeviceMemAdviseTests = Test<MultiDeviceFixture>;
 
 TEST_F(MultipleDeviceMemAdviseTests, givenTargetDeviceNotSupportSharedSystemUsmThenExecuteMemAdviseReturnsError) {
@@ -6648,25 +7004,31 @@ TEST_F(MultipleDeviceMemAdviseTests, givenAllocationNotPresentOnAdvisedDeviceThe
     ASSERT_EQ(ZE_RESULT_SUCCESS, res);
 }
 
-TEST(L0DeviceTest, givenXeLinkModelWhenFabricEdgeModelSupportsBandwidthAndLatencyThenReturnTrue) {
+TEST(L0DeviceTest, givenXeLinkLinkTypeWhenFabricEdgeSupportsBandwidthAndLatencyThenReturnTrue) {
     auto *neoMockDevice = NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0);
     MockDeviceImp mockDevice(neoMockDevice);
 
-    EXPECT_TRUE(mockDevice.fabricEdgeModelSupportsBandwidthAndLatency("XeLink"));
+    FabricEdge edge;
+    strncpy(edge.properties.model, "XeLink", ZE_MAX_FABRIC_EDGE_MODEL_EXP_SIZE - 1);
+    edge.linkType = NEO::FabricLinkTypes::xeLink;
+    EXPECT_TRUE(mockDevice.fabricEdgeSupportsBandwidthAndLatency(edge));
 }
 
-TEST(L0DeviceTest, givenNonXeLinkModelWhenFabricEdgeModelSupportsBandwidthAndLatencyThenReturnFalse) {
+TEST(L0DeviceTest, givenXeLinkModelAndUnknownLinkTypeWhenFabricEdgeSupportsBandwidthAndLatencyThenReturnFalse) {
     auto *neoMockDevice = NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0);
     MockDeviceImp mockDevice(neoMockDevice);
 
-    EXPECT_FALSE(mockDevice.fabricEdgeModelSupportsBandwidthAndLatency("PCIe"));
+    FabricEdge edge;
+    strncpy(edge.properties.model, "XeLink", ZE_MAX_FABRIC_EDGE_MODEL_EXP_SIZE - 1);
+    EXPECT_FALSE(mockDevice.fabricEdgeSupportsBandwidthAndLatency(edge));
 }
 
-TEST(L0DeviceTest, givenEmptyModelWhenFabricEdgeModelSupportsBandwidthAndLatencyThenReturnFalse) {
+TEST(L0DeviceTest, givenEmptyModelWhenFabricEdgeSupportsBandwidthAndLatencyThenReturnFalse) {
     auto *neoMockDevice = NEO::MockDevice::createWithNewExecutionEnvironment<NEO::MockDevice>(NEO::defaultHwInfo.get(), 0);
     MockDeviceImp mockDevice(neoMockDevice);
 
-    EXPECT_FALSE(mockDevice.fabricEdgeModelSupportsBandwidthAndLatency(""));
+    FabricEdge edge;
+    EXPECT_FALSE(mockDevice.fabricEdgeSupportsBandwidthAndLatency(edge));
 }
 
 using CommandQueueGroupTest = Test<DeviceFixture>;
@@ -6911,7 +7273,7 @@ TEST_F(DeviceIgcaTargetTest, givenEnableIgcaTargetPropertiesDisabledWhenQuerying
     EXPECT_EQ(std::numeric_limits<uint32_t>::max(), igcaTargetProperties.featureSets);
 }
 
-TEST_F(DeviceIgcaTargetTest, givenComputeDeviceWithExactIgcaTargetWhenQueryingIgcaTargetThenTargetAndComputeFeatureSetWithoutExactAreReturned) {
+TEST_F(DeviceIgcaTargetTest, givenComputeDeviceWhenQueryingIgcaTargetThenTargetAndComputeFeatureSetAreReturned) {
     EXPECT_EQ(ZE_RESULT_SUCCESS, queryIgcaTarget(AOT::PVC_XT_C0));
     EXPECT_EQ(20u, igcaTargetProperties.target);
     EXPECT_EQ(static_cast<ze_igca_feature_set_ext_flags_t>(ZE_IGCA_FEATURE_SET_EXT_FLAG_COMPUTE), igcaTargetProperties.featureSets);

@@ -26,7 +26,7 @@
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/linux/drm_mock.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
-#include "shared/test/common/mocks/linux/mock_drm_allocation.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/os_interface/linux/drm_memory_manager_fixture.h"
@@ -766,25 +766,6 @@ HWTEST_F(DrmDirectSubmissionTest, givenDisabledMonitorFenceWhenDispatchSwitchRin
 
     EXPECT_NE(pipeControl, nullptr);
     EXPECT_EQ(directSubmission.getSizeSwitchRingBufferSection(), Dispatcher::getSizeStartCommandBuffer() + Dispatcher::getSizeMonitorFence(device->getRootDeviceEnvironment()));
-
-    directSubmission.currentTagValue--;
-}
-
-HWTEST_F(DrmDirectSubmissionTest, givenDisabledMonitorFenceWhenUpdateTagValueThenTagIsNotUpdated) {
-    using Dispatcher = RenderDispatcher<FamilyType>;
-
-    MockDrmDirectSubmission<FamilyType, Dispatcher> directSubmission(*device->getDefaultEngine().commandStreamReceiver);
-    directSubmission.ringStart = true;
-
-    bool ret = directSubmission.allocateResources();
-    EXPECT_TRUE(ret);
-
-    auto currentTag = directSubmission.currentTagValue;
-    directSubmission.updateTagValue(directSubmission.dispatchMonitorFenceRequired(false));
-
-    auto updatedTag = directSubmission.currentTagValue;
-
-    EXPECT_EQ(currentTag, updatedTag);
 
     directSubmission.currentTagValue--;
 }

@@ -8,6 +8,7 @@
 #include "level_zero/sysman/source/api/memory/windows/sysman_os_memory_imp.h"
 
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/os_interface/windows/sys_calls.h"
 #include "shared/source/os_interface/windows/wddm/wddm.h"
 
 #include "level_zero/sysman/source/shared/windows/product_helper/sysman_product_helper.h"
@@ -94,7 +95,7 @@ ze_result_t WddmMemoryImp::getProperties(zes_mem_properties_t *pProperties) {
     if (isIntegratedDevice) {
         pProperties->location = ZES_MEM_LOC_SYSTEM;
         ULONGLONG installedMemoryKb = 0;
-        if (GetPhysicallyInstalledSystemMemory(&installedMemoryKb)) {
+        if (NEO::SysCalls::getPhysicallyInstalledSystemMemory(&installedMemoryKb)) {
             pProperties->physicalSize = installedMemoryKb * 1024;
         }
         return ZE_RESULT_SUCCESS;
@@ -197,6 +198,14 @@ ze_result_t WddmMemoryImp::getExtensionProperties(void *pNext) {
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
     return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t WddmMemoryImp::getBandwidthSample(size_t sampleSize, void *pSample) {
+    return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+}
+
+ze_result_t WddmMemoryImp::calculateBandwidthFromSamples(size_t sampleSize, const void *pSampleStart, const void *pSampleEnd, zes_intel_mem_bandwidth_exp_t *pBandwidth) {
+    return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
 }
 
 ze_result_t WddmMemoryImp::getBandwidth(zes_mem_bandwidth_t *pBandwidth) {

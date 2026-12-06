@@ -11,6 +11,7 @@
 #include "shared/source/utilities/logger_neo_only.h"
 #include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/libult/linux/drm_mock.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/linux/mock_drm_allocation.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/mocks/mock_gmm.h"
@@ -35,7 +36,7 @@ TEST(FileLogger, GivenLogAllocationMemoryPoolFlagThenLogsCorrectInfo) {
     MockDrmAllocation allocation(0u, AllocationType::buffer, MemoryPool::system64KBPages);
     auto gmmHelper = executionEnvironment->rootDeviceEnvironments[0]->getGmmHelper();
 
-    allocation.setGmm(new MockGmm(gmmHelper), 0);
+    allocation.setGmm(std::make_unique<MockGmm>(gmmHelper), 0);
 
     auto *gmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(allocation.getDefaultGmm()->resourceParamsData.data());
     gmmResourceParams->Usage = GMM_RESOURCE_USAGE_TYPE_ENUM::GMM_RESOURCE_USAGE_OCL_BUFFER;
@@ -102,7 +103,7 @@ TEST(FileLogger, givenLogAllocationStdoutWhenLogAllocationThenLogToStdoutInstead
     MockDrmAllocation allocation(0u, AllocationType::buffer, MemoryPool::system64KBPages);
     auto gmmHelper = executionEnvironment->rootDeviceEnvironments[0]->getGmmHelper();
 
-    allocation.setGmm(new MockGmm(gmmHelper), 0);
+    allocation.setGmm(std::make_unique<MockGmm>(gmmHelper), 0);
 
     auto *gmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(allocation.getDefaultGmm()->resourceParamsData.data());
     gmmResourceParams->Usage = GMM_RESOURCE_USAGE_TYPE_ENUM::GMM_RESOURCE_USAGE_OCL_BUFFER;
@@ -163,7 +164,7 @@ TEST(FileLogger, GivenDrmAllocationWithoutBOThenNoHandleLogged) {
     auto executionEnvironment = std::make_unique<MockExecutionEnvironment>();
     auto gmmHelper = executionEnvironment->rootDeviceEnvironments[0]->getGmmHelper();
 
-    allocation.setGmm(new MockGmm(gmmHelper), 0);
+    allocation.setGmm(std::make_unique<MockGmm>(gmmHelper), 0);
 
     auto *gmmResourceParams = reinterpret_cast<GMM_RESCREATE_PARAMS *>(allocation.getDefaultGmm()->resourceParamsData.data());
     gmmResourceParams->Usage = GMM_RESOURCE_USAGE_TYPE_ENUM::GMM_RESOURCE_USAGE_OCL_BUFFER;

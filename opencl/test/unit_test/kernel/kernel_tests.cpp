@@ -27,6 +27,7 @@
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_bindless_heaps_helper.h"
 #include "shared/test/common/mocks/mock_cpu_page_fault_manager.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
@@ -462,6 +463,24 @@ TEST_F(BindlessKernelTests, GivenBindlessAddressingKernelWhenInitializeThenSurfa
     EXPECT_NE(nullptr, ssHeap);
 }
 
+TEST_F(BindlessKernelTests, GivenBindlessKernelWithBindlessImagesWhenInitializeThenSurfaceStateHeapCountsImageSurfaceStates) {
+    KernelInfo kernelInfo = {};
+    kernelInfo.kernelDescriptor.kernelAttributes.simdSize = 32;
+    kernelInfo.kernelDescriptor.kernelAttributes.bufferAddressingMode = KernelDescriptor::BindlessAndStateless;
+    kernelInfo.kernelDescriptor.kernelAttributes.imageAddressingMode = KernelDescriptor::Bindless;
+    kernelInfo.kernelDescriptor.kernelAttributes.numArgsStateful = 2;
+    kernelInfo.kernelDescriptor.kernelAttributes.numBindlessImages = 1;
+
+    MockKernel kernel(pProgram, kernelInfo, *pClDevice);
+    EXPECT_EQ(CL_SUCCESS, kernel.initialize());
+
+    const auto &gfxCoreHelper = pClDevice->getGfxCoreHelper();
+    const auto surfaceStateSize = gfxCoreHelper.getRenderSurfaceStateSize(pClDevice->getDevice().getRootDeviceEnvironment());
+
+    EXPECT_EQ(3 * surfaceStateSize, kernel.getSurfaceStateHeapSize());
+    EXPECT_EQ(kernelInfo.getSurfaceStateHeapSize(surfaceStateSize), kernel.getSurfaceStateHeapSize());
+}
+
 HWTEST2_F(BindlessKernelTests, givenBindlessKernelWhenPatchingCrossThreadDataThenCorrectBindlessOffsetsAreWritten, IsHeapfulRequired) {
     auto argDescriptor = NEO::ArgDescriptor(NEO::ArgDescriptor::argTPointer);
     argDescriptor.as<NEO::ArgDescPointer>() = NEO::ArgDescPointer();
@@ -577,7 +596,7 @@ TEST_F(BindlessKernelTests, givenBindlessKernelWhenPatchBindlessSurfaceStatesInC
     EXPECT_EQ(globalConstantsSurfaceAddress, crossThreadData[4]);
 }
 
-HWTEST_F(BindlessKernelTests, givenBindlessKernelAndSamplersWhenPatchBindlessSamplerStatesInCrossThreadDataThenCorrectAddressesAreWritten) {
+HWTEST2_F(BindlessKernelTests, givenBindlessKernelAndSamplersWhenPatchBindlessSamplerStatesInCrossThreadDataThenCorrectAddressesAreWritten, HasSamplerState) {
     auto argDescriptorSampler1 = NEO::ArgDescriptor(NEO::ArgDescriptor::argTSampler);
     argDescriptorSampler1.as<NEO::ArgDescSampler>() = NEO::ArgDescSampler();
     argDescriptorSampler1.as<NEO::ArgDescSampler>().bindful = NEO::undefined<NEO::SurfaceStateHeapOffset>;
@@ -932,6 +951,8 @@ class CommandStreamReceiverMock : public CommandStreamReceiver {
         return QueueThrottle::MEDIUM;
     }
 
+    bool isDirectSubmissionRingRunning() const override { return false; }
+
     std::map<const void *, size_t> residency;
     std::unique_ptr<ExecutionEnvironment> mockExecutionEnvironment;
     bool passResidencyCallToBaseClass = true;
@@ -990,7 +1011,7 @@ TEST_F(KernelPrivateSurfaceTest, givenKernelWithPrivateSurfaceThatIsInUseByGpuWh
 
     EXPECT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
     EXPECT_FALSE(csr.getDeferredAllocations().peekIsEmpty());
-    EXPECT_EQ(csr.getDeferredAllocations().peekHead(), privateSurface);
+    EXPECT_EQ(MockAllocationsList::whiteboxCast(csr.getDeferredAllocations()).peekFront(), privateSurface);
 }
 
 TEST_F(KernelPrivateSurfaceTest, WhenPrivateSurfaceAllocationFailsThenOutOfResourcesErrorIsReturned) {
@@ -3178,6 +3199,40 @@ HWTEST2_F(KernelTest, givenBindlessHeapsHelperAndBindlessArgBufferWhenPatchWithI
 
     const auto bufferAddress = mockAllocation.getGpuAddressToPatch();
     EXPECT_EQ(bufferAddress, surfaceAddress);
+}
+
+HWTEST2_F(KernelTest, givenBindlessSlotReusedFromPoolWhenPatchWithImplicitSurfaceThenStateCacheIsDirtyForAllContexts, IsHeapfulRequired) {
+    auto device = clUniquePtr(new MockClDevice(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get())));
+    auto &neoDevice = device->getDevice();
+
+    auto bindlessHeapHelper = new MockBindlesHeapsHelper(&neoDevice, false);
+    neoDevice.getExecutionEnvironment()->rootDeviceEnvironments[neoDevice.getRootDeviceIndex()]->bindlessHeapsHelper.reset(bindlessHeapHelper);
+    ASSERT_FALSE(bindlessHeapHelper->stateCacheDirtyForContext.empty());
+
+    MockContext mockCtx(&*device);
+    MockKernelWithInternals kernel(mockCtx);
+
+    uint64_t gpuAddress = 0x1200;
+    const void *cpuPtr = reinterpret_cast<const void *>(gpuAddress);
+    size_t allocSize = 0x1000;
+    MockGraphicsAllocation mockAllocation(const_cast<void *>(cpuPtr), gpuAddress, allocSize);
+
+    kernel.kernelInfo.kernelDescriptor.kernelAttributes.bufferAddressingMode = KernelDescriptor::BindlessAndStateless;
+
+    EXPECT_TRUE(device->getMemoryManager()->allocateBindlessSlot(&mockAllocation));
+    auto ssInHeapInfo = mockAllocation.getBindlessInfo();
+    ssInHeapInfo.reusedFromPool = true;
+    mockAllocation.setBindlessInfo(ssInHeapInfo);
+
+    const CrossThreadDataOffset bindlessOffset = 0x10;
+    kernel.kernelInfo.addArgBuffer(0, 0, sizeof(void *), undefined<CrossThreadDataOffset>, bindlessOffset);
+    kernel.kernelInfo.kernelDescriptor.initBindlessOffsetToSurfaceState();
+
+    uint64_t crossThreadData = 0;
+    kernel.mockKernel->patchWithImplicitSurface(castToUint64(&crossThreadData), mockAllocation, kernel.kernelInfo.argAsPtr(0));
+
+    EXPECT_FALSE(mockAllocation.getBindlessInfo().reusedFromPool);
+    EXPECT_TRUE(std::all_of(bindlessHeapHelper->stateCacheDirtyForContext.begin(), bindlessHeapHelper->stateCacheDirtyForContext.end(), [](const auto &dirty) { return dirty.load(); }));
 }
 
 TEST(KernelTest, givenDefaultKernelWhenItIsCreatedThenItReportsStatelessWrites) {

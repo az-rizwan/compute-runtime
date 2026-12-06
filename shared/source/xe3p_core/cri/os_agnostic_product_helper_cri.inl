@@ -8,6 +8,7 @@
 #include "shared/source/debug_settings/debug_settings_manager.h"
 #include "shared/source/helpers/common_types.h"
 #include "shared/source/helpers/constants.h"
+#include "shared/source/helpers/engine_node_helper.h"
 #include "shared/source/helpers/simd_helper.h"
 #include "shared/source/unified_memory/unified_memory.h"
 
@@ -41,6 +42,11 @@ aub_stream::EngineType ProductHelperHw<gfxProduct>::getDefaultCopyEngine() const
 template <>
 size_t ProductHelperHw<gfxProduct>::getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess() const {
     return 32 * MemoryConstants::megaByte;
+}
+
+template <>
+size_t ProductHelperHw<gfxProduct>::getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize() const {
+    return 40 * MemoryConstants::megaByte;
 }
 
 template <>
@@ -92,6 +98,14 @@ bool ProductHelperHw<gfxProduct>::areSecondaryContextsSupported() const {
 }
 
 template <>
+bool ProductHelperHw<gfxProduct>::isDedicatedHighPriorityCopyEngineSupported() const {
+    if (debugManager.flags.SkipHpBcsInitialization.get() != -1) {
+        return debugManager.flags.SkipHpBcsInitialization.get() == 0;
+    }
+    return false;
+}
+
+template <>
 bool ProductHelperHw<gfxProduct>::is2MBLocalMemAlignmentEnabled() const {
     return true;
 }
@@ -108,16 +122,6 @@ uint32_t ProductHelperHw<gfxProduct>::adjustMaxThreadsPerThreadGroup(const Hardw
 }
 
 template <>
-bool ProductHelperHw<gfxProduct>::shouldRegisterEnqueuedWalkerWithProfiling() const {
-    return true;
-}
-
-template <>
-bool ProductHelperHw<gfxProduct>::isLEOSupported() const {
-    return true;
-}
-
-template <>
 size_t ProductHelperHw<gfxProduct>::getCpuCopyThreshold(TransferType transferType) const {
     size_t threshold = 0u;
 
@@ -129,7 +133,7 @@ size_t ProductHelperHw<gfxProduct>::getCpuCopyThreshold(TransferType transferTyp
         threshold = 4 * MemoryConstants::kiloByte;
         break;
     case TransferType::deviceUsmToHostNonUsm:
-        threshold = 64 * MemoryConstants::kiloByte;
+        threshold = 4 * MemoryConstants::kiloByte;
         break;
     case TransferType::hostUsmToDeviceUsm:
         threshold = 64 * MemoryConstants::kiloByte;
@@ -141,7 +145,7 @@ size_t ProductHelperHw<gfxProduct>::getCpuCopyThreshold(TransferType transferTyp
         threshold = 64 * MemoryConstants::megaByte;
         break;
     case TransferType::hostNonUsmToDeviceUsm:
-        threshold = 10 * MemoryConstants::megaByte;
+        threshold = 3 * MemoryConstants::megaByte;
         break;
     case TransferType::hostNonUsmToHostUsm:
         threshold = 64 * MemoryConstants::megaByte;
@@ -154,6 +158,18 @@ size_t ProductHelperHw<gfxProduct>::getCpuCopyThreshold(TransferType transferTyp
     }
 
     return threshold;
+}
+
+template <>
+size_t ProductHelperHw<gfxProduct>::getCpuCopyThresholdForNonStagedHostPtr(TransferType transferType) const {
+    switch (transferType) {
+    case TransferType::deviceUsmToHostNonUsm:
+        return 256 * MemoryConstants::kiloByte;
+    case TransferType::hostNonUsmToDeviceUsm:
+        return 8 * MemoryConstants::megaByte;
+    default:
+        return getCpuCopyThreshold(transferType);
+    }
 }
 
 template <>
@@ -175,28 +191,31 @@ bool ProductHelperHw<gfxProduct>::isDualStreamCopyOffloadForRegularCmdListSuppor
 }
 
 template <>
-bool ProductHelperHw<gfxProduct>::isGraphPatchPreambleBarrierSupported() const {
-    if (debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.get() != -1) {
-        return (debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.get() == 1);
-    }
-    return true;
-}
-
-template <>
-bool ProductHelperHw<gfxProduct>::isWriteSplitRequired(bool isDstSystemOrRemoteMemory) const {
+bool ProductHelperHw<gfxProduct>::isWriteSplitRequired(bool isDstRemoteMemory) const {
     switch (debugManager.flags.OverrideBcsWriteSplit.get()) {
     case 0:
         return false;
     case 2:
         return true;
     default:
-        return isDstSystemOrRemoteMemory;
+        return isDstRemoteMemory;
     }
 }
 
 template <>
-bool ProductHelperHw<gfxProduct>::isDirectSubmissionContextGroupIdleDetectionEnabled() const {
-    return false;
+BcsSplitSettings ProductHelperHw<gfxProduct>::getBcsSplitSettings(const HardwareInfo &hwInfo) const {
+    constexpr BcsInfoMask readEnginesMask = NEO::EngineHelpers::h2dCopyEngineMask;
+
+    return {
+        .allEngines = readEnginesMask,
+        .h2dEngines = readEnginesMask,
+        .d2hEngines = readEnginesMask,
+        .perEngineMaxSize = 1,
+        .minRequiredTotalCsrCount = static_cast<uint32_t>(readEnginesMask.count()),
+        .requiredTileCount = 1,
+        .enabled = true,
+        .copyOffloadOnly = true,
+    };
 }
 
 } // namespace NEO

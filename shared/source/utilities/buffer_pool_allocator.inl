@@ -16,12 +16,12 @@
 namespace NEO {
 
 template <typename PoolT, typename BufferType, typename BufferParentType>
-AbstractBuffersPool<PoolT, BufferType, BufferParentType>::AbstractBuffersPool(MemoryManager *memoryManager, OnChunkFreeCallback onChunkFreeCb)
-    : AbstractBuffersPool<PoolT, BufferType, BufferParentType>::AbstractBuffersPool(memoryManager, std::move(onChunkFreeCb), SmallBuffersParams::getDefaultParams()) {}
+AbstractBuffersPool<PoolT, BufferType, BufferParentType>::AbstractBuffersPool(MemoryManager *memoryManager)
+    : AbstractBuffersPool(memoryManager, SmallBuffersParams::getDefaultParams()) {}
 
 template <typename PoolT, typename BufferType, typename BufferParentType>
-AbstractBuffersPool<PoolT, BufferType, BufferParentType>::AbstractBuffersPool(MemoryManager *memoryManager, OnChunkFreeCallback onChunkFreeCb, const SmallBuffersParams &params)
-    : memoryManager{memoryManager}, onChunkFreeCallback{std::move(onChunkFreeCb)}, params{params} {
+AbstractBuffersPool<PoolT, BufferType, BufferParentType>::AbstractBuffersPool(MemoryManager *memoryManager, const SmallBuffersParams &params)
+    : memoryManager{memoryManager}, params{params} {
     static_assert(std::is_base_of_v<BufferParentType, BufferType>);
 }
 
@@ -49,9 +49,6 @@ void AbstractBuffersPool<PoolT, BufferType, BufferParentType>::drain() {
     }
     for (auto &chunk : this->chunksToFree) {
         this->chunkAllocator->free(chunk.first + params.startingOffset, chunk.second);
-        if (this->onChunkFreeCallback) {
-            this->onChunkFreeCallback(static_cast<PoolT *>(this), chunk.first, chunk.second);
-        }
     }
     this->chunksToFree.clear();
 }
@@ -87,7 +84,7 @@ template <typename BuffersPoolType, typename BufferType, typename BufferParentTy
 void AbstractBuffersAllocator<BuffersPoolType, BufferType, BufferParentType>::tryFreeFromPoolBuffer(BufferParentType *possiblePoolBuffer, size_t offset, size_t size, std::vector<BuffersPoolType> &bufferPoolsVec) {
     auto lock = std::unique_lock<std::mutex>(this->mutex);
     for (auto &bufferPool : bufferPoolsVec) {
-        bufferPool.tryFreeFromPoolBuffer(possiblePoolBuffer, offset, size); // NOLINT(clang-analyzer-cplusplus.NewDelete)
+        bufferPool.tryFreeFromPoolBuffer(possiblePoolBuffer, offset, size);
     }
 }
 

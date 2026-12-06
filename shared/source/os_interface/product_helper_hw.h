@@ -60,7 +60,9 @@ class ProductHelperHw : public ProductHelper {
     bool blitEnqueuePreferred(bool isWriteToImageFromBuffer) const override;
     bool isDisableScratchPagesSupported() const override;
     bool isDisableScratchPagesRequiredForDebugger() const override;
+    bool isLowPriorityContextGroupSupported() const override;
     bool areSecondaryContextsSupported() const override;
+    bool isDedicatedHighPriorityCopyEngineSupported() const override;
     bool isPrimaryContextsAggregationSupported() const override;
     bool isTile64With3DSurfaceOnBCSSupported(const HardwareInfo &hwInfo) const override;
     bool isDcFlushAllowed() const override;
@@ -75,7 +77,7 @@ class ProductHelperHw : public ProductHelper {
     uint32_t getThreadEuRatioForScratch(const HardwareInfo &hwInfo) const override;
     void adjustScratchSize(size_t &requiredScratchSize) const override;
     bool isComputeDispatchAllWalkerEnableInCfeStateRequired(const HardwareInfo &hwInfo) const override;
-    bool adjustDispatchAllRequired(const HardwareInfo &hwInfo) const override;
+    bool adjustDispatchAllRequired(const RootDeviceEnvironment &rootDeviceEnvironment) const override;
     bool isVmBindPatIndexProgrammingSupported() const override;
     bool isVmBindDecompressionProbeAllowed(const HardwareInfo &hwInfo) const override;
     bool isIpSamplingSupported(const HardwareInfo &hwInfo) const override;
@@ -115,6 +117,7 @@ class ProductHelperHw : public ProductHelper {
     bool is2MBLocalMemAlignmentEnabled() const override;
     bool isPackedCopyFormatSupported() const override;
     size_t getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess() const override;
+    size_t getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize() const override;
 
     bool getFrontEndPropertyComputeDispatchAllWalkerSupport() const override;
     bool getFrontEndPropertyDisableEuFusionSupport() const override;
@@ -157,6 +160,7 @@ class ProductHelperHw : public ProductHelper {
     bool isStagingBuffersEnabled() const override;
     bool isStagingFor2MBAlignedHostPtrAllowed() const override;
     size_t getCpuCopyThreshold(TransferType transferType) const override;
+    size_t getCpuCopyThresholdForNonStagedHostPtr(TransferType transferType) const override;
     uint32_t adjustMaxThreadsPerThreadGroup(const HardwareInfo &hwInfo, uint32_t maxThreadsPerThreadGroup, uint32_t simt, uint32_t grfCount) const override;
     uint64_t getPatIndex(CacheRegion cacheRegion, CachePolicy cachePolicy) const override;
     uint64_t getSharedSystemPatIndex() const override;
@@ -170,15 +174,13 @@ class ProductHelperHw : public ProductHelper {
     bool useAdditionalBlitProperties() const override;
     bool isPostSyncRequiredForAllWalkers() const override;
     bool isDualStreamCopyOffloadForRegularCmdListSupported() const override;
-    bool isGraphPatchPreambleBarrierSupported() const override;
     bool useAdditionalBlitProperties(const BlitProperties &blitProperties) const override;
     bool isFlushBetweenBlitsRequired() const override;
-    bool isWriteSplitRequired(bool isDstSystemOrRemoteMemory) const override;
+    bool isWriteSplitRequired(bool isDstRemoteMemory) const override;
+    bool isCopyOffloadWriteEngineSupported() const override;
     bool isNonCoherentTimestampsModeEnabled() const override;
     bool getStorageInfoLocalOnlyFlag(LocalMemAllocationMode usmDeviceAllocationMode, bool defaultValue) const override;
     bool checkBcsForDirectSubmissionStop() const override;
-    bool isDirectSubmissionContextGroupIdleDetectionEnabled() const override;
-    bool shouldRegisterEnqueuedWalkerWithProfiling() const override;
     uint32_t getAvailableSlmSizePerSubslice(const RootDeviceEnvironment &rootDeviceEnvironment) const override;
     bool isInterruptSupported(const RootDeviceEnvironment &rootDeviceEnvironment) const override;
     bool isDeviceCapsReaderSupported() const override;
@@ -187,7 +189,6 @@ class ProductHelperHw : public ProductHelper {
     std::optional<uint8_t> getBcsCompressionFormat() const override;
     bool isProgramAdditionalEngineMMIORequired(const HardwareInfo &hwInfo) const override;
     bool isFrontEndControllerEnabled() const override;
-    bool isLEOSupported() const override;
 
     ~ProductHelperHw() override = default;
 

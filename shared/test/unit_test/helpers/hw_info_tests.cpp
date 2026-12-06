@@ -35,7 +35,6 @@ TEST(HwInfoTest, whenSettingDefaultFeatureTableAndWorkaroundTableThenProperField
     expectedFeatureTable.flags.ftrL3IACoherency = true;
     expectedFeatureTable.flags.ftrLinearCCS = true;
     expectedFeatureTable.flags.ftrPPGTT = true;
-    expectedFeatureTable.flags.ftrSVM = true;
     expectedFeatureTable.flags.ftrStandardMipTailFormat = true;
     expectedFeatureTable.flags.ftrTileMappedResource = true;
     expectedFeatureTable.flags.ftrTranslationTable = true;
@@ -70,6 +69,21 @@ TEST(HwInfoTest, whenGettingHwInfoForUnknownPlatformStringThenFailureIsReturned)
     const HardwareInfo *pHwInfo = &hwInfo;
     std::string invalidPlatformString = "invalid";
     EXPECT_FALSE(getHwInfoForPlatformString(invalidPlatformString, pHwInfo));
+}
+
+TEST(HwInfoTest, givenLegacyAbbreviationsWhenResolvingProductAbbreviationThenOnlyLegacyAbbreviationIsTranslated) {
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 1> legacyAbbreviations{{{"oldname", "newname"}}};
+    EXPECT_EQ(std::string_view{"newname"}, resolveLegacyProductAbbreviation("oldname", legacyAbbreviations));
+    EXPECT_EQ(std::string_view{"newname"}, resolveLegacyProductAbbreviation("newname", legacyAbbreviations));
+    EXPECT_EQ(std::string_view{"other"}, resolveLegacyProductAbbreviation("other", legacyAbbreviations));
+}
+
+TEST(HwInfoTest, whenResolvingProductAbbreviationThenNoAbbreviationIsTranslated) {
+    for (int productId = 0; productId < NEO::maxProductEnumValue; productId++) {
+        if (hardwarePrefix[productId] != nullptr) {
+            EXPECT_EQ(std::string_view{hardwarePrefix[productId]}, resolveLegacyProductAbbreviation(hardwarePrefix[productId]));
+        }
+    }
 }
 
 TEST(HwInfoTest, whenApplyDebugOverrideCalledThenDebugVariablesAreApplied) {

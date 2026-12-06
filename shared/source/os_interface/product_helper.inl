@@ -79,7 +79,7 @@ void ProductHelperHw<gfxProduct>::adjustSamplerState(void *sampler, const Hardwa
     using SAMPLER_STATE = typename HwMapper<gfxProduct>::GfxFamily::SAMPLER_STATE;
     auto samplerState = reinterpret_cast<SAMPLER_STATE *>(sampler);
     if (debugManager.flags.ForceSamplerLowFilteringPrecision.get()) {
-        samplerState->setLowQualityFilter(SAMPLER_STATE::LOW_QUALITY_FILTER_ENABLE);
+        samplerState->setLowQualityFilter(true);
     }
 }
 
@@ -226,7 +226,11 @@ uint32_t ProductHelperHw<gfxProduct>::getDeviceMemoryMaxClkRate(const HardwareIn
 
 template <PRODUCT_FAMILY gfxProduct>
 uint64_t ProductHelperHw<gfxProduct>::getDeviceMemoryMaxBandWidthInBytesPerSecond(const HardwareInfo &hwInfo, const OSInterface *osIface, uint32_t subDeviceIndex) const {
-    return 0;
+    if (osIface == nullptr) {
+        return 0u;
+    }
+    constexpr uint64_t bytesPerSecondInMbps = 1'000'000u / 8u;
+    return osIface->getDriverModel()->getDeviceMemoryMaxBandwidthInMbps(subDeviceIndex) * bytesPerSecondInMbps;
 }
 
 template <PRODUCT_FAMILY gfxProduct>
@@ -390,8 +394,21 @@ bool ProductHelperHw<gfxProduct>::isDisableScratchPagesRequiredForDebugger() con
 }
 
 template <PRODUCT_FAMILY gfxProduct>
+bool ProductHelperHw<gfxProduct>::isLowPriorityContextGroupSupported() const {
+    return true;
+}
+
+template <PRODUCT_FAMILY gfxProduct>
 bool ProductHelperHw<gfxProduct>::areSecondaryContextsSupported() const {
     return false;
+}
+
+template <PRODUCT_FAMILY gfxProduct>
+bool ProductHelperHw<gfxProduct>::isDedicatedHighPriorityCopyEngineSupported() const {
+    if (debugManager.flags.SkipHpBcsInitialization.get() != -1) {
+        return debugManager.flags.SkipHpBcsInitialization.get() == 0;
+    }
+    return true;
 }
 
 template <PRODUCT_FAMILY gfxProduct>
@@ -456,7 +473,7 @@ void ProductHelperHw<gfxProduct>::adjustScratchSize(size_t &requiredScratchSize)
 }
 
 template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::adjustDispatchAllRequired(const HardwareInfo &hwInfo) const {
+bool ProductHelperHw<gfxProduct>::adjustDispatchAllRequired(const RootDeviceEnvironment &rootDeviceEnvironment) const {
     return false;
 }
 
@@ -812,6 +829,11 @@ size_t ProductHelperHw<gfxProduct>::getCpuCopyThreshold(TransferType transferTyp
 }
 
 template <PRODUCT_FAMILY gfxProduct>
+size_t ProductHelperHw<gfxProduct>::getCpuCopyThresholdForNonStagedHostPtr(TransferType transferType) const {
+    return getCpuCopyThreshold(transferType);
+}
+
+template <PRODUCT_FAMILY gfxProduct>
 uint64_t ProductHelperHw<gfxProduct>::getPatIndex(CacheRegion cacheRegion, CachePolicy cachePolicy) const {
     UNRECOVERABLE_IF(true);
     return -1;
@@ -819,7 +841,10 @@ uint64_t ProductHelperHw<gfxProduct>::getPatIndex(CacheRegion cacheRegion, Cache
 
 template <PRODUCT_FAMILY gfxProduct>
 uint64_t ProductHelperHw<gfxProduct>::getSharedSystemPatIndex() const {
-    return 0;
+    if (debugManager.flags.EnableSharedSystemUsmSupport.get() == 1) {
+        return CommonConstants::unvalidatedPatIndex;
+    }
+    return CommonConstants::unsupportedPatIndex;
 }
 
 template <PRODUCT_FAMILY gfxProduct>
@@ -933,12 +958,6 @@ bool ProductHelperHw<gfxProduct>::isDualStreamCopyOffloadForRegularCmdListSuppor
 }
 
 template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::isGraphPatchPreambleBarrierSupported() const {
-    using GfxFamily = typename HwMapper<gfxProduct>::GfxFamily;
-    return GfxFamily::isQwordInOrderCounter && (debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.get() == 1);
-}
-
-template <PRODUCT_FAMILY gfxProduct>
 bool ProductHelperHw<gfxProduct>::useAdditionalBlitProperties(const BlitProperties &blitProperties) const {
     return false;
 }
@@ -949,15 +968,20 @@ bool ProductHelperHw<gfxProduct>::isFlushBetweenBlitsRequired() const {
 }
 
 template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::isWriteSplitRequired(bool isDstSystemOrRemoteMemory) const {
+bool ProductHelperHw<gfxProduct>::isWriteSplitRequired(bool isDstRemoteMemory) const {
     switch (debugManager.flags.OverrideBcsWriteSplit.get()) {
     case 1:
-        return isDstSystemOrRemoteMemory;
+        return isDstRemoteMemory;
     case 2:
         return true;
     default:
         return false;
     }
+}
+
+template <PRODUCT_FAMILY gfxProduct>
+bool ProductHelperHw<gfxProduct>::isCopyOffloadWriteEngineSupported() const {
+    return (debugManager.flags.CopyOffloadWriteEngine.get() == 1);
 }
 
 template <PRODUCT_FAMILY gfxProduct>
@@ -971,22 +995,17 @@ size_t ProductHelperHw<gfxProduct>::getMinMiddleSizeForBuiltinBufferCopyWith8Byt
 }
 
 template <PRODUCT_FAMILY gfxProduct>
+size_t ProductHelperHw<gfxProduct>::getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize() const {
+    return std::numeric_limits<size_t>::max();
+}
+
+template <PRODUCT_FAMILY gfxProduct>
 bool ProductHelperHw<gfxProduct>::getStorageInfoLocalOnlyFlag(LocalMemAllocationMode usmDeviceAllocationMode, bool defaultValue) const {
     return defaultValue;
 }
 
 template <PRODUCT_FAMILY gfxProduct>
 bool ProductHelperHw<gfxProduct>::checkBcsForDirectSubmissionStop() const {
-    return false;
-}
-
-template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::isDirectSubmissionContextGroupIdleDetectionEnabled() const {
-    return true;
-}
-
-template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::shouldRegisterEnqueuedWalkerWithProfiling() const {
     return false;
 }
 
@@ -1022,11 +1041,6 @@ bool ProductHelperHw<gfxProduct>::isProgramAdditionalEngineMMIORequired(const Ha
 
 template <PRODUCT_FAMILY gfxProduct>
 bool ProductHelperHw<gfxProduct>::isFrontEndControllerEnabled() const {
-    return false;
-}
-
-template <PRODUCT_FAMILY gfxProduct>
-bool ProductHelperHw<gfxProduct>::isLEOSupported() const {
     return false;
 }
 

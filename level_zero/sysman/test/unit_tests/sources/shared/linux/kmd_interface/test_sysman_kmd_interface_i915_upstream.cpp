@@ -7,6 +7,7 @@
 
 #include "shared/source/helpers/string.h"
 #include "shared/test/common/helpers/variable_backup.h"
+#include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 
 #include "level_zero/sysman/source/api/engine/linux/sysman_os_engine_imp.h"
 #include "level_zero/sysman/source/shared/linux/kmd_interface/sysman_kmd_interface.h"
@@ -143,7 +144,8 @@ TEST_F(SysmanFixtureDeviceI915Upstream, GivenSysmanKmdInterfaceWhenGettingHwMonN
 TEST_F(SysmanFixtureDeviceI915Upstream, GivenSysmanKmdInterfaceWhenGettingNodeFileNamesThenEmptyNamesAreReturned) {
     auto pSysmanKmdInterface = pLinuxSysmanImp->getSysmanKmdInterface();
     EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::amcAlertReason).empty());
-    EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::temperatureEmergency).empty());
+    EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::packageTemperatureEmergency).empty());
+    EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperatureEmergency).empty());
     EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::memoryTemperature).empty());
     EXPECT_TRUE(pSysmanKmdInterface->getNodeFileName(NodeName::gpuTemperature).empty());
 }

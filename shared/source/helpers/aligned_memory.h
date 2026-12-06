@@ -11,7 +11,6 @@
 #include "shared/source/helpers/debug_helpers.h"
 
 #include <algorithm>
-#include <functional>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -85,7 +84,7 @@ inline void *alignedMalloc(size_t bytes, size_t alignment) {
 
     logAlignedMalloc(NEO_FUNCTION_NAME, reinterpret_cast<void *>(pOriginalMemory), sizeToAlloc);
     // Return result
-    return reinterpret_cast<void *>(pAlignedMemory); // NOLINT(clang-analyzer-cplusplus.NewDeleteLeaks)
+    return reinterpret_cast<void *>(pAlignedMemory);
 }
 
 inline void alignedFree(void *ptr) {
@@ -130,6 +129,10 @@ inline constexpr bool isAligned(Ts... vals) {
     return (isAligned<alignment>(vals) && ...);
 }
 
+struct AlignedMemoryDeleter {
+    void operator()(void *ptr) const { alignedFree(ptr); }
+};
+
 inline auto allocateAlignedMemory(size_t bytes, size_t alignment) {
-    return std::unique_ptr<void, std::function<decltype(alignedFree)>>(alignedMalloc(bytes, alignment), alignedFree);
+    return std::unique_ptr<void, AlignedMemoryDeleter>(alignedMalloc(bytes, alignment));
 }

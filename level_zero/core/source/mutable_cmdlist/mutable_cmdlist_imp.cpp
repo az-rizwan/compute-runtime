@@ -217,7 +217,13 @@ KernelData *MutableCommandListImp::getKernelData(L0::Kernel *kernel) {
         kernelData.emplace_back(std::make_unique<KernelData>());
         kernelDataEntry = (*kernelData.rbegin()).get();
 
-        kernelDataEntry->kernelIsa = ArrayRef<const uint8_t>{reinterpret_cast<const uint8_t *>(isa->getUnderlyingBuffer()) + isaOffsetWithinAllocation, isaSize};
+        auto isaCpuPtr = reinterpret_cast<const uint8_t *>(isa->getUnderlyingBuffer());
+        if (isaCpuPtr != nullptr) {
+            kernelDataEntry->kernelIsa = ArrayRef<const uint8_t>{isaCpuPtr + isaOffsetWithinAllocation, isaSize};
+        } else {
+            kernelDataEntry->isaAllocation = isa;
+            kernelDataEntry->isaSize = isaSize;
+        }
         kernelDataEntry->kernelName = kernelName;
         kernelDataEntry->module = module;
         kernelDataEntry->simdSize = kernelDescriptor.kernelAttributes.simdSize;
@@ -386,16 +392,28 @@ ze_result_t MutableCommandListImp::getNextCommandId(const ze_mutable_command_id_
     return getNextCommandIdImpl(commandIdDesc, numKernels, phKernels, pCommandId);
 }
 
+ze_result_t MutableCommandListImp::getNextCommandIdForGraphNode(ze_mutable_graph_node_exp_flags_t flags, uint32_t numKernels, ze_kernel_handle_t *phKernels, uint64_t *pCommandId) {
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT == MutableFlag::kernelArgument, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT and MutableFlag::kernelArgument must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE == MutableFlag::groupSize, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE and MutableFlag::groupSize must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT == MutableFlag::groupCount, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT and MutableFlag::groupCount must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET == MutableFlag::globalOffset, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET and MutableFlag::globalOffset must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_SIGNAL_EVENT == MutableFlag::signalEvent, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_SIGNAL_EVENT and MutableFlag::signalEvent must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_WAIT_EVENTS == MutableFlag::waitEvents, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_WAIT_EVENTS and MutableFlag::waitEvents must be the same value");
+    static_assert(ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION == MutableFlag::kernelInstruction, "ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_INSTRUCTION and MutableFlag::kernelInstruction must be the same value");
+
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL getNextCommandIdForGraphNode cmdlist: %p, flags: %u, numKernels: %u\n", this, flags, numKernels);
+
+    MutableCommandIdDescriptor commandIdDesc;
+    commandIdDesc.flags = static_cast<MutableFlags>(flags);
+    return getNextCommandIdImpl(commandIdDesc, numKernels, phKernels, pCommandId);
+}
+
 auto MutableCommandListImp::getNextCommandIdImpl(const MutableCommandIdDescriptor &commandIdDesc, uint32_t numKernels, ze_kernel_handle_t *phKernels, uint64_t *pCommandId) -> ze_result_t {
     AppendKernelMutation nextAppendKernel;
     AppendEventMutation nextAppendEvents;
-    if (commandIdDesc.flags == 0) {
-        this->nextMutationFlags = MutableFlag::all & (~MutableFlag::kernelInstruction);
-    } else {
-        this->nextMutationFlags = commandIdDesc.flags;
-    }
+    this->nextMutationFlags = getEffectiveMutableFlags(commandIdDesc.flags);
     if (kernelInstructionMutationEnabled(this->nextMutationFlags)) {
-        if (numKernels == 0) {
+        if ((numKernels == 0) || (0u == (this->nextMutationFlags & MutableFlag::groupCount))) {
             return ZE_RESULT_ERROR_INVALID_ARGUMENT;
         }
         auto mutableKernelGroup = std::make_unique<MutableKernelGroup>(numKernels, phKernels, this->inlineDataSize, this->maxPerThreadDataSize);
@@ -429,113 +447,290 @@ auto MutableCommandListImp::getNextCommandIdImpl(const MutableCommandIdDescripto
 
 ze_result_t MutableCommandListImp::updateMutableCommands(const ze_mutable_commands_ext_desc_t *desc) {
     PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL updateMutableCommands cmdlist: %p\n", this);
-    ze_result_t result = ZE_RESULT_SUCCESS;
     const void *next = desc->pNext;
     while (next != nullptr) {
-        KernelVariableDescriptor *currentVariables = nullptr;
+        ze_result_t result = ZE_RESULT_SUCCESS;
         const ze_base_desc_t *extendedDesc = reinterpret_cast<const ze_base_desc_t *>(next);
-        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC || extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXT_DESC) {
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXT_DESC) {
             const ze_mutable_kernel_argument_ext_desc_t *apiKernelArgumentDesc = reinterpret_cast<const ze_mutable_kernel_argument_ext_desc_t *>(next);
-            AppendKernelMutation &selectedAppend = this->kernelMutations[(apiKernelArgumentDesc->commandId - 1)];
-            currentVariables = getVariableDescriptorContainer(selectedAppend);
-            if (apiKernelArgumentDesc->argIndex + 1 > currentVariables->kernelArguments.size()) {
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            KernelArgumentVariableDescriptor &kernelArgDesc = currentVariables->kernelArguments[apiKernelArgumentDesc->argIndex];
-            UNRECOVERABLE_IF(kernelArgDesc.argIndex != apiKernelArgumentDesc->argIndex);
-            if (kernelArgDesc.kernelArgumentVariable == nullptr) {
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            result = kernelArgDesc.kernelArgumentVariable->setValue(apiKernelArgumentDesc->argSize, 0, apiKernelArgumentDesc->pArgValue);
-            if (result != ZE_RESULT_SUCCESS) {
-                return result;
-            }
-            this->updatedCommandList = true;
-            if (kernelArgDesc.kernelArgumentVariable->getType() == VariableType::slmBuffer && kernelArgDesc.kernelArgumentVariable->isCooperativeVariable()) {
-                auto varDispatch = kernelArgDesc.kernelArgumentVariable->getInitialVariableDispatch();
-                cooperativeKernelVariableDispatches.insert(varDispatch);
-            }
-            if (base->getFlatCapture()) {
-                base->getFlatCapture()->updateKernelArgument(apiKernelArgumentDesc->commandId, apiKernelArgumentDesc->argIndex, apiKernelArgumentDesc->argSize, apiKernelArgumentDesc->pArgValue);
-            }
-            PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update kernel arg commandId: %" PRIu64 " argument idx: %u, size: %zu, val: %p\n",
-                         apiKernelArgumentDesc->commandId, apiKernelArgumentDesc->argIndex, apiKernelArgumentDesc->argSize, kernelArgDesc.kernelArgumentVariable->getDesc().argValue);
+            result = this->applyMutation(KernelArgumentMutationDescriptor{
+                .commandId = apiKernelArgumentDesc->commandId,
+                .argIndex = apiKernelArgumentDesc->argIndex,
+                .argSize = apiKernelArgumentDesc->argSize,
+                .argValue = apiKernelArgumentDesc->pArgValue,
+            });
         }
-        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC || extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXT_DESC) {
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXT_DESC) {
             const ze_mutable_group_count_ext_desc_t *groupCountDesc = reinterpret_cast<const ze_mutable_group_count_ext_desc_t *>(next);
-            AppendKernelMutation &selectedAppend = this->kernelMutations[(groupCountDesc->commandId - 1)];
-            currentVariables = getVariableDescriptorContainer(selectedAppend);
-            if (currentVariables->groupCount == nullptr) {
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            result = currentVariables->groupCount->setValue(sizeof(ze_group_count_t), 0, groupCountDesc->pGroupCount);
-            if (result != ZE_RESULT_SUCCESS) {
-                return result;
-            }
-            this->updatedCommandList = true;
-            if (currentVariables->groupCount->isCooperativeVariable()) {
-                auto varDispatch = currentVariables->groupCount->getInitialVariableDispatch();
-                cooperativeKernelVariableDispatches.insert(varDispatch);
-            }
-            if (base->getFlatCapture()) {
-                base->getFlatCapture()->updateKernelGroupCount(groupCountDesc->commandId, groupCountDesc->pGroupCount);
-            }
-            PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update group count commandId: %" PRIu64 " x: %u y: %u z: %u\n",
-                         groupCountDesc->commandId, groupCountDesc->pGroupCount->groupCountX, groupCountDesc->pGroupCount->groupCountY, groupCountDesc->pGroupCount->groupCountZ);
+            result = this->applyMutation(GroupCountMutationDescriptor{
+                .commandId = groupCountDesc->commandId,
+                .groupCount = *groupCountDesc->pGroupCount,
+            });
         }
-        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC || extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXT_DESC) {
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXT_DESC) {
             const ze_mutable_group_size_ext_desc_t *groupSizeDesc = reinterpret_cast<const ze_mutable_group_size_ext_desc_t *>(next);
-            uint32_t groupSize[3] = {groupSizeDesc->groupSizeX, groupSizeDesc->groupSizeY, groupSizeDesc->groupSizeZ};
-            AppendKernelMutation &selectedAppend = this->kernelMutations[(groupSizeDesc->commandId - 1)];
-            currentVariables = getVariableDescriptorContainer(selectedAppend);
-            if (currentVariables->groupSize == nullptr) {
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            result = currentVariables->groupSize->setValue(sizeof(groupSize), 0, groupSize);
-            if (result != ZE_RESULT_SUCCESS) {
-                return result;
-            }
-            this->updatedCommandList = true;
-            if (currentVariables->groupSize->isCooperativeVariable()) {
-                auto varDispatch = currentVariables->groupSize->getInitialVariableDispatch();
-                cooperativeKernelVariableDispatches.insert(varDispatch);
-            }
-            if (base->getFlatCapture()) {
-                base->getFlatCapture()->updateKernelGroupSize(groupSizeDesc->commandId, groupSize);
-            }
-            PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update group size commandId: %" PRIu64 " x: %u y: %u z: %u\n",
-                         groupSizeDesc->commandId, groupSizeDesc->groupSizeX, groupSizeDesc->groupSizeY, groupSizeDesc->groupSizeZ);
+            result = this->applyMutation(GroupSizeMutationDescriptor{
+                .commandId = groupSizeDesc->commandId,
+                .groupSize = {groupSizeDesc->groupSizeX, groupSizeDesc->groupSizeY, groupSizeDesc->groupSizeZ},
+            });
         }
-        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GLOBAL_OFFSET_EXP_DESC || extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GLOBAL_OFFSET_EXT_DESC) {
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GLOBAL_OFFSET_EXT_DESC) {
             const ze_mutable_global_offset_ext_desc_t *globalOffsetDesc = reinterpret_cast<const ze_mutable_global_offset_ext_desc_t *>(next);
-            uint32_t globalOffset[3] = {globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ};
-            AppendKernelMutation &selectedAppend = this->kernelMutations[(globalOffsetDesc->commandId - 1)];
-            currentVariables = getVariableDescriptorContainer(selectedAppend);
-            if (currentVariables->globalOffset == nullptr) {
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-            }
-            result = currentVariables->globalOffset->setValue(sizeof(globalOffset), 0, globalOffset);
-            if (result != ZE_RESULT_SUCCESS) {
-                return result;
-            }
-            this->updatedCommandList = true;
-            if (base->getFlatCapture()) {
-                base->getFlatCapture()->updateKernelGlobalOffset(globalOffsetDesc->commandId, globalOffset);
-            }
-            PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update global offset commandId: %" PRIu64 " x: %u y: %u z: %u\n",
-                         globalOffsetDesc->commandId, globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ);
+            result = this->applyMutation(GlobalOffsetMutationDescriptor{
+                .commandId = globalOffsetDesc->commandId,
+                .globalOffset = {globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ},
+            });
+        }
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
         }
         next = extendedDesc->pNext;
     }
 
-    if (cooperativeKernelVariableDispatches.size() > 0) {
-        for (auto &varDispatch : cooperativeKernelVariableDispatches) {
-            if (varDispatch->getMaxCooperativeGroupCount() < varDispatch->getTotalGroupCount()) {
-                return ZE_RESULT_ERROR_UNSUPPORTED_SIZE;
+    return validateCooperativeKernelDispatches();
+}
+
+ze_result_t MutableCommandListImp::updateMutableCommands(const ze_mutable_commands_exp_desc_t *desc) {
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL updateMutableCommands cmdlist: %p\n", this);
+    const void *next = desc->pNext;
+    while (next != nullptr) {
+        ze_result_t result = ZE_RESULT_SUCCESS;
+        const ze_base_desc_t *extendedDesc = reinterpret_cast<const ze_base_desc_t *>(next);
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC) {
+            const ze_mutable_kernel_argument_exp_desc_t *apiKernelArgumentDesc = reinterpret_cast<const ze_mutable_kernel_argument_exp_desc_t *>(next);
+            result = this->applyMutation(KernelArgumentMutationDescriptor{
+                .commandId = apiKernelArgumentDesc->commandId,
+                .argIndex = apiKernelArgumentDesc->argIndex,
+                .argSize = apiKernelArgumentDesc->argSize,
+                .argValue = apiKernelArgumentDesc->pArgValue,
+            });
+        }
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC) {
+            const ze_mutable_group_count_exp_desc_t *groupCountDesc = reinterpret_cast<const ze_mutable_group_count_exp_desc_t *>(next);
+            result = this->applyMutation(GroupCountMutationDescriptor{
+                .commandId = groupCountDesc->commandId,
+                .groupCount = *groupCountDesc->pGroupCount,
+            });
+        }
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC) {
+            const ze_mutable_group_size_exp_desc_t *groupSizeDesc = reinterpret_cast<const ze_mutable_group_size_exp_desc_t *>(next);
+            result = this->applyMutation(GroupSizeMutationDescriptor{
+                .commandId = groupSizeDesc->commandId,
+                .groupSize = {groupSizeDesc->groupSizeX, groupSizeDesc->groupSizeY, groupSizeDesc->groupSizeZ},
+            });
+        }
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_MUTABLE_GLOBAL_OFFSET_EXP_DESC) {
+            const ze_mutable_global_offset_exp_desc_t *globalOffsetDesc = reinterpret_cast<const ze_mutable_global_offset_exp_desc_t *>(next);
+            result = this->applyMutation(GlobalOffsetMutationDescriptor{
+                .commandId = globalOffsetDesc->commandId,
+                .globalOffset = {globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ},
+            });
+        }
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
+        next = extendedDesc->pNext;
+    }
+
+    return validateCooperativeKernelDispatches();
+}
+
+ze_result_t MutableCommandListImp::updateMutableCommandForGraphNode(uint64_t commandId, ze_mutable_graph_node_exp_flags_t flags, const void *pUpdateDesc) {
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL updateMutableCommandForGraphNode cmdlist: %p commandId: %" PRIu64 " flags: %u\n", this, commandId, flags);
+    const void *next = pUpdateDesc;
+    while (next != nullptr) {
+        ze_result_t result = ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        const ze_base_desc_t *extendedDesc = reinterpret_cast<const ze_base_desc_t *>(next);
+        if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_KERNEL_ARGUMENT_EXP_DESC) {
+            const auto kernelArgumentDesc = reinterpret_cast<const ze_graph_node_update_kernel_argument_exp_desc_t *>(next);
+            result = this->applyMutation(KernelArgumentMutationDescriptor{
+                .commandId = commandId,
+                .argIndex = kernelArgumentDesc->argIndex,
+                .argSize = kernelArgumentDesc->argSize,
+                .argValue = kernelArgumentDesc->pArgValue,
+            });
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GROUP_COUNT_EXP_DESC) {
+            const auto groupCountDesc = reinterpret_cast<const ze_graph_node_update_group_count_exp_desc_t *>(next);
+            result = this->applyMutation(GroupCountMutationDescriptor{
+                .commandId = commandId,
+                .groupCount = groupCountDesc->groupCount,
+            });
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GROUP_SIZE_EXP_DESC) {
+            const auto groupSizeDesc = reinterpret_cast<const ze_graph_node_update_group_size_exp_desc_t *>(next);
+            result = this->applyMutation(GroupSizeMutationDescriptor{
+                .commandId = commandId,
+                .groupSize = {groupSizeDesc->groupSize.groupSizeX, groupSizeDesc->groupSize.groupSizeY, groupSizeDesc->groupSize.groupSizeZ},
+            });
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_GLOBAL_OFFSET_EXP_DESC) {
+            const auto globalOffsetDesc = reinterpret_cast<const ze_graph_node_update_global_offset_exp_desc_t *>(next);
+            result = this->applyMutation(GlobalOffsetMutationDescriptor{
+                .commandId = commandId,
+                .globalOffset = {globalOffsetDesc->offsetX, globalOffsetDesc->offsetY, globalOffsetDesc->offsetZ},
+            });
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_SIGNAL_EVENT_EXP_DESC) {
+            const auto signalEventDesc = reinterpret_cast<const ze_graph_node_update_signal_event_exp_desc_t *>(next);
+            result = this->updateMutableCommandSignalEvent(commandId, signalEventDesc->hEvent);
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_WAIT_EVENTS_EXP_DESC) {
+            const auto waitEventsDesc = reinterpret_cast<const ze_graph_node_update_wait_events_exp_desc_t *>(next);
+            result = this->updateMutableCommandWaitEvents(commandId, waitEventsDesc->numEvents, waitEventsDesc->phEvents);
+        } else if (extendedDesc->stype == ZE_STRUCTURE_TYPE_GRAPH_NODE_UPDATE_LAUNCH_KERNEL_EXP_DESC) {
+            const auto launchKernelDesc = reinterpret_cast<const ze_graph_node_update_launch_kernel_exp_desc_t *>(next);
+            result = this->applyLaunchKernelGraphNodeUpdate(commandId, getEffectiveMutableFlags(static_cast<MutableFlags>(flags)), *launchKernelDesc);
+        }
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
+        next = extendedDesc->pNext;
+    }
+
+    return validateCooperativeKernelDispatches();
+}
+
+auto MutableCommandListImp::applyLaunchKernelGraphNodeUpdate(uint64_t commandId, MutableFlags flags, const ze_graph_node_update_launch_kernel_exp_desc_t &updateDesc) -> ze_result_t {
+    if (kernelInstructionMutationEnabled(flags) && (nullptr != updateDesc.hKernel)) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+
+    if (0u != (flags & MutableFlag::kernelArgument)) {
+        const auto &kernelArguments = getVariableDescriptorContainer(this->kernelMutations[(commandId - 1)])->kernelArguments;
+        if ((false == kernelArguments.empty()) && ((nullptr == updateDesc.pArgSizes) || (nullptr == updateDesc.pArgValues))) {
+            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+        }
+        for (uint32_t argIndex = 0; argIndex < static_cast<uint32_t>(kernelArguments.size()); ++argIndex) {
+            if (nullptr == kernelArguments[argIndex].kernelArgumentVariable) {
+                continue;
+            }
+            auto result = this->applyMutation(KernelArgumentMutationDescriptor{
+                .commandId = commandId,
+                .argIndex = argIndex,
+                .argSize = updateDesc.pArgSizes[argIndex],
+                .argValue = updateDesc.pArgValues[argIndex],
+            });
+            if (result != ZE_RESULT_SUCCESS) {
+                return result;
             }
         }
     }
 
+    if (0u != (flags & MutableFlag::groupSize)) {
+        auto result = this->applyMutation(GroupSizeMutationDescriptor{
+            .commandId = commandId,
+            .groupSize = {updateDesc.groupSize.groupSizeX, updateDesc.groupSize.groupSizeY, updateDesc.groupSize.groupSizeZ},
+        });
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
+    }
+
+    if (0u != (flags & MutableFlag::groupCount)) {
+        auto result = this->applyMutation(GroupCountMutationDescriptor{
+            .commandId = commandId,
+            .groupCount = updateDesc.groupCount,
+        });
+        if (result != ZE_RESULT_SUCCESS) {
+            return result;
+        }
+    }
+
+    return ZE_RESULT_SUCCESS;
+}
+
+auto MutableCommandListImp::applyMutation(const KernelArgumentMutationDescriptor &mutation) -> ze_result_t {
+    AppendKernelMutation &selectedAppend = this->kernelMutations[(mutation.commandId - 1)];
+    auto currentVariables = getVariableDescriptorContainer(selectedAppend);
+    if (mutation.argIndex + 1 > currentVariables->kernelArguments.size()) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    KernelArgumentVariableDescriptor &kernelArgDesc = currentVariables->kernelArguments[mutation.argIndex];
+    UNRECOVERABLE_IF(kernelArgDesc.argIndex != mutation.argIndex);
+    if (kernelArgDesc.kernelArgumentVariable == nullptr) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    auto result = kernelArgDesc.kernelArgumentVariable->setValue(mutation.argSize, 0, mutation.argValue);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
+    this->updatedCommandList = true;
+    if (kernelArgDesc.kernelArgumentVariable->getType() == VariableType::slmBuffer && kernelArgDesc.kernelArgumentVariable->isCooperativeVariable()) {
+        this->cooperativeKernelVariableDispatches.insert(kernelArgDesc.kernelArgumentVariable->getInitialVariableDispatch());
+    }
+    if (base->getFlatCapture()) {
+        base->getFlatCapture()->updateKernelArgument(mutation.commandId, mutation.argIndex, mutation.argSize, mutation.argValue);
+    }
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update kernel arg commandId: %" PRIu64 " argument idx: %u, size: %zu, val: %p\n",
+                 mutation.commandId, mutation.argIndex, mutation.argSize, kernelArgDesc.kernelArgumentVariable->getDesc().argValue);
+    return ZE_RESULT_SUCCESS;
+}
+
+auto MutableCommandListImp::applyMutation(const GroupCountMutationDescriptor &mutation) -> ze_result_t {
+    AppendKernelMutation &selectedAppend = this->kernelMutations[(mutation.commandId - 1)];
+    auto currentVariables = getVariableDescriptorContainer(selectedAppend);
+    if (currentVariables->groupCount == nullptr) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    auto result = currentVariables->groupCount->setValue(sizeof(ze_group_count_t), 0, &mutation.groupCount);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
+    this->updatedCommandList = true;
+    if (currentVariables->groupCount->isCooperativeVariable()) {
+        this->cooperativeKernelVariableDispatches.insert(currentVariables->groupCount->getInitialVariableDispatch());
+    }
+    if (base->getFlatCapture()) {
+        base->getFlatCapture()->updateKernelGroupCount(mutation.commandId, &mutation.groupCount);
+    }
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update group count commandId: %" PRIu64 " x: %u y: %u z: %u\n",
+                 mutation.commandId, mutation.groupCount.groupCountX, mutation.groupCount.groupCountY, mutation.groupCount.groupCountZ);
+    return ZE_RESULT_SUCCESS;
+}
+
+auto MutableCommandListImp::applyMutation(const GroupSizeMutationDescriptor &mutation) -> ze_result_t {
+    AppendKernelMutation &selectedAppend = this->kernelMutations[(mutation.commandId - 1)];
+    auto currentVariables = getVariableDescriptorContainer(selectedAppend);
+    if (currentVariables->groupSize == nullptr) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    auto result = currentVariables->groupSize->setValue(sizeof(mutation.groupSize), 0, mutation.groupSize);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
+    this->updatedCommandList = true;
+    if (currentVariables->groupSize->isCooperativeVariable()) {
+        this->cooperativeKernelVariableDispatches.insert(currentVariables->groupSize->getInitialVariableDispatch());
+    }
+    if (base->getFlatCapture()) {
+        base->getFlatCapture()->updateKernelGroupSize(mutation.commandId, mutation.groupSize);
+    }
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update group size commandId: %" PRIu64 " x: %u y: %u z: %u\n",
+                 mutation.commandId, mutation.groupSize[0], mutation.groupSize[1], mutation.groupSize[2]);
+    return ZE_RESULT_SUCCESS;
+}
+
+auto MutableCommandListImp::applyMutation(const GlobalOffsetMutationDescriptor &mutation) -> ze_result_t {
+    AppendKernelMutation &selectedAppend = this->kernelMutations[(mutation.commandId - 1)];
+    auto currentVariables = getVariableDescriptorContainer(selectedAppend);
+    if (currentVariables->globalOffset == nullptr) {
+        return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+    }
+    auto result = currentVariables->globalOffset->setValue(sizeof(mutation.globalOffset), 0, mutation.globalOffset);
+    if (result != ZE_RESULT_SUCCESS) {
+        return result;
+    }
+    this->updatedCommandList = true;
+    if (base->getFlatCapture()) {
+        base->getFlatCapture()->updateKernelGlobalOffset(mutation.commandId, mutation.globalOffset);
+    }
+    PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL update global offset commandId: %" PRIu64 " x: %u y: %u z: %u\n",
+                 mutation.commandId, mutation.globalOffset[0], mutation.globalOffset[1], mutation.globalOffset[2]);
+    return ZE_RESULT_SUCCESS;
+}
+
+auto MutableCommandListImp::validateCooperativeKernelDispatches() const -> ze_result_t {
+    for (const auto &varDispatch : this->cooperativeKernelVariableDispatches) {
+        if (varDispatch->getMaxCooperativeGroupCount() < varDispatch->getTotalGroupCount()) {
+            return ZE_RESULT_ERROR_UNSUPPORTED_SIZE;
+        }
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -596,13 +791,19 @@ ze_result_t MutableCommandListImp::updateMutableCommandWaitEvents(uint64_t comma
 ze_result_t MutableCommandListImp::updateMutableCommandKernels(uint32_t numKernels, uint64_t *pCommandId, ze_kernel_handle_t *phKernels) {
     PRINT_STRING(NEO::debugManager.flags.PrintMclData.get(), stderr, "MCL updateMutableCommandKernels cmdlist: %p numKernels: %u\n", this, numKernels);
     for (uint32_t id = 0; id < numKernels; id++) {
+        auto kernelGroup = this->kernelMutations[(pCommandId[id] - 1)].kernelGroup;
+        if (kernelGroup == nullptr) {
+            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+        }
+        if (!kernelGroup->isKernelInGroup(Kernel::fromHandle(phKernels[id]))) {
+            return ZE_RESULT_ERROR_INVALID_KERNEL_HANDLE;
+        }
+    }
+    for (uint32_t id = 0; id < numKernels; id++) {
         auto commandId = pCommandId[id];
         auto kernelHandle = phKernels[id];
         auto kernel = Kernel::fromHandle(kernelHandle);
         auto kernelGroup = this->kernelMutations[(commandId - 1)].kernelGroup;
-        if (kernelGroup == nullptr) {
-            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-        }
 
         auto oldMutableKernel = kernelGroup->getCurrentMutableKernel();
         // when old mutable kernel handle is the same as new, then skip mutation
@@ -619,7 +820,7 @@ ze_result_t MutableCommandListImp::updateMutableCommandKernels(uint32_t numKerne
             oldMutableKernel->updateResidencySnapshotContainer();
             auto &residencyContainer = oldMutableKernel->getKernelResidencySnapshotContainer();
             for (auto resource : residencyContainer) {
-                removeFromResidencyContainer(resource, false);
+                removeFromResidencyContainer(resource, nullptr);
             }
         }
         // remove old kernel arguments (buffers) from mutable residency and reset variables
@@ -632,7 +833,7 @@ ze_result_t MutableCommandListImp::updateMutableCommandKernels(uint32_t numKerne
                 auto &varDescriptor = kernelArgVarDesc.kernelArgumentVariable->getDesc();
                 if (varDescriptor.type == VariableType::buffer) {
                     if (varDescriptor.bufferAlloc != nullptr) {
-                        removeFromResidencyContainer(varDescriptor.bufferAlloc, false);
+                        removeFromResidencyContainer(varDescriptor.bufferAlloc, nullptr);
                     }
                     kernelArgVarDesc.kernelArgumentVariable->resetBufferVariable();
                 }
@@ -690,7 +891,7 @@ ze_result_t MutableCommandListImp::updateMutableCommandKernels(uint32_t numKerne
             newMutableKernel->makeKernelResidencySnapshotContainer(false);
             auto &residencyContainer = newMutableKernel->getKernelResidencySnapshotContainer();
             for (auto resource : residencyContainer) {
-                addToResidencyContainer(resource, false);
+                addToResidencyContainer(resource, nullptr);
             }
         }
 
@@ -706,13 +907,9 @@ ze_result_t MutableCommandListImp::updateMutableCommandKernels(uint32_t numKerne
     return ZE_RESULT_SUCCESS;
 }
 
-void MutableCommandListImp::addAsyncMutationElement(uint64_t gpuDestination, void *hostSource, size_t size, bool redirectToCopyOffload) {
-    if (redirectToCopyOffload) {
-        auto copyOffloadSubCmdList = this->base->getCopyOffloadSubCmdList();
-        UNRECOVERABLE_IF(copyOffloadSubCmdList == nullptr);
-        auto mutableCopyOffloadSubCmdList = static_cast<MutableCommandList *>(copyOffloadSubCmdList->asMutable());
-        UNRECOVERABLE_IF(mutableCopyOffloadSubCmdList == nullptr);
-        mutableCopyOffloadSubCmdList->addAsyncMutationElement(gpuDestination, hostSource, size, false);
+void MutableCommandListImp::addAsyncMutationElement(uint64_t gpuDestination, void *hostSource, size_t size, CommandList *copyOffloadSubCmdList) {
+    if (copyOffloadSubCmdList != nullptr) {
+        asMutableCopyOffloadSubCmdList(copyOffloadSubCmdList)->addAsyncMutationElement(gpuDestination, hostSource, size, nullptr);
     } else {
         base->getAsyncPatchContainer().push_back({gpuDestination, hostSource, size});
     }

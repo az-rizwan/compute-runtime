@@ -90,6 +90,10 @@ CRITEST_F(CriProductHelper, givenProductHelperWhenGettingMinMiddleSizeForBuiltin
     EXPECT_EQ(32 * MemoryConstants::megaByte, productHelper->getMinMiddleSizeForBuiltinBufferCopyWith8ByteAccess());
 }
 
+CRITEST_F(CriProductHelper, givenProductHelperWhenGettingMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSizeThen40MegaBytesIsReturned) {
+    EXPECT_EQ(40 * MemoryConstants::megaByte, productHelper->getMinMiddleSizeForBuiltinBufferCopyWithMaxGroupSize());
+}
+
 CRITEST_F(CriProductHelper, givenProductHelperWhenAdjustingEnginesGroupThenChangeEngineGroupToCopyFromLinkedCopyOnly) {
     for (uint32_t engineGroupIt = static_cast<uint32_t>(EngineGroupType::compute); engineGroupIt < static_cast<uint32_t>(EngineGroupType::maxEngineGroups); engineGroupIt++) {
         auto engineGroupType = static_cast<EngineGroupType>(engineGroupIt);
@@ -197,16 +201,8 @@ CRITEST_F(CriProductHelper, givenGrfCount160Or192WhenCallAdjustMaxThreadsPerThre
     }
 }
 
-CRITEST_F(CriProductHelper, givenProductHelperWhenAskingShouldRegisterEnqueuedWalkerWithProfilingThenTrueReturned) {
-    EXPECT_TRUE(productHelper->shouldRegisterEnqueuedWalkerWithProfiling());
-}
-
 CRITEST_F(CriProductHelper, givenProductHelperWhenCheckingInitializeInternalEngineImmediatelyThenCorrectValueIsReturned) {
     EXPECT_FALSE(productHelper->initializeInternalEngineImmediately());
-}
-
-CRITEST_F(CriProductHelper, givenProductHelperWhenCheckingIsLEOSupportedThenReturnTrue) {
-    EXPECT_TRUE(productHelper->isLEOSupported());
 }
 
 CRITEST_F(CriProductHelper, givenProductHelperWhenCheckingStagingBuffersThenEnabledButNotFor2MBAlignedHostPtr) {
@@ -219,22 +215,69 @@ CRITEST_F(CriProductHelper, givenProductHelperWhenGetCpuCopyThresholdThenReturnC
 
     EXPECT_EQ(4 * MemoryConstants::kiloByte, productHelper->getCpuCopyThreshold(TransferType::deviceUsmToDeviceUsm));
     EXPECT_EQ(4 * MemoryConstants::kiloByte, productHelper->getCpuCopyThreshold(TransferType::deviceUsmToHostUsm));
-    EXPECT_EQ(64 * MemoryConstants::kiloByte, productHelper->getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm));
+    EXPECT_EQ(4 * MemoryConstants::kiloByte, productHelper->getCpuCopyThreshold(TransferType::deviceUsmToHostNonUsm));
 
     EXPECT_EQ(64 * MemoryConstants::kiloByte, productHelper->getCpuCopyThreshold(TransferType::hostUsmToDeviceUsm));
     EXPECT_EQ(1 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostUsmToHostUsm));
     EXPECT_EQ(64 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostUsmToHostNonUsm));
 
-    EXPECT_EQ(10 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm));
+    EXPECT_EQ(3 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostNonUsmToDeviceUsm));
     EXPECT_EQ(64 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostNonUsmToHostUsm));
     EXPECT_EQ(64 * MemoryConstants::megaByte, productHelper->getCpuCopyThreshold(TransferType::hostNonUsmToHostNonUsm));
 
     EXPECT_EQ(0u, productHelper->getCpuCopyThreshold(TransferType::sharedUsmToSharedUsm));
 }
 
+CRITEST_F(CriProductHelper, givenProductHelperWhenGetCpuCopyThresholdForNonStagedHostPtrThenReturnHigherNonUsmThresholds) {
+    EXPECT_EQ(256 * MemoryConstants::kiloByte, productHelper->getCpuCopyThresholdForNonStagedHostPtr(TransferType::deviceUsmToHostNonUsm));
+    EXPECT_EQ(8 * MemoryConstants::megaByte, productHelper->getCpuCopyThresholdForNonStagedHostPtr(TransferType::hostNonUsmToDeviceUsm));
+
+    constexpr TransferType otherTransferTypes[] = {
+        TransferType::unknown,
+        TransferType::deviceUsmToDeviceUsm,
+        TransferType::deviceUsmToHostUsm,
+        TransferType::hostUsmToDeviceUsm,
+        TransferType::hostUsmToHostUsm,
+        TransferType::hostUsmToHostNonUsm,
+        TransferType::hostNonUsmToHostUsm,
+        TransferType::hostNonUsmToHostNonUsm,
+        TransferType::sharedUsmToSharedUsm};
+
+    for (auto transferType : otherTransferTypes) {
+        EXPECT_EQ(productHelper->getCpuCopyThreshold(transferType), productHelper->getCpuCopyThresholdForNonStagedHostPtr(transferType));
+    }
+}
+
 CRITEST_F(CriProductHelper, givenProductHelperWhenAskingIfWriteSplitIsRequiredThenTrueReturned) {
     EXPECT_FALSE(productHelper->isWriteSplitRequired(false));
     EXPECT_TRUE(productHelper->isWriteSplitRequired(true));
+}
+
+CRITEST_F(CriProductHelper, givenCriWhenGettingBcsSplitSettingsThenSplitIsEnabledOnTwoCopyEnginesUsedForReads) {
+    constexpr auto readEnginesMask = 0b1010u;
+
+    auto bcsSplitSettings = productHelper->getBcsSplitSettings(pInHwInfo);
+
+    EXPECT_TRUE(bcsSplitSettings.enabled);
+    EXPECT_EQ(readEnginesMask, bcsSplitSettings.allEngines.to_ulong());
+    EXPECT_EQ(readEnginesMask, bcsSplitSettings.h2dEngines.to_ulong());
+    EXPECT_EQ(readEnginesMask, bcsSplitSettings.d2hEngines.to_ulong());
+    EXPECT_EQ(1u, bcsSplitSettings.perEngineMaxSize);
+    EXPECT_EQ(2u, bcsSplitSettings.minRequiredTotalCsrCount);
+    EXPECT_EQ(1u, bcsSplitSettings.requiredTileCount);
+    EXPECT_TRUE(bcsSplitSettings.copyOffloadOnly);
+}
+
+CRITEST_F(CriProductHelper, givenCriWhenAskingForDedicatedHighPriorityCopyEngineSupportThenReturnFalseByDefaultAndRespectDebugFlag) {
+    DebugManagerStateRestore restorer;
+
+    EXPECT_FALSE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
+
+    debugManager.flags.SkipHpBcsInitialization.set(0);
+    EXPECT_TRUE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
+
+    debugManager.flags.SkipHpBcsInitialization.set(1);
+    EXPECT_FALSE(productHelper->isDedicatedHighPriorityCopyEngineSupported());
 }
 
 CRITEST_F(CriProductHelper, givenCriWhenAskingForRegularCmdListDualStreamCopyOffloadSupportThenReturnTrueByDefaultAndRespectDebugFlag) {
@@ -247,20 +290,4 @@ CRITEST_F(CriProductHelper, givenCriWhenAskingForRegularCmdListDualStreamCopyOff
 
     debugManager.flags.OverrideDualStreamCopyOffloadForRegularSupport.set(1);
     EXPECT_TRUE(productHelper->isDualStreamCopyOffloadForRegularCmdListSupported());
-}
-
-CRITEST_F(CriProductHelper, givenCriWhenAskingForGraphPatchPreambleBarrierSupportThenReturnTrueByDefaultAndRespectDebugFlag) {
-    DebugManagerStateRestore restorer;
-
-    EXPECT_TRUE(productHelper->isGraphPatchPreambleBarrierSupported());
-
-    debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(0);
-    EXPECT_FALSE(productHelper->isGraphPatchPreambleBarrierSupported());
-
-    debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(1);
-    EXPECT_TRUE(productHelper->isGraphPatchPreambleBarrierSupported());
-}
-
-CRITEST_F(CriProductHelper, givenCriWhenAskingIfDirectSubmissionContextGroupIdleDetectionIsEnabledThenFalseReturned) {
-    EXPECT_FALSE(productHelper->isDirectSubmissionContextGroupIdleDetectionEnabled());
 }

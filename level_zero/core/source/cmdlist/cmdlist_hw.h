@@ -52,6 +52,7 @@ struct ResolveAlignedAllocationFlags {
     bool sharedSystemEnabled = false;
     bool hostCopyAllowed = false;
     bool copyOffload = false;
+    bool checkRemoteRead = false;
 };
 
 struct AlignedAllocationData {
@@ -328,7 +329,7 @@ struct CommandListCoreFamily : public CommandList {
 
     COLD_SECTION void appendBlitPauseCommands(bool beforeBlit, bool copyOffloadOperation);
     NEO::PauseOnGpuProperties::PauseSelection selectBlitPauses(bool copyOffloadOperation) const;
-    COLD_SECTION void programPauseOnEnqueueCommands(std::list<void *> &additionalCommands, const NEO::PauseOnGpuProperties::PauseSelection &pauseSelection);
+    COLD_SECTION void programPauseOnEnqueueCommands(void *beforeWorkloadCommands, void *afterWorkloadCommands);
 
     MOCKABLE_VIRTUAL ze_result_t appendMemoryCopyBlit(uintptr_t dstPtr,
                                                       NEO::GraphicsAllocation *dstPtrAlloc,
@@ -413,7 +414,7 @@ struct CommandListCoreFamily : public CommandList {
     void appendWaitOnSingleEvent(Event *event, CommandToPatchContainer *outWaitCmds, bool relaxedOrderingAllowed, bool dualStreamCopyOffload);
 
     void appendSdiInOrderCounterSignalling(uint64_t baseGpuVa, uint64_t signalValue, bool copyOffloadOperation);
-    void appendSignalAggregatedEventAtomic(Event &event, bool dualStreamCopyOffload);
+    void appendSignalAggregatedEventAtomic(Event &event, bool dualStreamCopyOffload, uint64_t forceIncValue);
 
     ze_result_t prepareIndirectParams(const ze_group_count_t *threadGroupDimensions);
     void updateStreamPropertiesForRegularCommandLists(Kernel &kernel, bool isCooperative, const ze_group_count_t &threadGroupDimensions, bool isIndirect);
@@ -424,9 +425,11 @@ struct CommandListCoreFamily : public CommandList {
 
     size_t getTotalSizeForCopyRegion(const ze_copy_region_t *region, uint32_t pitch, uint32_t slicePitch);
     bool isAppendSplitNeeded(void *dstPtr, const void *srcPtr, size_t size, NEO::TransferDirection &directionOut);
-    bool isAppendSplitNeeded(NEO::MemoryPool dstPool, NEO::MemoryPool srcPool, size_t size, NEO::TransferDirection &directionOut, bool remoteCopy);
+    bool isAppendSplitNeeded(bool dstLocal, bool srcLocal, size_t size, NEO::TransferDirection &directionOut, bool dstRemote, bool srcRemote);
     bool isRemoteAlloc(NEO::SvmAllocationData *allocData) const;
     bool isDstSystemOrRemoteAlloc(NEO::SvmAllocationData *allocData) const;
+    static bool isRemoteReadDenied(const NEO::SvmAllocationData *allocData);
+    bool isCopyOffloadWriteOutsideOfDevice(const NEO::GraphicsAllocation *explicitDstAlloc, NEO::SvmAllocationData *dstAllocData) const;
 
     void applyMemoryRangesBarrier(uint32_t numRanges, const size_t *pRangeSizes,
                                   const void **pRanges);
@@ -456,6 +459,7 @@ struct CommandListCoreFamily : public CommandList {
     AlignedAllocationData alignCachedHostAllocationData(NEO::GraphicsAllocation *cachedHostAlloc, uintptr_t sourcePtr, size_t sshAlignmentOffset);
     void addVirtualReservationToResidency(NEO::SvmAllocationData *svmAlloc, const void *buffer, uint64_t bufferSize);
     size_t getAllocationOffsetForAppendBlitFill(void *ptr, NEO::GraphicsAllocation &gpuAllocation);
+    static uint64_t getOffsetFromAllocationBase(const AlignedAllocationData &allocationData);
     MOCKABLE_VIRTUAL uint32_t getRegionOffsetForAppendMemoryCopyBlitRegion(AlignedAllocationData *allocationData);
     void handlePostSubmissionState();
 
@@ -473,8 +477,8 @@ struct CommandListCoreFamily : public CommandList {
     bool eventSignalPipeControl(bool splitKernel, bool dcFlush) const {
         return splitKernel || compactL3FlushEvent(dcFlush);
     }
-    MOCKABLE_VIRTUAL void allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse);
-    virtual void allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread);
+    MOCKABLE_VIRTUAL ze_result_t allocateOrReuseKernelPrivateMemory(Kernel *kernel, uint32_t sizePerHwThread, NEO::PrivateAllocsToReuseContainer &privateAllocsToReuse);
+    virtual ze_result_t allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread);
     CmdListEventOperation estimateEventPostSync(Event *event, uint32_t operations);
     void dispatchPostSyncCopy(uint64_t gpuAddress, uint32_t value, bool workloadPartition, void **outCmdBuffer);
     void dispatchPostSyncCompute(uint64_t gpuAddress, uint32_t value, bool workloadPartition, void **outCmdBuffer);
@@ -495,7 +499,7 @@ struct CommandListCoreFamily : public CommandList {
     virtual bool isRelaxedOrderingDispatchAllowed(uint32_t numWaitEvents, bool copyOffload) { return false; }
     virtual void setupFlushMethod(const NEO::RootDeviceEnvironment &rootDeviceEnvironment) {}
     bool canSkipInOrderEventWait(Event &event, bool ignorCbEventBoundToCmdList) const;
-    bool handleInOrderImplicitDependencies(bool relaxedOrderingAllowed, bool dualStreamCopyOffloadOperation);
+    ze_result_t handleInOrderImplicitDependencies(bool relaxedOrderingAllowed, bool dualStreamCopyOffloadOperation, bool &inOrderDependenciesSent);
     bool isQwordInOrderCounter() const { return GfxFamily::isQwordInOrderCounter; }
     bool isInOrderNonWalkerSignalingRequired(const Event *event) const;
     void appendFullSynchronizedDispatchInit();
@@ -526,9 +530,9 @@ struct CommandListCoreFamily : public CommandList {
     virtual uint64_t getPrefetchCmdId() const { return std::numeric_limits<uint64_t>::max(); }
     virtual uint32_t getIohSizeForPrefetch(const Kernel &kernel, uint32_t reserveExtraSpace) const;
     std::pair<NEO::GraphicsAllocation *, size_t> getIohAllocationAndOffsetForPrefetch(const Kernel &kernel, uint32_t reserveExtraSpace, bool isThreadDataMapAllowed, bool &outThreadDataCacheHit);
-    virtual size_t ensureCmdBufferSpaceForPrefetch() { return 0; }
-    void patchKernelProperties(CmdListKernelLaunchParams &launchParams, Kernel &kernel, const ze_group_count_t &threadGroupDimensions);
-    bool transferDirectionRequiresBcsSplit(NEO::TransferDirection direction) const;
+    virtual size_t ensureCmdBufferSpaceForPrefetch(const NEO::GraphicsAllocation &iohAllocation, size_t iohOffset) { return 0; }
+    ze_result_t patchKernelProperties(CmdListKernelLaunchParams &launchParams, Kernel &kernel, const ze_group_count_t &threadGroupDimensions);
+    bool transferDirectionRequiresBcsSplit(NEO::TransferDirection direction, bool isRemoteRead) const;
     std::optional<SWTagScope<GfxFamily>> emplaceSWTagScope(const char *callName, NEO::SWTags::CounterType counterType = NEO::SWTags::CounterType::none);
     size_t getDefaultMinBcsSplitSize() const;
     void calculateHostFunctionsPatchSize();
@@ -554,14 +558,15 @@ struct CommandListCoreFamily : public CommandList {
 
     void setupFlagsForBcsSplit(CmdListMemoryCopyParams &memoryCopyParams, bool &hasStallingCmds, bool &copyOffloadFlush, const void *srcPtr, void *dstPtr, size_t srcSize, size_t dstSize);
 
-    bool beginCopyOffloadStreamRecording(bool copyOffloadOperation);
+    void signalInOrderCounterForCrossEngineWait(bool forceSignal);
+    bool beginCopyOffloadStreamRecording(bool copyOffloadOperation, bool writeOutsideOfDevice);
     void endCopyOffloadStreamRecording();
     void appendWaitOnCopyOffloadStreamCompletion();
 
     // Regular cmd list records dual stream copy offload operations into separate copy engine command stream
     class CopyOffloadStreamScope : NEO::NonCopyableAndNonMovableClass {
       public:
-        CopyOffloadStreamScope(CommandListCoreFamily &cmdList, CmdListMemoryCopyParams &memoryCopyParams);
+        CopyOffloadStreamScope(CommandListCoreFamily &cmdList, CmdListMemoryCopyParams &memoryCopyParams, bool writeOutsideOfDevice);
         ~CopyOffloadStreamScope() {
             if (active) {
                 cmdList.endCopyOffloadStreamRecording();
@@ -574,6 +579,7 @@ struct CommandListCoreFamily : public CommandList {
     };
 
     NEO::PauseOnGpuProperties::PendingSubmissionPauses pendingSubmissionPauses{};
+    std::vector<EventData> queryKernelTimestampsHostData;
     bool latestOperationHasCbEventWithProfiling = false;
     bool latestOperationRequiredNonWalkerInOrderCmdsChaining = false;
     bool latestOperationIsComputeWalker = false;

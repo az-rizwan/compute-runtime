@@ -23,6 +23,7 @@ class InOrderExecEventHelper;
 } // namespace NEO
 
 namespace L0 {
+struct CommandList;
 struct Event;
 } // namespace L0
 
@@ -90,6 +91,7 @@ struct EventValueProperties {
     uint32_t packetCount = 0;
     uint32_t waitPackets = 0;
     uint32_t inOrderAllocationOffset = 0;
+    uint32_t inOrderHostCounterSlot = 0;
 
     bool counterBasedEvent = false;
     bool inOrderIncrementEvent = false;
@@ -110,7 +112,7 @@ struct SlmValueProperties {
     SlmOffset slmSize = 0;
     SlmOffset slmOffsetValue = 0;
     SlmOffset slmBaseOffset = undefined<SlmOffset>;
-    uint8_t slmAlignment = 0;
+    uint16_t slmAlignment = 0;
 };
 
 struct KernelDispatchProperties {
@@ -135,6 +137,7 @@ struct VariableDescriptor {
     GpuAddress bufferGpuAddress = undefined<GpuAddress>;
     NEO::GraphicsAllocation *bufferAlloc = nullptr;
     const void *argValue = reinterpret_cast<void *>(undefined<size_t>);
+    CommandList *copyOffloadSubCmdList = nullptr;
 
     EventValueProperties eventValue;
     SlmValueProperties slmValue;
@@ -153,7 +156,6 @@ struct VariableDescriptor {
     bool immediateValueChunks = false;
     bool apiVariable = false;
     bool asyncMutation = false;
-    bool copyOffloadActive = false;
 };
 
 struct Variable : public VariableHandle {

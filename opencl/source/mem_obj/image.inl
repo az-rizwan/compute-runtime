@@ -33,8 +33,9 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
     auto &gfxCoreHelper = rootDeviceEnvironment.getHelper<GfxCoreHelper>();
 
     const bool usesReducedSurfaceState = gfxCoreHelper.isReducedSurfaceStateInUse(rootDeviceEnvironment);
-    RENDER_SURFACE_STATE localSurfaceState = GfxFamily::cmdInitRenderSurfaceState;
+    RENDER_SURFACE_STATE localSurfaceState;
     auto surfaceState = usesReducedSurfaceState ? &localSurfaceState : reinterpret_cast<RENDER_SURFACE_STATE *>(memory);
+    *surfaceState = GfxFamily::cmdInitRenderSurfaceState;
 
     auto graphicsAllocation = multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndex);
     auto gmm = graphicsAllocation->getDefaultGmm();
@@ -49,7 +50,7 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
     uint32_t renderTargetViewExtent = 0;
     uint32_t minArrayElement = 0;
 
-    ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(surfaceState, imgInfo, graphicsAllocation->getDefaultGmm(), *gmmHelper, cubeFaceIndex, graphicsAllocation->getGpuAddress(), surfaceOffsets, isNV12Image(&this->getImageFormat()), minArrayElement, renderTargetViewExtent);
+    ImageSurfaceStateHelper<GfxFamily>::setImageSurfaceState(surfaceState, imgInfo, *gmm, *gmmHelper, cubeFaceIndex, graphicsAllocation->getGpuAddress(), surfaceOffsets, isNV12Image(&this->getImageFormat()), minArrayElement, renderTargetViewExtent);
 
     uint32_t depth = 0;
 
@@ -75,7 +76,7 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
     uint32_t mipCount = this->mipCount > 0 ? this->mipCount - 1 : 0;
     surfaceState->setSurfaceMinLOD(this->baseMipLevel + mipLevel);
     surfaceState->setMIPCountLOD(mipCount);
-    ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(surfaceState, gmm);
+    ImageSurfaceStateHelper<GfxFamily>::setMipTailStartLOD(surfaceState, *gmm);
 
     cl_channel_order imgChannelOrder = getSurfaceFormatInfo().oclImageFormat.image_channel_order;
     int shaderChannelValue = ImageHw<GfxFamily>::getShaderChannelValue(RENDER_SURFACE_STATE::SHADER_CHANNEL_SELECT_RED, imgChannelOrder);
@@ -104,8 +105,8 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
     } else {
         EncodeSurfaceState<GfxFamily>::disableCompressionFlags(surfaceState);
     }
-    appendSurfaceStateDepthParams(surfaceState, gmm);
-    EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(surfaceState, graphicsAllocation, gmmHelper, isImageFromBuffer(),
+    appendSurfaceStateDepthParams(surfaceState, *gmm);
+    EncodeSurfaceState<GfxFamily>::appendImageCompressionParams(surfaceState, graphicsAllocation, isImageFromBuffer(),
                                                                 this->plane);
 
     adjustDepthLimitations(surfaceState, minArrayElement, renderTargetViewExtent, depth, mipCount, is3DUAVOrRTV);
@@ -133,8 +134,10 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
         inputs.compressionFormat = NEO::getSurfaceStateCompressionFormatIfSupported(*surfaceState);
         inputs.isNV12Format = isNV12Image(&this->getImageFormat());
         inputs.isDepthStencilResource = surfaceState->getDepthStencilResource();
-        inputs.multisampleControlSurfacePresent =
-            (inputs.numberOfMultisamples > 0u) && (surfaceState->getAuxiliarySurfaceBaseAddress() != 0u);
+        inputs.multisampleControlSurfaceAddress =
+            (inputs.numberOfMultisamples > 0u)
+                ? ImageHelper::getMultisampleControlSurfaceAddress(*graphicsAllocation, getMcsAllocation(), getIsUnifiedMcsSurface())
+                : 0u;
         inputs.surfaceMinLOD = this->baseMipLevel + mipLevel;
         inputs.mipCountLOD = mipCount;
 
@@ -153,7 +156,7 @@ void ImageHw<GfxFamily>::setImageArg(void *memory, bool setAsMediaBlockImage, ui
         inputs.encryptedData = (surfaceState->getMemoryObjectControlState() & 0x1u) != 0u;
 
         gfxCoreHelper.encodeImageSurfaceState(memory, inputs);
-        gfxCoreHelper.applyImageSurfaceStateMipAndMediaBlock(memory, imgInfo, gmm, this->baseMipLevel + mipLevel, setAsMediaBlockImage, rootDeviceEnvironment);
+        gfxCoreHelper.applyImageSurfaceStateMipAndMediaBlock(memory, imgInfo, *gmm, this->baseMipLevel + mipLevel, setAsMediaBlockImage, rootDeviceEnvironment);
     }
 }
 
@@ -189,7 +192,7 @@ void ImageHw<GfxFamily>::appendSurfaceStateParams(RENDER_SURFACE_STATE *surfaceS
 }
 
 template <typename GfxFamily>
-inline void ImageHw<GfxFamily>::appendSurfaceStateDepthParams(RENDER_SURFACE_STATE *surfaceState, Gmm *gmm) {
+inline void ImageHw<GfxFamily>::appendSurfaceStateDepthParams(RENDER_SURFACE_STATE *surfaceState, const Gmm &gmm) {
 }
 
 template <typename GfxFamily>

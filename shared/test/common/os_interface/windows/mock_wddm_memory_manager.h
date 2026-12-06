@@ -28,6 +28,7 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     using BaseClass::allocatePhysicalDeviceMemory;
     using BaseClass::allocatePhysicalHostMemory;
     using BaseClass::allocatePhysicalLocalDeviceMemory;
+    using BaseClass::allocateUSMHostGraphicsMemory;
     using BaseClass::allRegisteredEngines;
     using BaseClass::createBufferAllocationFromSection;
     using BaseClass::createGraphicsAllocation;
@@ -39,9 +40,11 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     using BaseClass::localMemorySupported;
     using BaseClass::mapGpuVirtualAddress;
     using BaseClass::mapPhysicalDeviceMemoryToVirtualMemory;
+    using BaseClass::mapPhysicalHostMemoryToCpuAddress;
     using BaseClass::mapPhysicalHostMemoryToVirtualMemory;
     using BaseClass::supportsMultiStorageResources;
     using BaseClass::unMapPhysicalDeviceMemoryFromVirtualMemory;
+    using BaseClass::unmapPhysicalHostMemoryFromCpuAddress;
     using BaseClass::unMapPhysicalHostMemoryFromVirtualMemory;
     using MemoryManagerCreate<WddmMemoryManager>::MemoryManagerCreate;
     using BaseClass::executionEnvironment;
@@ -64,9 +67,9 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     }
 
     size_t hugeGfxMemoryChunkSize = BaseClass::getHugeGfxMemoryChunkSize(preferredAllocationMethod, false);
-    size_t getHugeGfxMemoryChunkSize(GfxMemoryAllocationMethod allocationMethod, bool isLocalMemory) const override {
+    size_t getHugeGfxMemoryChunkSize(GfxMemoryAllocationMethod allocationMethod, bool useLocalMemoryChunkSize) const override {
         if (callBaseGetHugeGfxMemoryChunkSize) {
-            return BaseClass::getHugeGfxMemoryChunkSize(preferredAllocationMethod, isLocalMemory);
+            return BaseClass::getHugeGfxMemoryChunkSize(preferredAllocationMethod, useLocalMemoryChunkSize);
         }
         return hugeGfxMemoryChunkSize;
     }
@@ -76,9 +79,6 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     };
     void setDeferredDeleter(DeferredDeleter *deleter) {
         this->deferredDeleter.reset(deleter);
-    }
-    bool validateAllocationMock(WddmAllocation *graphicsAllocation) {
-        return this->validateAllocation(graphicsAllocation);
     }
     GraphicsAllocation *allocate32BitGraphicsMemory(uint32_t rootDeviceIndex, size_t size, const void *ptr, AllocationType allocationType) {
         bool allocateMemory = ptr == nullptr;
@@ -91,6 +91,11 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     void freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation) override {
         freeGraphicsMemoryImplCalled++;
         BaseClass::freeGraphicsMemoryImpl(gfxAllocation);
+    }
+
+    void closeInternalHandle(uint64_t &handle, uint32_t handleId, GraphicsAllocation *graphicsAllocation) override {
+        closeInternalHandleCalled++;
+        BaseClass::closeInternalHandle(handle, handleId, graphicsAllocation);
     }
 
     bool copyMemoryToAllocationBanks(GraphicsAllocation *graphicsAllocation, size_t destinationOffset, const void *memoryToCopy, size_t sizeToCopy, DeviceBitfield handleMask) override {
@@ -122,6 +127,7 @@ class MockWddmMemoryManager : public MemoryManagerCreate<WddmMemoryManager> {
     uint32_t copyMemoryToAllocationBanksCalled = 0u;
     uint32_t memsetAllocationBanksCalled = 0u;
     uint32_t freeGraphicsMemoryImplCalled = 0u;
+    uint32_t closeInternalHandleCalled = 0u;
     uint32_t registerAllocationInOsCalled = 0;
     bool allocationGraphicsMemory64kbCreated = false;
     bool allocateGraphicsMemoryInNonDevicePool = false;

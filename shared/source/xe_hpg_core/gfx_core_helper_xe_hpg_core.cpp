@@ -9,6 +9,8 @@
 #include "shared/source/helpers/populate_factory.h"
 #include "shared/source/xe_hpg_core/hw_cmds_xe_hpg_core_base.h"
 
+#include "metrics_library_api_1_0.h"
+
 using Family = NEO::XeHpgCoreFamily;
 
 #include "shared/source/helpers/flat_batch_buffer_helper_hw.inl"
@@ -46,16 +48,6 @@ uint32_t GfxCoreHelperHw<Family>::getMetricsLibraryGenId() const {
 template <>
 bool GfxCoreHelperHw<Family>::is1MbAlignmentSupported(const HardwareInfo &hwInfo, bool isCompressionEnabled) const {
     return !hwInfo.workaroundTable.flags.waAuxTable64KGranular && isCompressionEnabled;
-}
-
-template <>
-void GfxCoreHelperHw<Family>::setL1CachePolicy(bool useL1Cache, typename Family::RENDER_SURFACE_STATE *surfaceState, const HardwareInfo *hwInfo) const {
-    if (useL1Cache) {
-        surfaceState->setL1CacheControlCachePolicy(Family::RENDER_SURFACE_STATE::L1_CACHE_CONTROL_WB);
-        if (debugManager.flags.OverrideL1CacheControlInSurfaceStateForScratchSpace.get() != -1) {
-            surfaceState->setL1CacheControlCachePolicy(static_cast<typename Family::RENDER_SURFACE_STATE::L1_CACHE_CONTROL>(debugManager.flags.OverrideL1CacheControlInSurfaceStateForScratchSpace.get()));
-        }
-    }
 }
 
 template <>

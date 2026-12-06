@@ -21,6 +21,7 @@
 #include "shared/test/common/helpers/raii_product_helper.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
+#include "shared/test/common/mocks/mock_gmm.h"
 #include "shared/test/common/mocks/mock_graphics_allocation.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/mocks/mock_memory_operations_handler.h"
@@ -575,6 +576,76 @@ HWTEST_F(CompressionMemoryTest, givenRayTracingDeviceUsmWithExplicitCompressedHi
     context->freeMem(ptr);
 }
 
+HWTEST_F(CompressionMemoryTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingDeviceUsmWithCompressedHintThenCompressionIsNotPreferred) {
+    DebugManagerStateRestore dbgRestore;
+    NEO::debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+    NEO::debugManager.flags.OverrideBufferSuitableForRenderCompression.set(1);
+    NEO::debugManager.flags.EnableUsmCompression.set(0);
+
+    device->getNEODevice()->getRootDeviceEnvironment().getMutableHardwareInfo()->capabilityTable.ftrRenderCompressedBuffers = true;
+
+    ze_memory_compression_hints_ext_desc_t compressedHintDesc = {};
+    compressedHintDesc.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+    compressedHintDesc.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_COMPRESSED;
+    deviceDesc.pNext = &compressedHintDesc;
+
+    bool preferCompressed = true;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&preferCompressed](const AllocationProperties &properties) -> void {
+        preferCompressed = properties.flags.preferCompressed;
+    };
+
+    allocDeviceMem(2048);
+    context->freeMem(ptr);
+    memoryManager->validateAllocateProperties = {};
+
+    EXPECT_FALSE(preferCompressed);
+}
+
+HWTEST_F(CompressionMemoryTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingDeviceUsmThenCompressionIsNotPreferred) {
+    DebugManagerStateRestore dbgRestore;
+    NEO::debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+    NEO::debugManager.flags.EnableUsmCompression.set(0);
+
+    bool preferCompressed = true;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&preferCompressed](const AllocationProperties &properties) -> void {
+        preferCompressed = properties.flags.preferCompressed;
+    };
+
+    allocDeviceMem(2048);
+    context->freeMem(ptr);
+    memoryManager->validateAllocateProperties = {};
+
+    EXPECT_FALSE(preferCompressed);
+}
+
+HWTEST_F(CompressionMemoryTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingSharedUsmThenDeviceStorageCompressionIsNotPreferred) {
+    DebugManagerStateRestore dbgRestore;
+    NEO::debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+    NEO::debugManager.flags.AllocateSharedAllocationsWithCpuAndGpuStorage.set(1);
+    NEO::debugManager.flags.EnableUsmCompression.set(0);
+
+    uint32_t gpuAllocationsCount = 0u;
+    bool preferCompressed = false;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&](const AllocationProperties &properties) -> void {
+        if (properties.allocationType == AllocationType::svmGpu) {
+            gpuAllocationsCount++;
+            preferCompressed |= properties.flags.preferCompressed;
+        }
+    };
+
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    ze_result_t result = context->allocSharedMem(device->toHandle(), &deviceDesc, &hostDesc, 2048, 4096, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    context->freeMem(ptr);
+    memoryManager->validateAllocateProperties = {};
+
+    EXPECT_NE(0u, gpuAllocationsCount);
+    EXPECT_FALSE(preferCompressed);
+}
+
 struct PeerAccessCompressionMemoryTest : public CompressionMemoryTest {
     void SetUp() override {
         debugManager.flags.RenderCompressedBuffersEnabled.set(1);
@@ -743,7 +814,7 @@ TEST_F(MemoryTest, givenHostPointerMemmapSystemExtensionWhenAllocatingHostMemThe
 
     result = context->getMemAllocProperties(ptr, &memoryProperties, &deviceHandle);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    EXPECT_EQ(memoryProperties.type, ZE_MEMORY_TYPE_HOST);
+    EXPECT_EQ(ZE_MEMORY_TYPE_HOST_IMPORTED, memoryProperties.type);
 
     auto alloc = context->getDriverHandle()->getSvmAllocsManager()->getSVMAlloc(ptr);
     EXPECT_NE(alloc, nullptr);
@@ -825,6 +896,29 @@ TEST_F(MemoryTest, givenHostPointerMemmapSystemExtensionWhenMemoryAllocationFail
     static_cast<MockMemoryManager *>(driverHandle->getMemoryManager())->isMockHostMemoryManager = true;
     ze_result_t result = context->allocHostMem(&hostDesc, size, alignment, &ptr);
     EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY, result);
+}
+
+TEST_F(MemoryTest, givenExternalMemmapWhenSystemMemoryCannotBeMappedThenInvalidArgumentIsReturnedAndWriteAccessIsRequiredOnlyWithoutReadOnlyFlag) {
+    auto memoryManager = static_cast<MockMemoryManager *>(driverHandle->getMemoryManager());
+    auto buffer = alignedMalloc(MemoryConstants::pageSize, MemoryConstants::pageSize);
+    ze_external_memmap_sysmem_ext_desc_t sysMemDesc = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC, nullptr, buffer, MemoryConstants::pageSize};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    hostDesc.pNext = &sysMemDesc;
+
+    for (const bool readOnly : {false, true}) {
+        hostDesc.flags = readOnly ? static_cast<ze_host_mem_alloc_flags_t>(ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY) : 0u;
+        memoryManager->isHostMemoryMappableResult = false;
+        void *ptr = nullptr;
+        EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 0u, &ptr));
+        EXPECT_EQ(nullptr, ptr);
+        EXPECT_EQ(!readOnly, memoryManager->isHostMemoryMappableWritable);
+
+        memoryManager->isHostMemoryMappableResult = true;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 0u, &ptr));
+        EXPECT_EQ(buffer, ptr);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+    }
+    alignedFree(buffer);
 }
 
 TEST_F(MemoryTest, givenSharedPointerThenDriverGetAllocPropertiesReturnsExpectedProperties) {
@@ -1084,36 +1178,14 @@ TEST_F(MemoryTest, whenAllocatingSharedMemoryWithDefaultDescriptorsThenCachedRes
     ASSERT_EQ(result, ZE_RESULT_SUCCESS);
 }
 
-TEST_F(MemoryTest, givenUsmHostPtrFragmentsEnabledWhenAllocatingReadOnlyHostMemoryWithUseHostPtrFlagThenUnalignedHostPtrOrSizeIsRejected) {
+TEST_F(MemoryTest, givenUnalignedUseHostPtrWhenAllocatingReadOnlyHostMemoryThenAllocationIsNotRejected) {
     DebugManagerStateRestore restorer;
-    debugManager.flags.EnableUsmHostPtrFragments.set(1);
     auto buffer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
     ze_host_mem_alloc_desc_t hostDesc = {};
     hostDesc.flags = ZEX_HOST_MEM_ALLOC_FLAG_USE_HOST_PTR | ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY;
 
-    void *ptr = ptrOffset(buffer, 0x40);
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 1u, &ptr));
-    ptr = buffer;
-    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, context->allocHostMem(&hostDesc, MemoryConstants::pageSize + 1, 1u, &ptr));
-
-    ptr = buffer;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 1u, &ptr));
-    EXPECT_EQ(buffer, ptr);
-    EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
-    alignedFree(buffer);
-}
-
-TEST_F(MemoryTest, givenUnalignedUseHostPtrWhenAllocatingHostMemoryWithoutReadOnlyFlagOrWithUsmHostPtrFragmentsDisabledThenAllocationIsNotRejected) {
-    DebugManagerStateRestore restorer;
-    auto buffer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
-    ze_host_mem_alloc_desc_t hostDesc = {};
-
     for (const int32_t usmHostPtrFragments : {0, 1}) {
         debugManager.flags.EnableUsmHostPtrFragments.set(usmHostPtrFragments);
-        hostDesc.flags = ZEX_HOST_MEM_ALLOC_FLAG_USE_HOST_PTR;
-        if (usmHostPtrFragments == 0) {
-            hostDesc.flags |= ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY;
-        }
         void *ptr = ptrOffset(buffer, 0x40);
         EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 1u, &ptr));
         EXPECT_EQ(ptrOffset(buffer, 0x40), ptr);
@@ -1155,9 +1227,75 @@ TEST_F(MemoryTest, givenUnalignedExternalMemmapWhenAllocatingHostMemoryWithoutRe
     for (const int32_t usmHostPtrFragments : {0, 1}) {
         debugManager.flags.EnableUsmHostPtrFragments.set(usmHostPtrFragments);
         hostDesc.flags = usmHostPtrFragments == 0 ? static_cast<ze_host_mem_alloc_flags_t>(ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY) : 0u;
+        const size_t alignment = usmHostPtrFragments == 0 ? 1u : 0u;
         void *ptr = nullptr;
-        EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, 1u, &ptr));
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, MemoryConstants::pageSize, alignment, &ptr));
         EXPECT_EQ(ptrOffset(buffer, 0x40), ptr);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+    }
+    alignedFree(buffer);
+}
+
+TEST_F(MemoryTest, givenUsmHostPtrFragmentsEnabledWhenAllocatingHostMemoryWithUnalignedExternalMemmapAndNonZeroAlignmentThenUnsupportedAlignmentIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableUsmHostPtrFragments.set(1);
+    auto buffer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
+    const std::pair<void *, size_t> unalignedRanges[] = {{ptrOffset(buffer, 0x40), MemoryConstants::pageSize}, {buffer, 100u}};
+    ze_external_memmap_sysmem_ext_desc_t sysMemDesc = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    hostDesc.pNext = &sysMemDesc;
+
+    for (const auto &[systemMemory, size] : unalignedRanges) {
+        sysMemDesc.pSystemMemory = systemMemory;
+        sysMemDesc.size = size;
+        void *ptr = nullptr;
+        EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_ALIGNMENT, context->allocHostMem(&hostDesc, size, MemoryConstants::pageSize, &ptr));
+        EXPECT_EQ(nullptr, ptr);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, size, 0u, &ptr));
+        EXPECT_EQ(systemMemory, ptr);
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+    }
+    alignedFree(buffer);
+}
+
+TEST_F(MemoryTest, givenUsmHostPtrFragmentsEnabledWhenAllocatingHostMemoryWithUnalignedExternalMemmapAndSizeDifferentFromDescriptorSizeThenInvalidArgumentIsReturnedRegardlessOfForceExtendedUsmBufferSize) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableUsmHostPtrFragments.set(1);
+    auto buffer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
+    const std::pair<void *, size_t> unalignedRanges[] = {{ptrOffset(buffer, 0x40), MemoryConstants::pageSize}, {buffer, 100u}};
+    ze_external_memmap_sysmem_ext_desc_t sysMemDesc = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    hostDesc.pNext = &sysMemDesc;
+
+    for (const int32_t extendedUsmBufferPages : {0, 1}) {
+        debugManager.flags.ForceExtendedUSMBufferSize.set(extendedUsmBufferPages);
+        for (const auto &[systemMemory, size] : unalignedRanges) {
+            sysMemDesc.pSystemMemory = systemMemory;
+            sysMemDesc.size = size;
+            void *ptr = nullptr;
+            EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, context->allocHostMem(&hostDesc, size + 1, 0u, &ptr));
+            EXPECT_EQ(nullptr, ptr);
+            EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, size, 0u, &ptr));
+            EXPECT_EQ(systemMemory, ptr);
+            EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
+        }
+    }
+    alignedFree(buffer);
+}
+
+TEST_F(MemoryTest, givenPageAlignedExternalMemmapOrUsmHostPtrFragmentsDisabledWhenAllocatingHostMemoryWithSizeDifferentFromDescriptorSizeThenAllocationIsNotRejected) {
+    DebugManagerStateRestore restorer;
+    auto buffer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
+    ze_external_memmap_sysmem_ext_desc_t sysMemDesc = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC, nullptr, nullptr, MemoryConstants::pageSize};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    hostDesc.pNext = &sysMemDesc;
+
+    for (const int32_t usmHostPtrFragments : {0, 1}) {
+        debugManager.flags.EnableUsmHostPtrFragments.set(usmHostPtrFragments);
+        sysMemDesc.pSystemMemory = usmHostPtrFragments == 1 ? buffer : ptrOffset(buffer, 0x40);
+        void *ptr = nullptr;
+        EXPECT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, 2 * MemoryConstants::pageSize, 0u, &ptr));
+        EXPECT_EQ(sysMemDesc.pSystemMemory, ptr);
         EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr));
     }
     alignedFree(buffer);
@@ -2025,6 +2163,42 @@ TEST_F(MemoryTest, whenCallingGetAtomicAccessAttributeWithAttributeNotSetErrorIs
     ze_memory_atomic_attr_exp_flags_t attr = ZE_MEMORY_ATOMIC_ATTR_EXP_FLAG_NO_SYSTEM_ATOMICS;
     result = context->setAtomicAccessAttribute(nullptr, ptr, size, attr);
     EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, result);
+
+    ze_memory_atomic_attr_exp_flags_t attrGet = 0;
+    result = context->getAtomicAccessAttribute(device->toHandle(), ptr, size, &attrGet);
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, result);
+
+    result = context->freeMem(ptr);
+    ASSERT_EQ(result, ZE_RESULT_SUCCESS);
+}
+
+TEST_F(MemoryTest, givenMemoryManagerFailingToSetAtomicAccessWhenCallingSetAtomicAccessAttributeThenErrorIsReturnedAttributeIsNotRecordedAndAllocationIsNotReused) {
+    size_t size = 10;
+    size_t alignment = 1u;
+    void *ptr = nullptr;
+
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    ze_result_t result = context->allocSharedMem(device->toHandle(), &deviceDesc, &hostDesc, size, alignment, &ptr);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
+
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    auto allocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(ptr);
+    ASSERT_NE(nullptr, allocData);
+
+    memoryManager->failSetAtomicAccess = true;
+    result = context->setAtomicAccessAttribute(device->toHandle(), ptr, size, ZE_MEMORY_ATOMIC_ATTR_EXP_FLAG_NO_HOST_ATOMICS);
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, result);
+    EXPECT_TRUE(allocData->isAtomicAccessSet);
+
+    memoryManager->failSetAtomicAccess = false;
+    result = context->setAtomicAccessAttribute(device->toHandle(), ptr, size, ZE_MEMORY_ATOMIC_ATTR_EXP_FLAG_NO_ATOMICS);
+    ASSERT_EQ(ZE_RESULT_SUCCESS, result);
+
+    memoryManager->failSetAtomicAccess = true;
+    result = context->setAtomicAccessAttribute(device->toHandle(), ptr, size, ZE_MEMORY_ATOMIC_ATTR_EXP_FLAG_NO_HOST_ATOMICS);
+    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, result);
+    memoryManager->failSetAtomicAccess = false;
 
     ze_memory_atomic_attr_exp_flags_t attrGet = 0;
     result = context->getAtomicAccessAttribute(device->toHandle(), ptr, size, &attrGet);
@@ -4096,6 +4270,16 @@ TEST_F(MemoryExportImportFailTest,
 }
 
 TEST_F(MemoryExportImportFailTest,
+       givenSvmAllocationDataWhenParsingMemoryTypeThenHostImportedIsReturnedOnlyForExternalMemmapAllocation) {
+    NEO::SvmAllocationData allocData(0u);
+    allocData.memoryType = InternalMemoryType::hostUnifiedMemory;
+    EXPECT_EQ(ZE_MEMORY_TYPE_HOST, L0::Context::parseUSMType(allocData));
+
+    allocData.isExternalMemmapAllocation = true;
+    EXPECT_EQ(ZE_MEMORY_TYPE_HOST_IMPORTED, L0::Context::parseUSMType(allocData));
+}
+
+TEST_F(MemoryExportImportFailTest,
        whenParsingMemoryTypeWithNotSpecifidTypeThenUnknownTypeIsReturned) {
 
     InternalMemoryType memoryType = InternalMemoryType::notSpecified;
@@ -4749,6 +4933,23 @@ TEST_F(ImageFdExportImportTest,
     EXPECT_EQ(extendedProperties.fd, driverHandle->mockFd);
 }
 
+TEST_F(ImageFdExportImportTest,
+       givenImageAllocationDevicePropertiesChainedAfterExportPropertiesWhenGettingImageAllocPropertiesThenBothAreFilled) {
+    ze_intel_image_allocation_device_exp_properties_t deviceProperties{ZE_INTEL_STRUCTURE_TYPE_IMAGE_ALLOCATION_DEVICE_EXP_PROPERTIES};
+
+    ze_external_memory_export_fd_t exportProperties = {};
+    exportProperties.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD;
+    exportProperties.pNext = &deviceProperties;
+    exportProperties.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
+    exportProperties.fd = std::numeric_limits<int>::max();
+
+    ze_image_allocation_ext_properties_t imageProperties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &exportProperties};
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, context->getImageAllocProperties(image, &imageProperties));
+    EXPECT_EQ(driverHandle->mockFd, exportProperties.fd);
+    EXPECT_EQ(device->toHandle(), deviceProperties.hDevice);
+}
+
 struct MultipleDevicePeerAllocationFailTest : public ::testing::Test {
     void SetUp() override {
 
@@ -5026,7 +5227,7 @@ HWTEST_F(MultipleDevicePeerAllocationTest, givenAllocDataWhenCheckingIfRemoteCop
     context->freeMem(ptr0);
 }
 
-HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledByDebugFlagAndCopyOnlyCommandListWhenAppendingMemoryCopyToRemoteDstAllocationThenCopyIsSplitInto2MBChunksEachFollowedByFlush, IsCRI) {
+HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledByDebugFlagAndCopyOnlyCommandListWhenAppendingMemoryCopyThenCopyIsSplitInto512KBChunksAndFlushIsProgrammedAfterEach2MBOnlyForRemoteDst, IsCRI) {
     DebugManagerStateRestore restorer;
     debugManager.flags.OverrideBcsWriteSplit.set(1);
 
@@ -5035,8 +5236,9 @@ HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledByDebugFlagAnd
 
     L0::Device *device0 = driverHandle->devices[0];
     auto svmManager = driverHandle->getSvmAllocsManager();
-    const size_t numChunks = 2;
-    const size_t size = numChunks * BlitterConstants::writeSplitChunkSize;
+    constexpr size_t copyChunkSize = BlitterConstants::queueSwitchCopyChunkSize;
+    constexpr size_t chunksPerFlush = BlitterConstants::writeSplitChunkSize / copyChunkSize;
+    const size_t size = 2 * BlitterConstants::writeSplitChunkSize;
 
     ze_device_mem_alloc_desc_t deviceDesc = {};
     void *srcPtr = nullptr;
@@ -5059,24 +5261,18 @@ HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledByDebugFlagAnd
 
         CmdListMemoryCopyParams copyParams = {};
         ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams));
-        EXPECT_EQ(isImportedAllocation, copyParams.isDstSystemOrRemote);
+        EXPECT_EQ(isImportedAllocation, copyParams.isDstRemote);
 
         auto cmdStream = commandList->getCmdContainer().getCommandStream();
         GenCmdList cmdList;
         ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(cmdList, cmdStream->getCpuBase(), cmdStream->getUsed()));
         auto blits = findAll<XY_COPY_BLT *>(cmdList.begin(), cmdList.end());
 
-        if (isImportedAllocation) {
-            ASSERT_EQ(numChunks, blits.size());
-            for (size_t i = 0; i < blits.size(); i++) {
-                auto blitCmd = genCmdCast<XY_COPY_BLT *>(*blits[i]);
-                EXPECT_EQ(128u, blitCmd->getDestinationY2CoordinateBottom());
-                auto nextBlit = (i + 1 < blits.size()) ? blits[i + 1] : cmdList.end();
-                EXPECT_NE(nextBlit, find<MI_FLUSH_DW *>(blits[i], nextBlit));
-            }
-        } else {
-            ASSERT_EQ(1u, blits.size());
-            EXPECT_LT(128u, genCmdCast<XY_COPY_BLT *>(*blits[0])->getDestinationY2CoordinateBottom());
+        ASSERT_EQ(size / copyChunkSize, blits.size());
+        for (size_t i = 0; i + 1 < blits.size(); i++) {
+            EXPECT_EQ(copyChunkSize / BlitterConstants::maxBlitWidth, genCmdCast<XY_COPY_BLT *>(*blits[i])->getDestinationY2CoordinateBottom());
+            const bool flushExpected = isImportedAllocation && (i % chunksPerFlush == chunksPerFlush - 1);
+            EXPECT_EQ(flushExpected, find<MI_FLUSH_DW *>(blits[i], blits[i + 1]) != blits[i + 1]) << i;
         }
     }
 
@@ -5085,12 +5281,12 @@ HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledByDebugFlagAnd
     context->freeMem(dstPtr);
 }
 
-HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstWithCpuInaccessiblePoolOnSecondRootWhenAppendingMemoryCopyThenCopyIsSplitInto2MBChunksEachFollowedByFlush, IsCRI) {
+HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstWithCpuInaccessiblePoolOnSecondRootWhenAppendingMemoryCopyThenCopyIsNotSplitInto2MBChunks, IsCRI) {
     DebugManagerStateRestore restorer;
     debugManager.flags.OverrideBcsWriteSplit.set(1);
+    debugManager.flags.OverrideBcsCopyChunkSize.set(0);
 
     using XY_COPY_BLT = typename FamilyType::XY_COPY_BLT;
-    using MI_FLUSH_DW = typename FamilyType::MI_FLUSH_DW;
 
     L0::Device *device1 = driverHandle->devices[1];
     auto svmManager = driverHandle->getSvmAllocsManager();
@@ -5119,29 +5315,25 @@ HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstW
 
     CmdListMemoryCopyParams copyParams = {};
     ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams));
-    EXPECT_TRUE(copyParams.isDstSystemOrRemote);
+    EXPECT_FALSE(copyParams.isDstRemote);
 
     auto cmdStream = commandList->getCmdContainer().getCommandStream();
     GenCmdList cmdList;
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(cmdList, cmdStream->getCpuBase(), cmdStream->getUsed()));
     auto blits = findAll<XY_COPY_BLT *>(cmdList.begin(), cmdList.end());
-    ASSERT_EQ(numChunks, blits.size());
-    for (size_t i = 0; i < blits.size(); i++) {
-        EXPECT_EQ(128u, genCmdCast<XY_COPY_BLT *>(*blits[i])->getDestinationY2CoordinateBottom());
-        auto nextBlit = (i + 1 < blits.size()) ? blits[i + 1] : cmdList.end();
-        EXPECT_NE(nextBlit, find<MI_FLUSH_DW *>(blits[i], nextBlit));
-    }
+    ASSERT_EQ(1u, blits.size());
+    EXPECT_LT(128u, genCmdCast<XY_COPY_BLT *>(*blits[0])->getDestinationY2CoordinateBottom());
 
     context->freeMem(srcPtr);
     context->freeMem(dstPtr);
 }
 
-HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstWithCpuInaccessiblePoolOnSecondRootWhenAppendingMemoryCopyRegionThenEachBlitIsFollowedByFlush, IsCRI) {
+HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstWithCpuInaccessiblePoolOnSecondRootWhenAppendingMemoryCopyRegionThenCopyIsNotSplit, IsCRI) {
     DebugManagerStateRestore restorer;
     debugManager.flags.OverrideBcsWriteSplit.set(1);
+    debugManager.flags.OverrideBcsCopyChunkSize.set(0);
 
     using XY_COPY_BLT = typename FamilyType::XY_COPY_BLT;
-    using MI_FLUSH_DW = typename FamilyType::MI_FLUSH_DW;
 
     L0::Device *device1 = driverHandle->devices[1];
     auto svmManager = driverHandle->getSvmAllocsManager();
@@ -5175,11 +5367,7 @@ HWTEST2_F(MultipleDevicePeerAllocationTest, givenWriteSplitEnabledAndHostUsmDstW
     GenCmdList cmdList;
     ASSERT_TRUE(FamilyType::Parse::parseCommandBuffer(cmdList, cmdStream->getCpuBase(), cmdStream->getUsed()));
     auto blits = findAll<XY_COPY_BLT *>(cmdList.begin(), cmdList.end());
-    ASSERT_LT(1u, blits.size());
-    for (size_t i = 0; i < blits.size(); i++) {
-        auto nextBlit = (i + 1 < blits.size()) ? blits[i + 1] : cmdList.end();
-        EXPECT_NE(nextBlit, find<MI_FLUSH_DW *>(blits[i], nextBlit));
-    }
+    EXPECT_EQ(1u, blits.size());
 
     context->freeMem(srcPtr);
     context->freeMem(dstPtr);
@@ -5234,6 +5422,38 @@ HWTEST_F(MultipleDevicePeerAllocationTest, givenBufferOwnedByOtherRootAndImportF
     EXPECT_EQ(0u, device1->peerAllocations.allocations.size());
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, context->freeMem(ptr0));
+}
+
+HWTEST_F(MultipleDevicePeerAllocationTest, givenRemoteReadDeniedSourceOwnedByOtherRootWhenAppendingMemoryCopiesThenErrorIsReturnedAndPeerAllocationIsNotImported) {
+    L0::Device *device0 = driverHandle->devices[0];
+    L0::Device *device1 = driverHandle->devices[1];
+    const size_t size = 1024;
+
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_host_mem_alloc_desc_t hostDesc = {};
+    void *srcPtr = nullptr;
+    void *dstPtr = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocDeviceMem(device0->toHandle(), &deviceDesc, size, 1, &srcPtr));
+    ASSERT_EQ(ZE_RESULT_SUCCESS, context->allocHostMem(&hostDesc, size, 1, &dstPtr));
+    auto srcAllocData = driverHandle->getSvmAllocsManager()->getSVMAlloc(srcPtr);
+    ASSERT_NE(nullptr, srcAllocData);
+    srcAllocData->remoteReadDenied = true;
+
+    auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
+    ASSERT_EQ(ZE_RESULT_SUCCESS, commandList->initialize(device1, NEO::EngineGroupType::copy, 0u));
+
+    CmdListMemoryCopyParams copyParams = {};
+    ze_copy_region_t region = {0, 0, 0, static_cast<uint32_t>(size), 1, 1};
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, commandList->appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(ZE_RESULT_ERROR_INVALID_ARGUMENT, commandList->appendMemoryCopyRegion(dstPtr, &region, size, 0, srcPtr, &region, size, 0, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(0u, device1->peerAllocations.allocations.size());
+
+    srcAllocData->remoteReadDenied = false;
+    EXPECT_EQ(ZE_RESULT_SUCCESS, commandList->appendMemoryCopy(dstPtr, srcPtr, size, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(1u, device1->peerAllocations.allocations.size());
+
+    context->freeMem(srcPtr);
+    context->freeMem(dstPtr);
 }
 
 HWTEST_F(MultipleDevicePeerAllocationTest, givenCallToMakeIndirectAllocationsResidentThenOnlyValidAllocationsAreMadeResident) {
@@ -5817,8 +6037,8 @@ HWTEST_F(MultipleDevicePeerAllocationTest,
 
     // set argument in device 1's list with ptr from device 0 plus offset: no new peer allocation is created
     // since a peer allocation is already available
-    void *ptrOffset = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(ptr) + 4);
-    result = kernel->setArgBuffer(0, sizeof(ptr), &ptrOffset);
+    void *offsetPtr = ptrOffset(ptr, 4);
+    result = kernel->setArgBuffer(0, sizeof(ptr), &offsetPtr);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_EQ(static_cast<uint32_t>(l0Device1->peerAllocations.getNumAllocs()), 2u);
 
@@ -6564,6 +6784,7 @@ TEST(MemoryBitfieldTests, givenDeviceWithValidBitfieldWhenAllocatingSharedMemory
 
 struct AllocHostMemoryTest : public ::testing::Test {
     void SetUp() override {
+        NEO::debugManager.flags.ExperimentalEnableHostAllocationCache.set(0);
         std::vector<std::unique_ptr<NEO::Device>> devices;
         NEO::ExecutionEnvironment *executionEnvironment = new NEO::ExecutionEnvironment();
         executionEnvironment->prepareRootDeviceEnvironments(numRootDevices);
@@ -6591,6 +6812,7 @@ struct AllocHostMemoryTest : public ::testing::Test {
         context->destroy();
     }
 
+    DebugManagerStateRestore restorer;
     std::unique_ptr<Mock<L0::DriverHandle>> driverHandle;
     const uint32_t numRootDevices = 2u;
     L0::Context *context = nullptr;
@@ -6718,7 +6940,7 @@ TEST_F(ContextMemoryTest, whenRetrievingAddressRangeForDeviceAllocationThenRange
 
     void *base = nullptr;
     size_t size = 0u;
-    void *pPtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(allocPtr) + 77);
+    void *pPtr = ptrOffset(allocPtr, 77);
     result = context->getMemAddressRange(pPtr, &base, &size);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_EQ(base, allocPtr);
@@ -6742,7 +6964,7 @@ TEST_F(ContextMemoryTest, whenRetrievingSizeForDeviceAllocationThenUserSizeIsRet
 
     void *base = nullptr;
     size_t size = 0u;
-    void *pPtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(allocPtr) + 77);
+    void *pPtr = ptrOffset(allocPtr, 77);
     result = context->getMemAddressRange(pPtr, &base, &size);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_EQ(base, allocPtr);
@@ -6765,7 +6987,7 @@ TEST_F(ContextMemoryTest, whenRetrievingAddressRangeForDeviceAllocationWithNoBas
     EXPECT_NE(nullptr, allocPtr);
 
     size_t size = 0u;
-    void *pPtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(allocPtr) + 77);
+    void *pPtr = ptrOffset(allocPtr, 77);
     result = context->getMemAddressRange(pPtr, nullptr, &size);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_GE(size, allocSize);
@@ -6787,7 +7009,7 @@ TEST_F(ContextMemoryTest, whenRetrievingAddressRangeForDeviceAllocationWithNoSiz
     EXPECT_NE(nullptr, allocPtr);
 
     void *base = nullptr;
-    void *pPtr = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(allocPtr) + 77);
+    void *pPtr = ptrOffset(allocPtr, 77);
     result = context->getMemAddressRange(pPtr, &base, nullptr);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_EQ(base, allocPtr);
@@ -6855,13 +7077,13 @@ TEST_F(ImportFdUncachedTests,
     ze_ipc_memory_flags_t flags = ZE_DEVICE_MEM_ALLOC_FLAG_BIAS_UNCACHED;
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_EQ(allocData->allocationFlagsProperty.flags.locallyUncachedResource, 1u);
+    EXPECT_EQ(allocDataInternal.allocationFlagsProperty.flags.locallyUncachedResource, 1u);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6869,13 +7091,13 @@ TEST_F(ImportFdUncachedTests,
     ze_ipc_memory_flags_t flags = ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED;
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_EQ(allocData->allocationFlagsProperty.flags.locallyUncachedResource, 1u);
+    EXPECT_EQ(allocDataInternal.allocationFlagsProperty.flags.locallyUncachedResource, 1u);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6884,13 +7106,13 @@ TEST_F(ImportFdUncachedTests,
                                   static_cast<ze_ipc_memory_flags_t>(ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED);
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_EQ(allocData->allocationFlagsProperty.flags.locallyUncachedResource, 1u);
+    EXPECT_EQ(allocDataInternal.allocationFlagsProperty.flags.locallyUncachedResource, 1u);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6898,13 +7120,13 @@ TEST_F(ImportFdUncachedTests,
     ze_ipc_memory_flags_t flags = {};
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_EQ(allocData->allocationFlagsProperty.flags.locallyUncachedResource, 0u);
+    EXPECT_EQ(allocDataInternal.allocationFlagsProperty.flags.locallyUncachedResource, 0u);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6912,14 +7134,14 @@ TEST_F(ImportFdUncachedTests,
     ze_ipc_memory_flags_t flags = {};
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::bufferHostMemory, true, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::bufferHostMemory, true, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_NE(allocData, nullptr);
-    EXPECT_EQ(allocData->memoryType, InternalMemoryType::hostUnifiedMemory);
+    EXPECT_EQ(nullptr, driverHandle->svmAllocsManager->getSVMAlloc(ptr));
+    EXPECT_EQ(allocDataInternal.memoryType, InternalMemoryType::hostUnifiedMemory);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6927,14 +7149,14 @@ TEST_F(ImportFdUncachedTests,
     ze_ipc_memory_flags_t flags = {};
     uint64_t handle = 1;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, 0u);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, 0u);
     EXPECT_NE(nullptr, ptr);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_NE(allocData, nullptr);
-    EXPECT_EQ(allocData->memoryType, InternalMemoryType::deviceUnifiedMemory);
+    EXPECT_EQ(nullptr, driverHandle->svmAllocsManager->getSVMAlloc(ptr));
+    EXPECT_EQ(allocDataInternal.memoryType, InternalMemoryType::deviceUnifiedMemory);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 TEST_F(ImportFdUncachedTests,
@@ -6943,16 +7165,16 @@ TEST_F(ImportFdUncachedTests,
     uint64_t handle = 1;
     const uint64_t physicalOffset = 0x5000u;
     NEO::SvmAllocationData allocDataInternal(device->getNEODevice()->getRootDeviceIndex());
-    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, nullptr, allocDataInternal, false, physicalOffset);
+    NEO::GraphicsAllocation *alloc = nullptr;
+    void *ptr = driverHandle->importFdHandle(device->getNEODevice(), flags, handle, NEO::AllocationType::buffer, false, nullptr, &alloc, allocDataInternal, false, physicalOffset);
     EXPECT_NE(nullptr, ptr);
 
     EXPECT_EQ(physicalOffset, static_cast<MemoryManagerOpenIpcMock *>(currMemoryManager)->receivedPhysicalOffset);
 
-    auto allocData = driverHandle->svmAllocsManager->getSVMAlloc(ptr);
-    EXPECT_NE(allocData, nullptr);
-    EXPECT_EQ(allocData->allocationFlagsProperty.flags.locallyUncachedResource, 1u);
+    EXPECT_EQ(nullptr, driverHandle->svmAllocsManager->getSVMAlloc(ptr));
+    EXPECT_EQ(allocDataInternal.allocationFlagsProperty.flags.locallyUncachedResource, 1u);
 
-    context->freeMem(ptr);
+    driverHandle->getMemoryManager()->freeGraphicsMemory(alloc);
 }
 
 struct SVMAllocsManagerSharedAllocFailMock : public NEO::SVMAllocsManager {
@@ -7239,7 +7461,9 @@ class MockSharedHandleMemoryManager : public MockMemoryManager {
 
     GraphicsAllocation *allocateGraphicsMemoryWithProperties(const AllocationProperties &properties) override {
         if (failPeekInternalHandle && properties.allocationType == AllocationType::image) {
-            return new ExportImportMockGraphicsAllocation();
+            auto allocation = new ExportImportMockGraphicsAllocation();
+            allocation->setDefaultGmm(MockGmm::queryImgParams(executionEnvironment.rootDeviceEnvironments[properties.rootDeviceIndex]->getGmmHelper(), *properties.imgInfo, false));
+            return allocation;
         }
         return MockMemoryManager::allocateGraphicsMemoryWithProperties(properties);
     }
@@ -7358,23 +7582,23 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     L0::Device *device0 = driverHandle->devices[0];
     L0::Device *device1 = driverHandle->devices[1];
 
-    ze_image_desc_t desc = {};
-    desc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
-    desc.type = ZE_IMAGE_TYPE_3D;
-    desc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
-    desc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
-    desc.width = 11;
-    desc.height = 13;
-    desc.depth = 17;
+    constexpr ze_image_desc_t desc = {
+        .stype = ZE_STRUCTURE_TYPE_IMAGE_DESC,
+        .type = ZE_IMAGE_TYPE_3D,
+        .format = {
+            .layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8,
+            .type = ZE_IMAGE_FORMAT_TYPE_UINT,
+            .x = ZE_IMAGE_FORMAT_SWIZZLE_A,
+            .y = ZE_IMAGE_FORMAT_SWIZZLE_0,
+            .z = ZE_IMAGE_FORMAT_SWIZZLE_1,
+            .w = ZE_IMAGE_FORMAT_SWIZZLE_X},
+        .width = 11,
+        .height = 13,
+        .depth = 17};
 
-    desc.format.x = ZE_IMAGE_FORMAT_SWIZZLE_A;
-    desc.format.y = ZE_IMAGE_FORMAT_SWIZZLE_0;
-    desc.format.z = ZE_IMAGE_FORMAT_SWIZZLE_1;
-    desc.format.w = ZE_IMAGE_FORMAT_SWIZZLE_X;
-
-    const size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
-    void *srcPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
-    void *dstPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
+    constexpr size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
+    uint8_t srcMemory[imageMemSize] = {};
+    uint8_t dstMemory[imageMemSize] = {};
 
     L0::Image *image0Src;
     L0::Image *image0Dst;
@@ -7403,9 +7627,9 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     result = commandList0->appendImageCopy(image1Dst->toHandle(), image0Src->toHandle(), nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    result = commandList0->appendImageCopyFromMemory(image1Dst->toHandle(), srcPtr, nullptr, nullptr, 0, nullptr, copyParams);
+    result = commandList0->appendImageCopyFromMemory(image1Dst->toHandle(), srcMemory, nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
-    result = commandList0->appendImageCopyToMemory(dstPtr, image1Src->toHandle(), nullptr, nullptr, 0, nullptr, copyParams);
+    result = commandList0->appendImageCopyToMemory(dstMemory, image1Src->toHandle(), nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 
     result = image0Src->destroy();
@@ -7417,9 +7641,6 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     ASSERT_EQ(result, ZE_RESULT_SUCCESS);
     result = image1Dst->destroy();
     ASSERT_EQ(result, ZE_RESULT_SUCCESS);
-
-    alignedFree(srcPtr);
-    alignedFree(dstPtr);
 }
 
 HWTEST2_F(MultipleDevicePeerImageTest,
@@ -7431,23 +7652,23 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     L0::Device *device0 = driverHandle->devices[0];
     L0::Device *device1 = driverHandle->devices[1];
 
-    ze_image_desc_t desc = {};
-    desc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
-    desc.type = ZE_IMAGE_TYPE_3D;
-    desc.format.layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8;
-    desc.format.type = ZE_IMAGE_FORMAT_TYPE_UINT;
-    desc.width = 11;
-    desc.height = 13;
-    desc.depth = 17;
+    constexpr ze_image_desc_t desc = {
+        .stype = ZE_STRUCTURE_TYPE_IMAGE_DESC,
+        .type = ZE_IMAGE_TYPE_3D,
+        .format = {
+            .layout = ZE_IMAGE_FORMAT_LAYOUT_8_8_8_8,
+            .type = ZE_IMAGE_FORMAT_TYPE_UINT,
+            .x = ZE_IMAGE_FORMAT_SWIZZLE_A,
+            .y = ZE_IMAGE_FORMAT_SWIZZLE_0,
+            .z = ZE_IMAGE_FORMAT_SWIZZLE_1,
+            .w = ZE_IMAGE_FORMAT_SWIZZLE_X},
+        .width = 11,
+        .height = 13,
+        .depth = 17};
 
-    desc.format.x = ZE_IMAGE_FORMAT_SWIZZLE_A;
-    desc.format.y = ZE_IMAGE_FORMAT_SWIZZLE_0;
-    desc.format.z = ZE_IMAGE_FORMAT_SWIZZLE_1;
-    desc.format.w = ZE_IMAGE_FORMAT_SWIZZLE_X;
-
-    const size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
-    void *srcPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
-    void *dstPtr = alignedMalloc(imageMemSize, MemoryConstants::cacheLineSize);
+    constexpr size_t imageMemSize = desc.width * desc.height * desc.depth * 4u;
+    uint8_t srcMemory[imageMemSize] = {};
+    void *dstPtr = reinterpret_cast<void *>(0x100000);
 
     L0::Image *image0Src;
     L0::Image *image0Dst;
@@ -7477,7 +7698,7 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     EXPECT_NE(ZE_RESULT_SUCCESS, result);
     result = commandList0->appendImageCopy(image1Dst->toHandle(), image0Src->toHandle(), nullptr, 0, nullptr, copyParams);
     EXPECT_NE(ZE_RESULT_SUCCESS, result);
-    result = commandList0->appendImageCopyFromMemory(image1Dst->toHandle(), srcPtr, nullptr, nullptr, 0, nullptr, copyParams);
+    result = commandList0->appendImageCopyFromMemory(image1Dst->toHandle(), srcMemory, nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_NE(ZE_RESULT_SUCCESS, result);
     result = commandList0->appendImageCopyToMemory(dstPtr, image1Src->toHandle(), nullptr, nullptr, 0, nullptr, copyParams);
     EXPECT_NE(ZE_RESULT_SUCCESS, result);
@@ -7493,9 +7714,6 @@ HWTEST2_F(MultipleDevicePeerImageTest,
     ASSERT_EQ(result, ZE_RESULT_SUCCESS);
 
     static_cast<L0::ult::CommandList *>(commandList0.get())->getCsr(false)->getInternalAllocationStorage()->getTemporaryAllocations().freeAllGraphicsAllocations(device0->getNEODevice());
-
-    alignedFree(srcPtr);
-    alignedFree(dstPtr);
 }
 
 HWTEST2_F(MultipleDevicePeerImageTest,
@@ -7618,6 +7836,38 @@ TEST_F(MemoryTest, givenDeviceMemoryWhenCallingMapDeviceMemToHostThenReturnCpuPo
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
 }
 
+TEST_F(MemoryTest, givenPointerInsideNotPooledDeviceMemoryWhenCallingMapDeviceMemToHostThenReturnCpuPointerWithSameOffset) {
+    DebugManagerStateRestore restorer;
+    NEO::debugManager.flags.EnableDeviceUsmAllocationPool.set(0);
+
+    size_t size = 4096u;
+    size_t alignment = 1u;
+    size_t offset = 128u;
+    void *ptr = nullptr;
+
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_result_t result = context->allocDeviceMem(device->toHandle(),
+                                                 &deviceDesc,
+                                                 size, alignment, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    ASSERT_NE(nullptr, ptr);
+    auto allocData = this->driverHandle->svmAllocsManager->getSVMAlloc(ptr);
+    ASSERT_EQ(nullptr, context->getUsmPoolOwningPtr(ptr, allocData).pool);
+
+    void *cpuPtr = nullptr;
+    result = context->mapDeviceMemToHost(ptr, &cpuPtr, nullptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    ASSERT_NE(nullptr, cpuPtr);
+
+    void *cpuPtrInside = nullptr;
+    result = context->mapDeviceMemToHost(ptrOffset(ptr, offset), &cpuPtrInside, nullptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_EQ(ptrOffset(cpuPtr, offset), cpuPtrInside);
+
+    result = context->freeMem(ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+}
+
 TEST_F(MemoryTest, givenNotDeviceMemoryWhenCallingMapDeviceMemToHostThenReturnInvalidArgument) {
     uint64_t ptr = 0;
     void *cpuPtr = nullptr;
@@ -7678,6 +7928,135 @@ TEST_F(MemoryTest, givenDeviceMemoryAndFailedLockWhenCallingMapDeviceMemToHostTh
 
     result = context->freeMem(ptr);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+}
+
+TEST_F(MemoryTest, givenDeviceMemoryNotCoherentForCpuMappingWhenCallingMapDeviceMemToHostThenReturnIncompatibleResourceAndDoNotLock) {
+    size_t size = 10u;
+    size_t alignment = 1u;
+    void *ptr = nullptr;
+
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_result_t result = context->allocDeviceMem(device->toHandle(),
+                                                 &deviceDesc,
+                                                 size, alignment, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, ptr);
+    auto mockMemoryManager = static_cast<MockMemoryManager *>(device->getDriverHandle()->getMemoryManager());
+    mockMemoryManager->cpuMappingCoherent = false;
+    auto lockCalls = mockMemoryManager->lockResourceCalled;
+
+    void *cpuPtr = nullptr;
+    result = context->mapDeviceMemToHost(ptr, &cpuPtr, nullptr);
+    EXPECT_EQ(ZE_RESULT_ERROR_INCOMPATIBLE_RESOURCE, result);
+    EXPECT_EQ(nullptr, cpuPtr);
+    EXPECT_EQ(lockCalls, mockMemoryManager->lockResourceCalled);
+
+    mockMemoryManager->cpuMappingCoherent = true;
+    result = context->mapDeviceMemToHost(ptr, &cpuPtr, nullptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, cpuPtr);
+
+    result = context->freeMem(ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+}
+
+TEST_F(MemoryTest, givenNoCompressionHintWhenAllocatingDeviceMemThenDeviceBufferIsNotMadeLockable) {
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+
+    uint32_t validatedCount = 0u;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&validatedCount](const AllocationProperties &properties) -> void {
+        EXPECT_FALSE(properties.makeDeviceBufferLockable);
+        validatedCount++;
+    };
+
+    void *ptr = nullptr;
+    ze_result_t result = context->allocDeviceMem(device->toHandle(), &deviceDesc, MemoryConstants::pageSize, 1u, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, validatedCount);
+
+    memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+    context->freeMem(ptr);
+}
+
+TEST_F(MemoryTest, givenUncompressedHintAndLockableMemoryRequiredForHostMappingWhenAllocatingDeviceMemThenDeviceBufferIsMadeLockable) {
+    ContextLockableMemoryForHostMappingMock lockableContext(driverHandle.get(), device, true);
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_memory_compression_hints_ext_desc_t compressionHint = {};
+    compressionHint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+    compressionHint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+    deviceDesc.pNext = &compressionHint;
+
+    uint32_t validatedCount = 0u;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&validatedCount](const AllocationProperties &properties) -> void {
+        EXPECT_TRUE(properties.makeDeviceBufferLockable);
+        validatedCount++;
+    };
+
+    void *ptr = nullptr;
+    ze_result_t result = lockableContext.allocDeviceMem(device->toHandle(), &deviceDesc, MemoryConstants::pageSize, 1u, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, validatedCount);
+
+    memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+    lockableContext.freeMem(ptr);
+}
+
+TEST_F(MemoryTest, givenUncompressedHintAndLockableMemoryNotRequiredForHostMappingWhenAllocatingDeviceMemThenDeviceBufferIsNotMadeLockable) {
+    ContextLockableMemoryForHostMappingMock lockableContext(driverHandle.get(), device, false);
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_memory_compression_hints_ext_desc_t compressionHint = {};
+    compressionHint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+    compressionHint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+    deviceDesc.pNext = &compressionHint;
+
+    uint32_t validatedCount = 0u;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&validatedCount](const AllocationProperties &properties) -> void {
+        EXPECT_FALSE(properties.makeDeviceBufferLockable);
+        validatedCount++;
+    };
+
+    void *ptr = nullptr;
+    ze_result_t result = lockableContext.allocDeviceMem(device->toHandle(), &deviceDesc, MemoryConstants::pageSize, 1u, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, validatedCount);
+
+    memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+    lockableContext.freeMem(ptr);
+}
+
+TEST_F(MemoryTest, givenUncompressedHintAndExportDescriptorWhenAllocatingDeviceMemThenDeviceBufferIsNotMadeLockable) {
+    ze_device_mem_alloc_desc_t deviceDesc = {};
+    ze_memory_compression_hints_ext_desc_t compressionHint = {};
+    compressionHint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+    compressionHint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+    ze_external_memory_export_desc_t exportDesc = {};
+    exportDesc.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC;
+    exportDesc.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
+    exportDesc.pNext = &compressionHint;
+    deviceDesc.pNext = &exportDesc;
+
+    uint32_t validatedCount = 0u;
+    auto memoryManager = static_cast<MockMemoryManager *>(neoDevice->getMemoryManager());
+    memoryManager->validateAllocateProperties = [&validatedCount](const AllocationProperties &properties) -> void {
+        EXPECT_FALSE(properties.makeDeviceBufferLockable);
+        EXPECT_TRUE(properties.flags.shareable);
+        validatedCount++;
+    };
+
+    void *ptr = nullptr;
+    ze_result_t result = context->allocDeviceMem(device->toHandle(), &deviceDesc, MemoryConstants::pageSize, 1u, &ptr);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, result);
+    EXPECT_NE(nullptr, ptr);
+    EXPECT_EQ(1u, validatedCount);
+
+    memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+    context->freeMem(ptr);
 }
 
 struct AllocUsmPoolMemoryTest : public MemoryTest {

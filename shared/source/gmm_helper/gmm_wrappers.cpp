@@ -8,6 +8,7 @@
 #include "shared/source/gmm_helper/adapter_bdf.h"
 #include "shared/source/gmm_helper/gmm_lib.h"
 #include "shared/source/gmm_helper/gmm_resource_usage_type.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/surface_format_info.h"
 
 #include <type_traits>
@@ -20,8 +21,6 @@ static_assert(static_cast<GMM_YUV_PLANE>(ImagePlane::planeV) == GMM_PLANE_V);
 
 static_assert(static_cast<GMM_CUBE_FACE_ENUM>(gmmMaxCubeFace) == __GMM_MAX_CUBE_FACE);
 static_assert(static_cast<GMM_CUBE_FACE_ENUM>(gmmNoCubeMap) == __GMM_NO_CUBE_MAP);
-
-static_assert(static_cast<GMM_RESOURCE_FORMAT>(gmmFormatR8G8B8A8Unorm) == GMM_FORMAT_R8G8B8A8_UNORM_TYPE);
 
 static_assert(static_cast<GMM_TILE_TYPE>(ImageTilingMode::tiledX) == GMM_TILED_X);
 static_assert(static_cast<GMM_TILE_TYPE>(ImageTilingMode::tiledY) == GMM_TILED_Y);

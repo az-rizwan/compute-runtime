@@ -9,6 +9,7 @@
 
 #include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/in_order_cmd_helpers.h"
+#include "shared/source/helpers/non_copyable_or_moveable.h"
 #include "shared/source/helpers/string.h"
 #include "shared/source/kernel/kernel_arg_descriptor.h"
 #include "shared/source/utilities/stackvec.h"
@@ -17,6 +18,7 @@
 #include "level_zero/core/source/event/event.h"
 #include "level_zero/core/source/kernel/kernel_imp.h"
 #include "level_zero/driver_experimental/zex_cmdlist.h"
+#include "level_zero/driver_experimental/zex_graph.h"
 #include "level_zero/ze_api.h"
 #include "level_zero/zet_api.h"
 
@@ -28,6 +30,7 @@
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,6 +42,7 @@ namespace L0 {
 
 struct Context;
 struct Event;
+struct GraphNode;
 
 #ifndef RR_CAPTURED_APIS_EXT
 #define RR_CAPTURED_APIS_EXT()
@@ -358,6 +362,7 @@ class GraphInternalEvents {
     }
 
     L0::Event *getInternal(L0::Event *originalEvent) const {
+        std::lock_guard lock(entriesMutex);
         auto it = entries.find(originalEvent);
         if (it == entries.end()) {
             return nullptr;
@@ -367,6 +372,7 @@ class GraphInternalEvents {
     }
 
     ze_event_handle_t getInternal(ze_event_handle_t hOriginalEvent) const {
+        std::lock_guard lock(entriesMutex);
         auto it = entries.find(hOriginalEvent);
         if ((it == entries.end()) || (nullptr == it->second.internalEvent)) {
             return hOriginalEvent;
@@ -376,7 +382,7 @@ class GraphInternalEvents {
     }
 
   protected:
-    std::mutex entriesMutex;
+    mutable std::mutex entriesMutex;
     std::unordered_map<ze_event_handle_t, GraphInternalEventEntry> entries;
 };
 
@@ -430,10 +436,20 @@ struct StoredCbEventState {
     bool cbEventWithProfiling = false;
 };
 
-struct CbExternalEventInstantiateContext {
+struct ExecutableGraphNodeCommand {
+    static constexpr uint64_t invalidCommandId = std::numeric_limits<uint64_t>::max();
+
+    uint64_t commandId = invalidCommandId;
+    L0::CommandList *commandList = nullptr;
+};
+
+using ExecutableGraphNodeCommands = std::vector<ExecutableGraphNodeCommand>;
+
+struct ClosureInstantiateContext {
     ExternalCbEventInfoContainer *cbEventInfoContainer = nullptr;
     L0::CommandList *executorCommandList = nullptr;
     const GraphInternalEvents *internalEvents = nullptr;
+    ExecutableGraphNodeCommands *nodeCommands = nullptr;
     StoredCbEventState storedCbEventState;
 };
 
@@ -442,11 +458,19 @@ struct ClosureExternalStorage {
     using ImageRegionId = uint32_t;
     using CopyRegionId = uint32_t;
     using KernelArgumentsId = uint32_t;
+    using KernelArguments = StackVec<void *, decltype(NEO::KernelDescriptor::PayloadMappings::explicitArgs)::onStackCaps>;
 
     static constexpr EventsListId invalidEventsListId = std::numeric_limits<EventsListId>::max();
     static constexpr ImageRegionId invalidImageRegionId = std::numeric_limits<ImageRegionId>::max();
     static constexpr CopyRegionId invalidCopyRegionId = std::numeric_limits<CopyRegionId>::max();
     static constexpr KernelArgumentsId invalidKernelArgumentsId = std::numeric_limits<KernelArgumentsId>::max();
+
+    ClosureExternalStorage() = default;
+    ~ClosureExternalStorage();
+    ClosureExternalStorage(const ClosureExternalStorage &) = delete;
+    ClosureExternalStorage &operator=(const ClosureExternalStorage &) = delete;
+    ClosureExternalStorage(ClosureExternalStorage &&) = delete;
+    ClosureExternalStorage &operator=(ClosureExternalStorage &&) = delete;
 
     void reset() {
         waitEvents.clear();
@@ -524,12 +548,12 @@ struct ClosureExternalStorage {
         return copyRegions.data() + id;
     }
 
-    StackVec<void *, 16> getKernelArguments(std::span<const NEO::ArgDescriptor> argDescriptors, KernelArgumentsId id) {
+    KernelArguments getKernelArguments(std::span<const NEO::ArgDescriptor> argDescriptors, KernelArgumentsId id) {
         if (invalidKernelArgumentsId == id) {
             return {};
         }
         auto offset = id;
-        StackVec<void *, 16> ret;
+        KernelArguments ret;
         ret.reserve(argDescriptors.size());
         for (size_t i = 0; i < argDescriptors.size(); i++) {
             auto &argDesc = argDescriptors[i];
@@ -547,6 +571,8 @@ struct ClosureExternalStorage {
 
   public:
     ze_result_t lastResult = ZE_RESULT_SUCCESS;
+    std::unique_ptr<GraphNode> graphNode;
+    bool graphNodeCreationEnabled = false;
 };
 
 template <CaptureApi api>
@@ -564,7 +590,7 @@ struct Closure {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
         DEBUG_BREAK_IF(true);
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
@@ -708,6 +734,69 @@ inline bool getCommandsGraphExternalSignalFlag(TArgs... args) {
     return false;
 }
 
+template <CaptureApi api>
+concept IsGraphNodeCreatingApi = (api == CaptureApi::zeCommandListAppendLaunchKernelWithParameters) ||
+                                 (api == CaptureApi::zeCommandListAppendLaunchKernelWithArguments);
+
+inline constexpr ze_mutable_graph_node_exp_flags_t allMutableGraphNodeFlagsExceptKernelInstruction = ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_KERNEL_ARGUMENT |
+                                                                                                     ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_COUNT |
+                                                                                                     ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GROUP_SIZE |
+                                                                                                     ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_GLOBAL_OFFSET |
+                                                                                                     ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_SIGNAL_EVENT |
+                                                                                                     ZE_MUTABLE_GRAPH_NODE_EXP_FLAG_WAIT_EVENTS;
+
+inline ze_mutable_graph_node_exp_flags_t resolveGraphNodeFlags(ze_mutable_graph_node_exp_flags_t flags) {
+    if (0u == flags) {
+        return allMutableGraphNodeFlagsExceptKernelInstruction;
+    }
+    return flags;
+}
+
+bool isGraphNodeDescriptorPresent(const void *pNext);
+bool areGraphNodeDescriptorFlagsSupported(ze_command_list_handle_t hCommandList, const void *pNext);
+void updateGraphNodeReferences(ze_graph_node_handle_t graphNodeHandle, ze_group_count_t *groupCounts, ze_group_size_t *groupSizes);
+
+struct CapturedLaunchKernelState {
+    CapturedLaunchKernelState() = default;
+    ~CapturedLaunchKernelState();
+
+    CapturedLaunchKernelState(const CapturedLaunchKernelState &) = delete;
+    CapturedLaunchKernelState &operator=(const CapturedLaunchKernelState &) = delete;
+    CapturedLaunchKernelState(CapturedLaunchKernelState &&) = delete;
+    CapturedLaunchKernelState &operator=(CapturedLaunchKernelState &&) = delete;
+
+    void *clonedPNext = nullptr;
+    ze_graph_node_handle_t graphNodeHandle = nullptr;
+};
+
+static_assert(NEO::NonCopyableAndNonMovable<CapturedLaunchKernelState>);
+
+template <CaptureApi api, typename... TArgs>
+    requires IsGraphNodeCreatingApi<api>
+inline bool isCommandsGraphNodeDescriptorPresent(TArgs... args) {
+    typename Closure<api>::ApiArgs structuredApiArgs{args...};
+    return isGraphNodeDescriptorPresent(structuredApiArgs.pNext);
+}
+
+template <CaptureApi api, typename... TArgs>
+    requires(false == IsGraphNodeCreatingApi<api>)
+inline bool isCommandsGraphNodeDescriptorPresent(TArgs... args) {
+    return false;
+}
+
+template <CaptureApi api, typename... TArgs>
+    requires IsGraphNodeCreatingApi<api>
+inline bool areCommandsGraphNodeDescriptorFlagsSupported(TArgs... args) {
+    typename Closure<api>::ApiArgs structuredApiArgs{args...};
+    return areGraphNodeDescriptorFlagsSupported(structuredApiArgs.hCommandList, structuredApiArgs.pNext);
+}
+
+template <CaptureApi api, typename... TArgs>
+    requires(false == IsGraphNodeCreatingApi<api>)
+inline bool areCommandsGraphNodeDescriptorFlagsSupported(TArgs... args) {
+    return true;
+}
+
 struct IndirectArgsWithWaitEvents {
     IndirectArgsWithWaitEvents() = default;
     template <typename ApiArgsT>
@@ -787,7 +876,7 @@ struct Closure<CaptureApi::NoopedCommandListFailedFunction> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const {
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const {
         return ZE_RESULT_SUCCESS;
     }
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const {
@@ -814,7 +903,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryCopy> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -834,7 +923,7 @@ struct Closure<CaptureApi::zeCommandListAppendBarrier> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -853,7 +942,7 @@ struct Closure<CaptureApi::zeCommandListAppendWaitOnEvents> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -883,7 +972,7 @@ struct Closure<CaptureApi::zeCommandListAppendWaitOnEventsWithParameters> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -904,7 +993,7 @@ struct Closure<CaptureApi::zeCommandListAppendWriteGlobalTimestamp> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -935,7 +1024,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryRangesBarrier> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -964,7 +1053,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryFill> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -998,7 +1087,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryCopyRegion> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1022,7 +1111,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryCopyFromContext> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1044,7 +1133,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopy> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1074,7 +1163,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopyRegion> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1101,7 +1190,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopyToMemory> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1128,7 +1217,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopyFromMemory> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1147,7 +1236,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryPrefetch> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1168,7 +1257,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemAdvise> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1186,7 +1275,7 @@ struct Closure<CaptureApi::zeCommandListAppendSignalEvent> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1215,7 +1304,7 @@ struct Closure<CaptureApi::zeCommandListAppendSignalEventWithParameters> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1233,7 +1322,7 @@ struct Closure<CaptureApi::zeCommandListAppendEventReset> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1268,7 +1357,7 @@ struct Closure<CaptureApi::zeCommandListAppendQueryKernelTimestamps> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1298,7 +1387,7 @@ struct Closure<CaptureApi::zeCommandListAppendSignalExternalSemaphoreExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1328,7 +1417,7 @@ struct Closure<CaptureApi::zeCommandListAppendWaitExternalSemaphoreExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1357,7 +1446,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopyToMemoryExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1386,7 +1475,7 @@ struct Closure<CaptureApi::zeCommandListAppendImageCopyFromMemoryExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1411,7 +1500,7 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchKernel> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1436,7 +1525,7 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchCooperativeKernel> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1460,7 +1549,7 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchKernelIndirect> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1486,7 +1575,7 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchMultipleKernelsIndirect> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1506,22 +1595,33 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchKernelWithParameters> {
 
     struct IndirectArgs : IndirectArgsWithWaitEvents {
         IndirectArgs(const Closure::ApiArgs &apiArgs, ClosureExternalStorage &externalStorage);
-        IndirectArgs(IndirectArgs &&other) noexcept
-            : IndirectArgsWithWaitEvents(std::move(static_cast<IndirectArgsWithWaitEvents &>(other))),
-              groupCounts(other.groupCounts),
-              clonedPNext(std::exchange(other.clonedPNext, nullptr)),
-              capturedKernel(std::move(other.capturedKernel)) {
-        }
-        IndirectArgs &operator=(IndirectArgs &&other) noexcept;
-        ~IndirectArgs();
         ze_group_count_t groupCounts;
-        void *clonedPNext = nullptr;
         std::unique_ptr<KernelImp> capturedKernel;
+        std::unique_ptr<CapturedLaunchKernelState> capturedLaunchKernelState;
     } indirectArgs;
 
-    Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
+    Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {
+        this->linkGraphNode();
+    }
+    Closure(Closure &&other) noexcept : apiArgs(other.apiArgs), indirectArgs(std::move(other.indirectArgs)) {
+        this->linkGraphNode();
+    }
+    Closure &operator=(Closure &&other) noexcept {
+        if (this != &other) {
+            this->apiArgs = other.apiArgs;
+            this->indirectArgs = std::move(other.indirectArgs);
+            this->linkGraphNode();
+        }
+        return *this;
+    }
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    auto linkGraphNode() -> void {
+        if (const auto *state = this->indirectArgs.capturedLaunchKernelState.get(); (nullptr != state) && (nullptr != state->graphNodeHandle)) {
+            updateGraphNodeReferences(state->graphNodeHandle, &this->indirectArgs.groupCounts, nullptr);
+        }
+    }
+
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1543,22 +1643,33 @@ struct Closure<CaptureApi::zeCommandListAppendLaunchKernelWithArguments> {
 
     struct IndirectArgs : IndirectArgsWithWaitEvents {
         IndirectArgs(const Closure::ApiArgs &apiArgs, ClosureExternalStorage &externalStorage);
-        IndirectArgs(IndirectArgs &&other) noexcept
-            : IndirectArgsWithWaitEvents(std::move(static_cast<IndirectArgsWithWaitEvents &>(other))),
-              clonedPNext(std::exchange(other.clonedPNext, nullptr)),
-              argumentsId(other.argumentsId),
-              capturedKernel(std::move(other.capturedKernel)) {
-        }
-        IndirectArgs &operator=(IndirectArgs &&other) noexcept;
-        ~IndirectArgs();
-        void *clonedPNext = nullptr;
         ClosureExternalStorage::KernelArgumentsId argumentsId = ClosureExternalStorage::invalidKernelArgumentsId;
         std::unique_ptr<KernelImp> capturedKernel;
+        std::unique_ptr<CapturedLaunchKernelState> capturedLaunchKernelState;
     } indirectArgs;
 
-    Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
+    Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {
+        this->linkGraphNode();
+    }
+    Closure(Closure &&other) noexcept : apiArgs(other.apiArgs), indirectArgs(std::move(other.indirectArgs)) {
+        this->linkGraphNode();
+    }
+    Closure &operator=(Closure &&other) noexcept {
+        if (this != &other) {
+            this->apiArgs = other.apiArgs;
+            this->indirectArgs = std::move(other.indirectArgs);
+            this->linkGraphNode();
+        }
+        return *this;
+    }
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    auto linkGraphNode() -> void {
+        if (const auto *state = this->indirectArgs.capturedLaunchKernelState.get(); (nullptr != state) && (nullptr != state->graphNodeHandle)) {
+            updateGraphNodeReferences(state->graphNodeHandle, &this->apiArgs.groupCounts, &this->apiArgs.groupSizes);
+        }
+    }
+
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1577,7 +1688,7 @@ struct Closure<CaptureApi::zetCommandListAppendMetricStreamerMarker> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1595,7 +1706,7 @@ struct Closure<CaptureApi::zetCommandListAppendMetricQueryBegin> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1616,7 +1727,7 @@ struct Closure<CaptureApi::zetCommandListAppendMetricQueryEnd> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1633,7 +1744,7 @@ struct Closure<CaptureApi::zetCommandListAppendMetricMemoryBarrier> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1652,7 +1763,7 @@ struct Closure<CaptureApi::zetCommandListAppendMarkerExp> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1684,7 +1795,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryCopyWithParameters> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1720,7 +1831,7 @@ struct Closure<CaptureApi::zeCommandListAppendMemoryFillWithParameters> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1743,7 +1854,7 @@ struct Closure<CaptureApi::zeCommandListAppendHostFunction> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1762,7 +1873,7 @@ struct Closure<CaptureApi::zeCommandListGetNextCommandIdExp> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1791,7 +1902,7 @@ struct Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExp> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1810,7 +1921,7 @@ struct Closure<CaptureApi::zeCommandListGetNextCommandIdExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 
@@ -1839,7 +1950,7 @@ struct Closure<CaptureApi::zeCommandListGetNextCommandIdWithKernelsExt> {
 
     Closure(const ApiArgs &apiArgs, ClosureExternalStorage &externalStorage) : apiArgs(apiArgs), indirectArgs(apiArgs, externalStorage) {}
 
-    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, CbExternalEventInstantiateContext &cbEventContext, std::optional<EventParams> enforcedEvents) const;
+    ze_result_t instantiateTo(L0::CommandList *executionTarget, ClosureExternalStorage &externalStorage, ClosureInstantiateContext &instantiateContext, std::optional<EventParams> enforcedEvents) const;
     ze_result_t invokeVisitor(void *visitorCallback, void *userData, ClosureExternalStorage &externalStorage) const;
 };
 

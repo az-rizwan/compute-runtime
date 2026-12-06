@@ -50,14 +50,28 @@ macro(create_project_source_tree target)
   endif()
 endmacro()
 
-macro(create_project_source_tree_with_exports target exports_filename)
+macro(create_project_source_tree_with_exports target exports_files)
   create_project_source_tree(${target} ${ARGN})
   if(MSVC)
-    if(NOT "${exports_filename}" STREQUAL "")
-      source_group("exports" FILES "${exports_filename}")
+    if(NOT "${exports_files}" STREQUAL "")
+      source_group("exports" FILES ${exports_files})
     endif()
   endif()
 endmacro()
+
+function(set_config_exports target use_release_exports release_exports_file internal_exports_file)
+  set(exports_files ${release_exports_file} ${internal_exports_file})
+  # listed in the sources only for the IDE, without HEADER_FILE_ONLY CMake would pass every .def source to the linker
+  set_source_files_properties(${exports_files} PROPERTIES HEADER_FILE_ONLY TRUE)
+  target_sources(${target} PRIVATE ${exports_files})
+  set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${exports_files})
+  set(config_exports_file "$<IF:${use_release_exports},${release_exports_file},${internal_exports_file}>")
+  if(WIN32)
+    target_link_options(${target} PRIVATE "SHELL:${CMAKE_LINK_DEF_FILE_FLAG}\"${config_exports_file}\"")
+  elseif(NOT ENABLE_DYNAMIC_MEMORY_TRACKING)
+    target_link_options(${target} PRIVATE "-Wl,--version-script=${config_exports_file}")
+  endif()
+endfunction()
 
 macro(apply_macro_for_each_core_type type)
   set(given_type ${type})
@@ -126,6 +140,8 @@ function(create_verify_headers_target folder)
                              ${IGC_OCL_ADAPTOR_DIR}
                              ${NEO__IGC_INCLUDE_DIR}
                              ${KHRONOS_HEADERS_DIR}
+                             ${KHRONOS_GL_HEADERS_DIR}
+                             ${KHRONOS_SPIRV_HEADERS_DIR}
                              ${VISA_INCLUDE_DIR}
                              ${IGA_INCLUDE_DIR}
                              ${NEO_SOURCE_DIR}/shared/test/common/test_configuration/unit_tests

@@ -13,6 +13,7 @@
 #include "shared/source/gmm_helper/resource_info.h"
 #include "shared/source/helpers/get_info.h"
 #include "shared/source/helpers/hw_info.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/memory_manager/allocation_properties.h"
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/os_interface/product_helper.h"
@@ -97,7 +98,7 @@ Image *D3DTexture<D3D>::create2d(Context *context, D3DTexture2d *d3dTexture, cl_
 
     D3DSharing<D3D>::updateImgInfoAndDesc(alloc->getDefaultGmm(), imgInfo, imagePlane, arrayIndex);
 
-    auto d3dTextureObj = new D3DTexture<D3D>(context, d3dTexture, subresource, textureStaging, sharedResource);
+    auto d3dTextureObj = std::unique_ptr<D3DTexture<D3D>>(new D3DTexture<D3D>(context, d3dTexture, subresource, textureStaging, sharedResource));
 
     auto &executionEnvironment = memoryManager->peekExecutionEnvironment();
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[rootDeviceIndex];
@@ -105,11 +106,15 @@ Image *D3DTexture<D3D>::create2d(Context *context, D3DTexture2d *d3dTexture, cl_
     const ClSurfaceFormatInfo *clSurfaceFormat = nullptr;
     if ((textureDesc.Format == DXGI_FORMAT_NV12) || (textureDesc.Format == DXGI_FORMAT_P010) || (textureDesc.Format == DXGI_FORMAT_P016)) {
         clSurfaceFormat = findYuvSurfaceFormatInfo(textureDesc.Format, imagePlane, flags);
-        imgInfo.surfaceFormat = &clSurfaceFormat->surfaceFormat;
     } else {
         clSurfaceFormat = D3DSharing<D3D>::findSurfaceFormatInfo(alloc->getDefaultGmm()->gmmResourceInfo->getResourceFormat(), flags);
-        imgInfo.surfaceFormat = &clSurfaceFormat->surfaceFormat;
     }
+    if (clSurfaceFormat == nullptr) {
+        memoryManager->freeGraphicsMemory(alloc);
+        err.set(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+        return nullptr;
+    }
+    imgInfo.surfaceFormat = &clSurfaceFormat->surfaceFormat;
 
     if (alloc->getDefaultGmm()->unifiedAuxTranslationCapable()) {
         const auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
@@ -119,7 +124,7 @@ Image *D3DTexture<D3D>::create2d(Context *context, D3DTexture2d *d3dTexture, cl_
     auto multiGraphicsAllocation = MultiGraphicsAllocation(rootDeviceIndex);
     multiGraphicsAllocation.addAllocation(alloc);
 
-    return Image::createSharedImage(context, d3dTextureObj, mcsSurfaceInfo, std::move(multiGraphicsAllocation), nullptr, flags, 0, clSurfaceFormat, imgInfo, __GMM_NO_CUBE_MAP, 0, 0, false, retCode);
+    return Image::createSharedImage(context, d3dTextureObj.release(), mcsSurfaceInfo, std::move(multiGraphicsAllocation), nullptr, flags, 0, clSurfaceFormat, imgInfo, __GMM_NO_CUBE_MAP, 0, 0, false, retCode);
 }
 
 template <typename D3D>
@@ -189,8 +194,13 @@ Image *D3DTexture<D3D>::create3d(Context *context, D3DTexture3d *d3dTexture, cl_
     auto &executionEnvironment = memoryManager->peekExecutionEnvironment();
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[rootDeviceIndex];
     auto hwInfo = rootDeviceEnvironment.getHardwareInfo();
-    auto d3dTextureObj = new D3DTexture<D3D>(context, d3dTexture, subresource, textureStaging, sharedResource);
+    auto d3dTextureObj = std::unique_ptr<D3DTexture<D3D>>(new D3DTexture<D3D>(context, d3dTexture, subresource, textureStaging, sharedResource));
     auto *clSurfaceFormat = D3DSharing<D3D>::findSurfaceFormatInfo(alloc->getDefaultGmm()->gmmResourceInfo->getResourceFormat(), flags);
+    if (clSurfaceFormat == nullptr) {
+        memoryManager->freeGraphicsMemory(alloc);
+        err.set(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+        return nullptr;
+    }
 
     imgInfo.surfaceFormat = &clSurfaceFormat->surfaceFormat;
 
@@ -202,7 +212,7 @@ Image *D3DTexture<D3D>::create3d(Context *context, D3DTexture3d *d3dTexture, cl_
     auto multiGraphicsAllocation = MultiGraphicsAllocation(rootDeviceIndex);
     multiGraphicsAllocation.addAllocation(alloc);
 
-    auto image = Image::createSharedImage(context, d3dTextureObj, mcsSurfaceInfo, std::move(multiGraphicsAllocation), nullptr, flags, 0, clSurfaceFormat, imgInfo, __GMM_NO_CUBE_MAP, 0, 0, false, retCode);
+    auto image = Image::createSharedImage(context, d3dTextureObj.release(), mcsSurfaceInfo, std::move(multiGraphicsAllocation), nullptr, flags, 0, clSurfaceFormat, imgInfo, __GMM_NO_CUBE_MAP, 0, 0, false, retCode);
     if (image == nullptr) {
         return nullptr;
     }

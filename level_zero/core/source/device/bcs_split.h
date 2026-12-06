@@ -8,6 +8,7 @@
 #pragma once
 
 #include "shared/source/command_stream/transfer_direction.h"
+#include "shared/source/helpers/engine_control.h"
 
 #include "level_zero/core/source/cmdlist/cmdlist_hw_immediate.h"
 #include "level_zero/core/source/cmdqueue/cmdqueue.h"
@@ -42,9 +43,10 @@ class BcsSplitEvents {
     std::lock_guard<std::mutex> obtainLock() { return std::lock_guard<std::mutex>(mtx); }
     void resetAggregatedEventState(BcsSplitParams::SplitEventPackage &package, bool markerCompleted, bool keepRecordedCmdListReservation);
     const BcsSplitParams::EventsResources &getEventResources() const { return eventResources; }
-    void resetAggregatedEventsStateForRecordedSubmission(const std::vector<BcsSplitParams::SplitEventPackage *> &packages, bool keepRecordedCmdListReservation);
+    void resetAggregatedEventsStateForRecordedSubmission(const std::vector<BcsSplitParams::SplitEventPackage *> &packages, bool keepRecordedCmdListReservation, bool resetCounterStorage);
 
   protected:
+    void resetAggregatedEventMarkerState(BcsSplitParams::SplitEventPackage &package, bool markerCompleted, bool keepRecordedCmdListReservation);
     BcsSplitParams::SplitEventPackage *acquireAggregatedPackage(Context *context, bool reserveForRecordedCmdList);
     BcsSplitParams::SplitEventPackage *tryRecyclePoolPackage();
     BcsSplitParams::SplitEventPackage &acquireOldestPackageBlocking();
@@ -76,6 +78,10 @@ class BcsSplit {
     std::vector<CommandList *> h2dCmdLists;
     std::vector<CommandList *> d2hCmdLists;
 
+    std::vector<CommandList *> hpCmdLists;
+    std::vector<CommandList *> hpH2dCmdLists;
+    std::vector<CommandList *> hpD2hCmdLists;
+
     template <GFXCORE_FAMILY gfxCoreFamily>
     ze_result_t appendImmediateSplitCall(CommandListCoreFamilyImmediate<gfxCoreFamily> *cmdList,
                                          const BcsSplitParams::CopyParams &copyParams,
@@ -98,22 +104,28 @@ class BcsSplit {
                                                ze_event_handle_t *phWaitEvents,
                                                AppendCallFuncT<gfxCoreFamily> appendCall);
 
-    void dispatchRecordedCmdLists(const std::vector<CommandList *> &recordedSubCmdLists);
+    std::vector<CommandList *> &getCmdListsForRecordedSplit(bool highPriority);
 
-    bool setupDevice(NEO::CommandStreamReceiver *csr, bool copyOffloadEnabled);
-    void releaseResources();
+    bool setupDevice(NEO::CommandStreamReceiver *csr, bool copyOffloadEnabled, bool highPriority);
+    void releaseResources(bool forceRelease);
     Device &getDevice() const { return device; }
 
-    BcsSplitParams::CmdListsForSplitContainer getCmdListsForSplit(NEO::TransferDirection direction, size_t totalTransferSize);
+    BcsSplitParams::CmdListsForSplitContainer getCmdListsForSplit(NEO::TransferDirection direction, size_t totalTransferSize, bool highPriority);
 
     BcsSplit(Device &device) : events(*this), device(device) {};
 
   protected:
-    std::vector<CommandList *> &selectCmdLists(NEO::TransferDirection direction);
+    using EngineLookupFuncT = std::function<NEO::EngineControl *(NEO::Device &, aub_stream::EngineType)>;
+
+    std::vector<CommandList *> &selectCmdLists(NEO::TransferDirection direction, bool highPriority);
     uint64_t getAggregatedEventIncrementValForSplit(const Event *signalEvent, bool useSignalEventForSplit, size_t engineCountForSplit);
     void setupEnginesMask();
-    bool setupQueues();
-    void populateCsrsForQueues(BcsSplitParams::CsrContainer &csrs, NEO::EngineUsage engineUsage);
+    bool collectRegularCsrs(BcsSplitParams::CsrContainer &csrs);
+    bool collectHighPriorityCsrs(BcsSplitParams::CsrContainer &csrs);
+    bool ensureHighPriorityQueues();
+    void createHighPriorityCmdLists(const BcsSplitParams::CsrContainer &csrs);
+    void createCmdListsForCsrs(const BcsSplitParams::CsrContainer &csrs, std::vector<CommandList *> &allCmdLists, std::vector<CommandList *> &h2dLists, std::vector<CommandList *> &d2hLists);
+    void populateCsrsForQueues(BcsSplitParams::CsrContainer &csrs, const EngineLookupFuncT &getEngine);
 
     template <GFXCORE_FAMILY gfxCoreFamily>
     ze_result_t appendSubSplitCommon(CommandListCoreFamily<gfxCoreFamily> *mainCmdList,
@@ -132,16 +144,18 @@ class BcsSplit {
                                      AppendCallFuncT<gfxCoreFamily> appendCall);
 
     template <GFXCORE_FAMILY gfxCoreFamily>
-    void appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainCmdList,
-                               StackVec<ze_event_handle_t, 16> &subCopyEvents,
-                               Event *signalEvent,
-                               Event *markerEvent,
-                               bool useSignalEventForSubCopy,
-                               bool hasRelaxedOrderingDependencies);
+    ze_result_t appendPostSubCopySync(CommandListCoreFamily<gfxCoreFamily> *mainCmdList,
+                                      StackVec<ze_event_handle_t, 16> &subCopyEvents,
+                                      Event *signalEvent,
+                                      Event *markerEvent,
+                                      bool useSignalEventForSubCopy,
+                                      bool hasRelaxedOrderingDependencies);
 
     Device &device;
     NEO::BcsSplitSettings splitSettings = {};
     uint32_t clientCount = 0u;
+    BcsSplitParams::CsrContainer hpCsrs;
+    bool highPriorityQueuesUnavailable = false;
 
     std::mutex mtx;
 };

@@ -5,6 +5,8 @@
  *
  */
 
+#include "shared/source/gmm_helper/gmm_format_helper.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/os_interface/windows/driver_info_windows.h"
 #include "shared/source/utilities/arrayref.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
@@ -221,6 +223,32 @@ TYPED_TEST_P(D3DTests, givenSharedObjectAndNTHandleAndAllocationFailedWhen2dCrea
     EXPECT_EQ(retCode, CL_OUT_OF_HOST_MEMORY);
 
     EXPECT_EQ(1u, this->mockSharingFcns->getTexture2dDescCalled);
+}
+
+TYPED_TEST_P(D3DTests, givenResourceFormatWithoutSurfaceFormatWhen2dCreatedThenReturnInvalidImageFormatDescriptor) {
+    this->mockGmmResInfo->mockResourceCreateParams.Format = GMM_FORMAT_BC1_UNORM;
+
+    this->mockSharingFcns->getTexture2dDescSetParams = true;
+    this->mockSharingFcns->getTexture2dDescParamsSet.textureDesc = this->mockSharingFcns->mockTexture2dDesc;
+
+    cl_int retCode = CL_SUCCESS;
+    auto image = std::unique_ptr<Image>(D3DTexture<TypeParam>::create2d(this->context, reinterpret_cast<typename TestFixture::D3DTexture2d *>(&this->dummyD3DTexture), CL_MEM_READ_WRITE, 0, &retCode));
+    EXPECT_EQ(nullptr, image.get());
+    EXPECT_EQ(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR, retCode);
+    EXPECT_EQ(0u, this->mockSharingFcns->getTrackedResourcesVector()->size());
+}
+
+TYPED_TEST_P(D3DTests, givenResourceFormatWithoutSurfaceFormatWhen3dCreatedThenReturnInvalidImageFormatDescriptor) {
+    this->mockGmmResInfo->mockResourceCreateParams.Format = GMM_FORMAT_BC1_UNORM;
+
+    this->mockSharingFcns->getTexture3dDescSetParams = true;
+    this->mockSharingFcns->getTexture3dDescParamsSet.textureDesc = this->mockSharingFcns->mockTexture3dDesc;
+
+    cl_int retCode = CL_SUCCESS;
+    auto image = std::unique_ptr<Image>(D3DTexture<TypeParam>::create3d(this->context, reinterpret_cast<typename TestFixture::D3DTexture3d *>(&this->dummyD3DTexture), CL_MEM_READ_WRITE, 0, &retCode));
+    EXPECT_EQ(nullptr, image.get());
+    EXPECT_EQ(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR, retCode);
+    EXPECT_EQ(0u, this->mockSharingFcns->getTrackedResourcesVector()->size());
 }
 
 TYPED_TEST_P(D3DTests, givenNV12FormatAndOddPlaneWhen2dCreatedThenSetPlaneParams) {
@@ -715,7 +743,7 @@ TYPED_TEST_P(D3DTests, givenPackedFormatWhenLookingForSurfaceFormatThenReturnVal
     EXPECT_GT(SurfaceFormats::packed().size(), 0u);
     uint32_t counter = 0;
     for (auto &format : SurfaceFormats::packed()) {
-        auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(format.surfaceFormat.gmmSurfaceFormat, CL_MEM_READ_ONLY);
+        auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(toGmmResourceFormat(format.surfaceFormat.gmmSurfaceFormat), CL_MEM_READ_ONLY);
         ASSERT_NE(nullptr, surfaceFormat);
         counter++;
         EXPECT_EQ(&format, surfaceFormat);
@@ -731,7 +759,7 @@ TYPED_TEST_P(D3DTests, givenReadonlyFormatWhenLookingForSurfaceFormatThenReturnV
             format.oclImageFormat.image_channel_order == CL_BGRA ||
             format.oclImageFormat.image_channel_order == CL_RG ||
             format.oclImageFormat.image_channel_order == CL_R) {
-            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(format.surfaceFormat.gmmSurfaceFormat, CL_MEM_READ_ONLY);
+            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(toGmmResourceFormat(format.surfaceFormat.gmmSurfaceFormat), CL_MEM_READ_ONLY);
             ASSERT_NE(nullptr, surfaceFormat);
             EXPECT_EQ(&format, surfaceFormat);
         }
@@ -746,7 +774,7 @@ TYPED_TEST_P(D3DTests, givenWriteOnlyFormatWhenLookingForSurfaceFormatThenReturn
             format.oclImageFormat.image_channel_order == CL_BGRA ||
             format.oclImageFormat.image_channel_order == CL_RG ||
             format.oclImageFormat.image_channel_order == CL_R) {
-            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(format.surfaceFormat.gmmSurfaceFormat, CL_MEM_WRITE_ONLY);
+            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(toGmmResourceFormat(format.surfaceFormat.gmmSurfaceFormat), CL_MEM_WRITE_ONLY);
             ASSERT_NE(nullptr, surfaceFormat);
             EXPECT_EQ(&format, surfaceFormat);
         }
@@ -761,7 +789,7 @@ TYPED_TEST_P(D3DTests, givenReadWriteFormatWhenLookingForSurfaceFormatThenReturn
             format.oclImageFormat.image_channel_order == CL_BGRA ||
             format.oclImageFormat.image_channel_order == CL_RG ||
             format.oclImageFormat.image_channel_order == CL_R) {
-            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(format.surfaceFormat.gmmSurfaceFormat, CL_MEM_READ_WRITE);
+            auto surfaceFormat = D3DSharing<TypeParam>::findSurfaceFormatInfo(toGmmResourceFormat(format.surfaceFormat.gmmSurfaceFormat), CL_MEM_READ_WRITE);
             ASSERT_NE(nullptr, surfaceFormat);
             EXPECT_EQ(&format, surfaceFormat);
         }
@@ -795,6 +823,8 @@ REGISTER_TYPED_TEST_SUITE_P(D3DTests,
                             givenSharedObjectFromInvalidContextAndNTHandleWhen2dCreatedThenReturnCorrectCode,
                             givenSharedObjectAndAllocationFailedWhen2dCreatedThenReturnCorrectCode,
                             givenSharedObjectAndNTHandleAndAllocationFailedWhen2dCreatedThenReturnCorrectCode,
+                            givenResourceFormatWithoutSurfaceFormatWhen2dCreatedThenReturnInvalidImageFormatDescriptor,
+                            givenResourceFormatWithoutSurfaceFormatWhen3dCreatedThenReturnInvalidImageFormatDescriptor,
                             givenP010FormatAndEvenPlaneWhen2dCreatedThenSetPlaneParams,
                             givenP016FormatAndEvenPlaneWhen2dCreatedThenSetPlaneParams,
                             givenNV12FormatAndOddPlaneWhen2dCreatedThenSetPlaneParams,

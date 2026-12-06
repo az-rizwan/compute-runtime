@@ -155,7 +155,6 @@ PreemptionMode ClDevice::getPreemptionMode() const { return device.getPreemption
 Debugger *ClDevice::getDebugger() { return device.getDebugger(); }
 ExecutionEnvironment *ClDevice::getExecutionEnvironment() const { return device.getExecutionEnvironment(); }
 const RootDeviceEnvironment &ClDevice::getRootDeviceEnvironment() const { return device.getRootDeviceEnvironment(); }
-bool ClDevice::isFullRangeSvm() const { return device.isFullRangeSvm(); }
 bool ClDevice::areSharedSystemAllocationsAllowed() const { return device.areSharedSystemAllocationsAllowed(); }
 uint32_t ClDevice::getRootDeviceIndex() const { return device.getRootDeviceIndex(); }
 uint32_t ClDevice::getNumGenericSubDevices() const { return device.getNumGenericSubDevices(); }
@@ -272,7 +271,7 @@ const CompilerProductHelper &ClDevice::getCompilerProductHelper() const {
     return device.getCompilerProductHelper();
 }
 
-cl_version ClDevice::getExtensionVersion(std::string name) {
+cl_version ClDevice::getExtensionVersion(const std::string &name) {
     return getOclCExtensionVersion(name, CL_MAKE_VERSION(1u, 0, 0));
 }
 

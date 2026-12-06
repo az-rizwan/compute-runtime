@@ -7,6 +7,7 @@
 
 #include "shared/source/os_interface/windows/sys_calls.h"
 
+#include "shared/source/helpers/constants.h"
 #include "shared/source/os_interface/windows/os_inc.h"
 #include "shared/test/common/mock_gdi/mock_driver_store_paths.h"
 #include "shared/test/common/os_interface/windows/mock_sys_calls.h"
@@ -24,8 +25,9 @@ unsigned int getProcessId() {
     return 0xABCEDF;
 }
 
+unsigned int getCurrentProcessIdResult = 0xABCEDF;
 unsigned int getCurrentProcessId() {
-    return 0xABCEDF;
+    return getCurrentProcessIdResult;
 }
 
 std::string getProcessNameResult = "process_name";
@@ -45,6 +47,8 @@ BOOL getLastErrorConstantResult = TRUE;
 bool isShutdownInProgressRetVal = false;
 BOOL systemPowerStatusRetVal = 1;
 BYTE systemPowerStatusACLineStatusOverride = 1;
+BOOL getPhysicallyInstalledSystemMemoryRetVal = TRUE;
+ULONGLONG physicallyInstalledSystemMemoryInKilobytes = 16 * MemoryConstants::gigaByte / MemoryConstants::kiloByte;
 const wchar_t *currentLibraryPath = mockLibraryFromAdapterDriverStore.data();
 DWORD getModuleFileNameResult = TRUE;
 uint32_t regOpenKeySuccessCount = 0u;
@@ -141,6 +145,25 @@ SIZE_T mapViewOfFileLastNumberOfBytesToMap = 0u;
 
 size_t unmapViewOfFileCalled = 0u;
 LPCVOID unmapViewOfFileLastAddress = nullptr;
+
+size_t createFileMapping2Called = 0u;
+HANDLE createFileMapping2Result = reinterpret_cast<HANDLE>(dummyHandle);
+CreateFileMapping2Call createFileMapping2LastCall = {};
+
+size_t mapViewOfFile3Called = 0u;
+bool mapViewOfFile3Fails = false;
+PVOID mapViewOfFile3DefaultView = reinterpret_cast<PVOID>(0x10000000);
+MapViewOfFile3Call mapViewOfFile3LastCall = {};
+
+size_t unmapViewOfFile2Called = 0u;
+UnmapViewOfFile2Call unmapViewOfFile2LastCall = {};
+
+constexpr uintptr_t virtualAlloc2DefaultAddress = 0x20000000;
+size_t virtualAlloc2Called = 0u;
+VirtualAlloc2Call virtualAlloc2LastCall = {};
+
+size_t virtualFreeCalled = 0u;
+VirtualFreeCall virtualFreeCalls[virtualFreeCallsCapacity] = {};
 
 size_t setProcessPowerThrottlingStateCalled = 0u;
 ProcessPowerThrottlingState setProcessPowerThrottlingStateLastValue{};
@@ -292,7 +315,11 @@ BOOL resetEvent(HANDLE hEvent) {
     return resetEventResult;
 }
 
+std::atomic<size_t> setEventCalled = 0u;
+HANDLE setEventLastHandle = nullptr;
 BOOL setEvent(HANDLE hEvent) {
+    setEventCalled++;
+    setEventLastHandle = hEvent;
     return TRUE;
 }
 
@@ -352,6 +379,11 @@ BOOL closeHandle(HANDLE hObject) {
 BOOL getSystemPowerStatus(LPSYSTEM_POWER_STATUS systemPowerStatusPtr) {
     systemPowerStatusPtr->ACLineStatus = systemPowerStatusACLineStatusOverride;
     return systemPowerStatusRetVal;
+}
+
+BOOL getPhysicallyInstalledSystemMemory(PULONGLONG totalMemoryInKilobytes) {
+    *totalMemoryInKilobytes = physicallyInstalledSystemMemoryInKilobytes;
+    return getPhysicallyInstalledSystemMemoryRetVal;
 }
 
 BOOL (*sysCallsGetLogicalProcessorInformationEx)(LOGICAL_PROCESSOR_RELATIONSHIP relationshipType, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buffer, PDWORD returnedLength) = nullptr;
@@ -561,6 +593,41 @@ BOOL unmapViewOfFile(LPCVOID lpBaseAddress) {
     return TRUE;
 }
 
+HANDLE createFileMapping2(HANDLE file, LPSECURITY_ATTRIBUTES securityAttributes, ULONG desiredAccess, ULONG pageProtection, ULONG allocationAttributes, ULONG64 maximumSize, PCWSTR name) {
+    createFileMapping2Called++;
+    createFileMapping2LastCall = {pageProtection, allocationAttributes, maximumSize};
+    return createFileMapping2Result;
+}
+
+PVOID mapViewOfFile3(HANDLE fileMapping, HANDLE process, PVOID baseAddress, ULONG64 offset, SIZE_T viewSize, ULONG allocationType, ULONG pageProtection) {
+    mapViewOfFile3Called++;
+    mapViewOfFile3LastCall = {fileMapping, baseAddress, offset, viewSize, allocationType};
+    if (mapViewOfFile3Fails) {
+        return nullptr;
+    }
+    return baseAddress ? baseAddress : mapViewOfFile3DefaultView;
+}
+
+BOOL unmapViewOfFile2(HANDLE process, PVOID baseAddress, ULONG unmapFlags) {
+    unmapViewOfFile2Called++;
+    unmapViewOfFile2LastCall = {baseAddress, unmapFlags};
+    return TRUE;
+}
+
+PVOID virtualAlloc2(HANDLE process, PVOID baseAddress, SIZE_T size, ULONG allocationType, ULONG pageProtection) {
+    virtualAlloc2Called++;
+    virtualAlloc2LastCall = {baseAddress, size, allocationType, pageProtection};
+    return baseAddress ? baseAddress : reinterpret_cast<PVOID>(virtualAlloc2DefaultAddress);
+}
+
+BOOL virtualFree(LPVOID address, SIZE_T size, DWORD freeType) {
+    if (virtualFreeCalled < virtualFreeCallsCapacity) {
+        virtualFreeCalls[virtualFreeCalled] = {address, size, freeType};
+    }
+    virtualFreeCalled++;
+    return TRUE;
+}
+
 void coTaskMemFree(LPVOID pv) {
     return;
 }
@@ -767,7 +834,11 @@ LSTATUS regQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved, LPDW
 
 MEMORY_BASIC_INFORMATION virtualQueryMemoryBasicInformation = {};
 SIZE_T virtualQueryResult = sizeof(MEMORY_BASIC_INFORMATION);
+SIZE_T (*sysCallsVirtualQuery)(LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer, SIZE_T dwLength) = nullptr;
 SIZE_T virtualQuery(LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer, SIZE_T dwLength) {
+    if (sysCallsVirtualQuery) {
+        return sysCallsVirtualQuery(lpAddress, lpBuffer, dwLength);
+    }
     memcpy_s(lpBuffer, sizeof(MEMORY_BASIC_INFORMATION), &virtualQueryMemoryBasicInformation, sizeof(MEMORY_BASIC_INFORMATION));
     return virtualQueryResult;
 }

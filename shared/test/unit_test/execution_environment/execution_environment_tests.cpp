@@ -12,6 +12,7 @@
 #include "shared/source/compiler_interface/compiler_interface.h"
 #include "shared/source/debugger/debugger.h"
 #include "shared/source/device/device.h"
+#include "shared/source/device/device_group_sort_key.h"
 #include "shared/source/direct_submission/direct_submission_controller.h"
 #include "shared/source/execution_environment/execution_environment.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
@@ -26,20 +27,27 @@
 #include "shared/source/os_interface/os_time.h"
 #include "shared/source/release_helpers/release_helper/release_helper.h"
 #include "shared/source/utilities/logger.h"
-#include "shared/test/common/fixtures/mock_aub_center_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
+#include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/stream_capture.h"
 #include "shared/test/common/mocks/mock_ail_configuration.h"
+#include "shared/test/common/mocks/mock_aub_manager.h"
 #include "shared/test/common/mocks/mock_device.h"
 #include "shared/test/common/mocks/mock_driver_model.h"
 #include "shared/test/common/mocks/mock_execution_environment.h"
+#include "shared/test/common/mocks/mock_gfx_core_helper.h"
 #include "shared/test/common/mocks/mock_io_functions.h"
 #include "shared/test/common/mocks/mock_memory_manager.h"
 #include "shared/test/common/mocks/mock_memory_operations_handler.h"
+#include "shared/test/common/mocks/mock_sip_external_lib.h"
+#include "shared/test/common/mocks/mock_usm_memory_reuse_cleaner.h"
+#include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test.h"
 #include "shared/test/common/utilities/destructor_counted.h"
 
 using namespace NEO;
+
+using RootDeviceEnvironmentSipExternalLibTest = ::testing::Test;
 
 TEST(ExecutionEnvironment, givenDefaultConstructorWhenItIsCalledThenExecutionEnvironmentHasInitialRefCountZero) {
     ExecutionEnvironment environment;
@@ -134,27 +142,13 @@ TEST(ExecutionEnvironment, givenDeviceWhenItIsDestroyedThenMemoryManagerIsStillA
     EXPECT_NE(nullptr, executionEnvironment.memoryManager);
 }
 
-class TestAubCenter : public AubCenter {
-  public:
-    using AubCenter::AubCenter;
-
-    void resetAubManager() {
-        aubManager.reset(nullptr);
-    }
-};
 TEST(RootDeviceEnvironment, givenNullptrAubManagerWhenInitializeAubCenterIsCalledThenMessErrorIsPrintedAndAbortCalled) {
+    VariableBackup<bool> backupCreateAubManagerReturnsNullptr(&createAubManagerReturnsNullptr, true);
     StreamCapture capture;
     capture.captureStderr();
-    MockExecutionEnvironment executionEnvironment;
-    executionEnvironment.rootDeviceEnvironments[0]->setHwInfoAndInitHelpers(defaultHwInfo.get());
-    auto rootDeviceEnvironment = static_cast<MockRootDeviceEnvironment *>(executionEnvironment.rootDeviceEnvironments[0].get());
+    MockExecutionEnvironment executionEnvironment{defaultHwInfo.get(), false, 1u};
+    auto rootDeviceEnvironment = executionEnvironment.rootDeviceEnvironments[0].get();
 
-    MockAubCenterFixture::setMockAubCenter(*rootDeviceEnvironment, CommandStreamReceiverType::aub, true);
-    auto testAubCenter = std::make_unique<TestAubCenter>(*rootDeviceEnvironment, false, "", CommandStreamReceiverType::aub);
-    testAubCenter->resetAubManager();
-    rootDeviceEnvironment->aubCenter = std::move(testAubCenter);
-
-    rootDeviceEnvironment->useMockAubCenter = false;
     EXPECT_THROW(rootDeviceEnvironment->initAubCenter(true, "test.aub", CommandStreamReceiverType::aub), std::runtime_error);
 
     std::string output = capture.getCapturedStderr();
@@ -206,16 +200,6 @@ TEST(RootDeviceEnvironment, whenCreatingRootDeviceEnvironmentThenCreateOsAgnosti
     EXPECT_FALSE(deviceTime->isTimestampsRefreshEnabled());
 }
 
-TEST(RootDeviceEnvironment, givenUseAubStreamFalseWhenGetAubManagerIsCalledThenReturnNull) {
-    DebugManagerStateRestore dbgRestore;
-    debugManager.flags.UseAubStream.set(false);
-
-    MockExecutionEnvironment executionEnvironment{defaultHwInfo.get(), false, 1u};
-    auto rootDeviceEnvironment = executionEnvironment.rootDeviceEnvironments[0].get();
-    rootDeviceEnvironment->initAubCenter(false, "", CommandStreamReceiverType::aub);
-    auto aubManager = rootDeviceEnvironment->aubCenter->getAubManager();
-    EXPECT_EQ(nullptr, aubManager);
-}
 TEST(RootDeviceEnvironment, givenExecutionEnvironmentWhenInitializeAubCenterIsCalledThenItIsInitializedOnce) {
     MockExecutionEnvironment executionEnvironment{defaultHwInfo.get(), false, 1u};
     auto rootDeviceEnvironment = executionEnvironment.rootDeviceEnvironments[0].get();
@@ -324,6 +308,15 @@ TEST(ExecutionEnvironment, givenExperimentalUSMAllocationReuseCleanerSetAndNotEn
     EXPECT_NE(cleaner, nullptr);
 }
 
+TEST(ExecutionEnvironment, givenDirectSubmissionLightEnabledWhenInitializeUnifiedMemoryReuseCleanerThenCleanerIsCreated) {
+    VariableBackup<bool> supportedBackup{&mockUnifiedMemoryReuseCleanerSupported, true};
+    VariableBackup<decltype(NEO::Thread::createFunc)> funcBackup{&NEO::Thread::createFunc, [](void *(*func)(void *), void *arg) -> std::unique_ptr<Thread> { return nullptr; }};
+    MockExecutionEnvironment executionEnvironment{};
+    executionEnvironment.initializeUnifiedMemoryReuseCleaner(true);
+
+    EXPECT_NE(nullptr, executionEnvironment.unifiedMemoryReuseCleaner.get());
+}
+
 TEST(ExecutionEnvironment, givenNeoCalEnabledWhenCreateExecutionEnvironmentThenSetDebugVariables) {
     DebugManagerStateRestore restorer;
     debugManager.flags.NEO_CAL_ENABLED.set(1);
@@ -378,7 +371,6 @@ TEST(ExecutionEnvironment, givenLeoPlatformKeyAddedTwiceForSameProductFamilyThen
     executionEnvironment.addLeoPlatformKey(hwInfo);
 
     EXPECT_EQ(1u, executionEnvironment.getLeoPlatformKeys().size());
-    EXPECT_TRUE(executionEnvironment.isLeoRootDeviceDetected());
 }
 
 TEST(ExecutionEnvironment, givenExecutionEnvironmentWhenInitializeMemoryManagerIsCalledThenItIsInitialized) {
@@ -406,6 +398,7 @@ static_assert(sizeof(ExecutionEnvironment) == sizeof(std::unique_ptr<MemoryManag
                                                   sizeof(std::unordered_map<std::thread::id, std::string>) +
                                                   2 * sizeof(std::mutex) +
                                                   3 * sizeof(bool) +
+                                                  sizeof(std::optional<bool>) +
                                                   sizeof(DeviceHierarchyMode) +
                                                   sizeof(DebuggingMode) +
                                                   sizeof(std::unordered_map<uint32_t, uint32_t>) +
@@ -413,7 +406,7 @@ static_assert(sizeof(ExecutionEnvironment) == sizeof(std::unique_ptr<MemoryManag
                                                   sizeof(std::vector<std::tuple<std::string, uint32_t>>) +
                                                   sizeof(std::mutex) +
                                                   sizeof(std::vector<DeviceGroupSortKey>) +
-                                                  (is64bit ? 21 : 13),
+                                                  (is64bit ? 19 : 15),
               "New members detected in ExecutionEnvironment, please ensure that destruction sequence of objects is correct");
 
 TEST(ExecutionEnvironment, givenExecutionEnvironmentWithVariousMembersWhenItIsDestroyedThenDeleteSequenceIsSpecified) {
@@ -622,6 +615,71 @@ TEST(ExecutionEnvironment, givenIncorrectZeAffinityMaskWithFlatOrCombinedHierarc
     }
 }
 
+TEST(ExecutionEnvironment, givenZeAffinityMaskWithInvalidEntriesWhenParsingAffinityMaskThenOnlyValidEntriesSelectDevices) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+
+    struct TestCase {
+        const char *mask;
+        size_t expectedRootDevicesComposite;
+        size_t expectedRootDevicesFlat;
+    };
+    const TestCase testCases[] = {
+        {"a,1", 1u, 1u},
+        {"0,,1", 2u, 1u},
+        {"99999999999999999999,1", 1u, 1u},
+        {"4294967296,1", 1u, 1u},
+        {"0x1", 1u, 1u},
+        {"0.a,1", 1u, 1u},
+        {"0.4294967296,1", 1u, 1u},
+        {"0.0.0.0,1", 1u, 1u},
+    };
+
+    for (const auto &testCase : testCases) {
+        debugManager.flags.ZE_AFFINITY_MASK.set(testCase.mask);
+        for (auto deviceHierarchyMode : {DeviceHierarchyMode::composite, DeviceHierarchyMode::flat}) {
+            MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+            executionEnvironment.setDeviceHierarchyMode(deviceHierarchyMode);
+
+            executionEnvironment.parseAffinityMask();
+
+            auto expectedRootDevices = deviceHierarchyMode == DeviceHierarchyMode::composite ? testCase.expectedRootDevicesComposite : testCase.expectedRootDevicesFlat;
+            EXPECT_EQ(expectedRootDevices, executionEnvironment.rootDeviceEnvironments.size()) << "Failed for mask: " << testCase.mask << ", hierarchy: " << static_cast<int>(deviceHierarchyMode);
+        }
+    }
+}
+
+TEST(ExecutionEnvironment, givenZeAffinityMaskWithInvalidEntriesWhenParsingAffinityMaskThenErrorIsPrintedForEachInvalidEntryOnlyWithPrintDebugMessages) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.ZE_AFFINITY_MASK.set("a,,0.b,99.a,0.0.0,0.9.0.0,99999999999999999999,0.99999999999999999999,4294967296,99,0.1,1");
+    const std::string message = "Error: Invalid ZE_AFFINITY_MASK format - ";
+
+    for (auto deviceHierarchyMode : {DeviceHierarchyMode::composite, DeviceHierarchyMode::flat}) {
+        for (bool printDebugMessages : {false, true}) {
+            debugManager.flags.PrintDebugMessages.set(printDebugMessages);
+            MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+            executionEnvironment.setDeviceHierarchyMode(deviceHierarchyMode);
+
+            StreamCapture capture;
+            capture.captureStderr();
+            executionEnvironment.parseAffinityMask();
+            std::string output = capture.getCapturedStderr();
+
+            if (!printDebugMessages) {
+                EXPECT_EQ(std::string::npos, output.find(message));
+                continue;
+            }
+            for (const char *invalidEntry : {"a", "", "0.b", "99.a", "0.0.0", "0.9.0.0", "99999999999999999999", "0.99999999999999999999", "4294967296"}) {
+                EXPECT_NE(std::string::npos, output.find(message + invalidEntry + "\n")) << "Missing message for: " << invalidEntry << ", hierarchy: " << static_cast<int>(deviceHierarchyMode);
+            }
+            for (const char *acceptedEntry : {"99", "0.1", "1"}) {
+                EXPECT_EQ(std::string::npos, output.find(message + acceptedEntry + "\n")) << "Unexpected message for: " << acceptedEntry << ", hierarchy: " << static_cast<int>(deviceHierarchyMode);
+            }
+        }
+    }
+}
+
 TEST(ExecutionEnvironment, givenBuiltinsSetWhenRootDeviceEnvironmentIsReleasedThenBuiltinsIsReset) {
     auto hwInfo = *defaultHwInfo;
     MockExecutionEnvironment executionEnvironment(&hwInfo);
@@ -747,6 +805,74 @@ TEST(ExecutionEnvironment, givenExecutionEnvironmentWhenSetResourceDecompression
     EXPECT_FALSE(executionEnvironment.isResourceDecompressionEnabled());
 }
 
+TEST(ExecutionEnvironment, givenNoAffinityMaskWhenParsingAffinityMaskThenRootDevicesAreNotReportedAsHidden) {
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(2u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_FALSE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
+TEST(ExecutionEnvironment, givenAffinityMaskSelectingAllRootDevicesWhenParsingAffinityMaskThenRootDevicesAreNotReportedAsHidden) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.ZE_AFFINITY_MASK.set("0,1");
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(2u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_FALSE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
+TEST(ExecutionEnvironment, givenAffinityMaskHidingRootDeviceWhenParsingAffinityMaskThenRootDevicesAreReportedAsHidden) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.ZE_AFFINITY_MASK.set("1");
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(1u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_TRUE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
+TEST(ExecutionEnvironment, givenAffinityMaskHidingOnlyRootDeviceOfDifferentProductFamilyWhenParsingAffinityMaskThenRootDevicesAreNotReportedAsHidden) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.ZE_AFFINITY_MASK.set("1");
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+    executionEnvironment.rootDeviceEnvironments[0]->getMutableHardwareInfo()->platform.eProductFamily = IGFX_UNKNOWN;
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(1u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_FALSE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
+TEST(ExecutionEnvironment, givenAffinityMaskHidingRootDevicesOfDifferentAndSameProductFamilyWhenParsingAffinityMaskThenRootDevicesAreReportedAsHidden) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.ZE_AFFINITY_MASK.set("2");
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 3u);
+    executionEnvironment.rootDeviceEnvironments[0]->getMutableHardwareInfo()->platform.eProductFamily = IGFX_UNKNOWN;
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(1u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_TRUE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
+TEST(ExecutionEnvironment, givenAffinityMaskHidingOnlySubDevicesWhenParsingAffinityMaskThenRootDevicesAreNotReportedAsHidden) {
+    DebugManagerStateRestore restore;
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.ZE_AFFINITY_MASK.set("0.0,1.1");
+    MockExecutionEnvironment executionEnvironment(defaultHwInfo.get(), true, 2u);
+    executionEnvironment.setDeviceHierarchyMode(DeviceHierarchyMode::composite);
+
+    executionEnvironment.parseAffinityMask();
+
+    EXPECT_EQ(2u, executionEnvironment.rootDeviceEnvironments.size());
+    EXPECT_FALSE(executionEnvironment.areRootDevicesHiddenByAffinityMask());
+}
+
 TEST(ExecutionEnvironment, givenExecutionEnvironmentWhenCcsNumberIsValidThenAdjustCcsCountReturnsTrue) {
     {
         MockExecutionEnvironment executionEnvironment;
@@ -829,4 +955,26 @@ TEST_F(ExecutionEnvironmentSortTests, givenDisabledPciIdDeviceOrderFlagWhenSorti
         EXPECT_EQ(expectedBusInfos[rootDeviceIndex].pciDevice, pciBusInfo.pciDevice);
         EXPECT_EQ(expectedBusInfos[rootDeviceIndex].pciFunction, pciBusInfo.pciFunction);
     }
+}
+
+TEST(RootDeviceEnvironment, givenInjectedSipExternalLibWhenGettingSipExternalLibInterfaceThenInjectedLibIsReturned) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+    MockExecutionEnvironment executionEnvironment;
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    auto sipExternalLib = std::make_unique<MockSipExternalLib>();
+    auto injectedSipExternalLib = sipExternalLib.get();
+    rootDeviceEnvironment.sipExternalLib = std::move(sipExternalLib);
+
+    EXPECT_EQ(injectedSipExternalLib, rootDeviceEnvironment.getSipExternalLibInterface());
+    EXPECT_EQ(injectedSipExternalLib, rootDeviceEnvironment.getSipExternalLibInterface());
+}
+
+HWTEST_F(RootDeviceEnvironmentSipExternalLibTest, givenSipExternalLibNotRequiredWhenGettingSipExternalLibInterfaceThenLookupIsNotDone) {
+    MockExecutionEnvironment executionEnvironment;
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0];
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{rootDeviceEnvironment};
+
+    EXPECT_EQ(nullptr, rootDeviceEnvironment.getSipExternalLibInterface());
+    EXPECT_FALSE(rootDeviceEnvironment.sipExternalLibLookupDone);
 }

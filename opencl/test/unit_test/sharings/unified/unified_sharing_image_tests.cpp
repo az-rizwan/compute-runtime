@@ -6,6 +6,7 @@
  */
 
 #include "shared/source/gmm_helper/gmm.h"
+#include "shared/source/gmm_helper/gmm_format.h"
 #include "shared/source/os_interface/product_helper_hw.h"
 #include "shared/test/common/helpers/raii_gfx_core_helper.h"
 #include "shared/test/common/helpers/raii_product_helper.h"
@@ -125,7 +126,7 @@ TEST_F(UnifiedSharingImageTestsWithMemoryManager, givenPassedFormatWhenCreatingU
     auto image = std::unique_ptr<Image>(UnifiedImage::createSharedUnifiedImage(context.get(), flags, getValidUnifiedSharingDesc(),
                                                                                &format, &imageDesc, &retVal, {}));
     ASSERT_EQ(CL_SUCCESS, retVal);
-    EXPECT_EQ(GMM_FORMAT_R16G16_FLOAT_TYPE, image->getSurfaceFormatInfo().surfaceFormat.gmmSurfaceFormat);
+    EXPECT_EQ(GmmFormat::r16g16Float, image->getSurfaceFormatInfo().surfaceFormat.gmmSurfaceFormat);
     EXPECT_EQ(GFX3DSTATE_SURFACEFORMAT_R16G16_FLOAT, image->getSurfaceFormatInfo().surfaceFormat.genxSurfaceFormat);
 }
 
@@ -145,12 +146,12 @@ TEST_F(UnifiedSharingImageTestsWithMemoryManager, givenSharedBufferWhenSwappingG
     imgInfo.surfaceFormat = &Image::getSurfaceFormatFromTable(CL_MEM_READ_WRITE, &format)->surfaceFormat;
 
     MockGraphicsAllocation allocation;
-    allocation.setDefaultGmm(new MockGmm(context->getDevice(0)->getGmmHelper()));
+    allocation.setDefaultGmm(std::make_unique<MockGmm>(context->getDevice(0)->getGmmHelper()));
     ASSERT_EQ(RESOURCE_BUFFER, allocation.getDefaultGmm()->gmmResourceInfo->getResourceType());
 
     UnifiedImage::swapGmm(&allocation, context.get(), &imgInfo);
 
-    auto gmm = std::unique_ptr<Gmm>(allocation.getDefaultGmm());
+    auto gmm = allocation.getDefaultGmm();
     EXPECT_TRUE(imgInfo.linearStorage);
     ASSERT_FALSE(gmm->resourceParamsData.empty());
     EXPECT_EQ(1u, reinterpret_cast<GMM_RESCREATE_PARAMS *>(gmm->resourceParamsData.data())->Flags.Info.Linear);

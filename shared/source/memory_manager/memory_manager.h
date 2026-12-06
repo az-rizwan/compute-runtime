@@ -97,7 +97,7 @@ struct VirtualMemoryReservation {
     AddressRange virtualAddressRange;
     MemoryFlags flags;
     std::map<void *, MemoryMappedRange *> mappedAllocations;
-    uint32_t rootDeviceIndex;
+    RootDeviceIndicesContainer rootDeviceIndices;
     bool isSvmReservation;
     size_t reservationSize;
     uint64_t reservationBase;
@@ -117,11 +117,11 @@ constexpr size_t paddingBufferSize = 2 * MemoryConstants::megaByte;
 struct PeerAllocationDeps {
     std::function<void *(Device *peerDevice, uint64_t handle, AllocationType allocationType,
                          void *basePointer, GraphicsAllocation **pAlloc,
-                         SvmAllocationData &mappedPeerAllocData, bool compressedMemory)>
+                         SvmAllocationData &importedAllocData, bool compressedMemory)>
         importFd;
     std::function<void *(Device *peerDevice, const std::vector<osHandle> &handles,
                          void *basePointer, GraphicsAllocation **pAlloc,
-                         SvmAllocationData &mappedPeerAllocData, bool compressedMemory)>
+                         SvmAllocationData &importedAllocData, bool compressedMemory)>
         importFds;
     std::function<void(GraphicsAllocation *sourceAllocation)> decompressP2P;
     bool reservedHandleDataAvailable = false;
@@ -129,6 +129,7 @@ struct PeerAllocationDeps {
 
 namespace MemoryTransferHelper {
 bool transferMemoryToAllocation(bool useBlitter, const Device &device, GraphicsAllocation *dstAllocation, size_t dstOffset, const void *srcMemory, size_t srcSize);
+bool transferMemoryFromAllocation(bool useBlitter, const Device &device, GraphicsAllocation *srcAllocation, size_t srcOffset, void *dstMemory, size_t size);
 bool transferMemoryToAllocationBanks(bool useBlitter, const Device &device, GraphicsAllocation *dstAllocation, size_t dstOffset, const void *srcMemory,
                                      size_t srcSize, DeviceBitfield dstMemoryBanks);
 bool memsetAllocation(bool useBlitter, const Device &device, GraphicsAllocation *dstAllocation, size_t dstOffset,
@@ -202,7 +203,7 @@ class MemoryManager {
                                           bool isHostIpcAllocation,
                                           void *basePointer,
                                           GraphicsAllocation **pAlloc,
-                                          SvmAllocationData &mappedPeerAllocData,
+                                          SvmAllocationData &importedAllocData,
                                           bool compressedMemory,
                                           bool uncachedBias,
                                           uint64_t physicalOffset);
@@ -212,7 +213,7 @@ class MemoryManager {
                                            const std::vector<osHandle> &handles,
                                            void *basePointer,
                                            GraphicsAllocation **pAlloc,
-                                           SvmAllocationData &mappedPeerAllocData,
+                                           SvmAllocationData &importedAllocData,
                                            bool compressedMemory,
                                            bool uncachedBias,
                                            const std::vector<uint64_t> &physicalOffsets);
@@ -233,16 +234,12 @@ class MemoryManager {
 
     void *lockResource(GraphicsAllocation *graphicsAllocation);
     void unlockResource(GraphicsAllocation *graphicsAllocation);
-    MOCKABLE_VIRTUAL bool peek32bit() {
-        return is32bit;
-    }
-    MOCKABLE_VIRTUAL bool isLimitedGPU(uint32_t rootDeviceIndex);
-    MOCKABLE_VIRTUAL bool isLimitedGPUOnType(uint32_t rootDeviceIndex, AllocationType type);
+    virtual bool isCpuMappingCoherent(const GraphicsAllocation &graphicsAllocation) const { return true; }
 
     void cleanGraphicsMemoryCreatedFromHostPtr(GraphicsAllocation *);
 
-    MOCKABLE_VIRTUAL void *createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, AllocationProperties &properties, MultiGraphicsAllocation &multiGraphicsAllocation, void *ptr);
-    MOCKABLE_VIRTUAL void *createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, AllocationProperties &properties, MultiGraphicsAllocation &multiGraphicsAllocation) {
+    MOCKABLE_VIRTUAL void *createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, const AllocationProperties &properties, MultiGraphicsAllocation &multiGraphicsAllocation, void *ptr);
+    MOCKABLE_VIRTUAL void *createMultiGraphicsAllocationInSystemMemoryPool(RootDeviceIndicesContainer &rootDeviceIndices, const AllocationProperties &properties, MultiGraphicsAllocation &multiGraphicsAllocation) {
         return createMultiGraphicsAllocationInSystemMemoryPool(rootDeviceIndices, properties, multiGraphicsAllocation, nullptr);
     }
     virtual std::optional<uint32_t> getRootDeviceIndexClosestToPreferredNumaNode(const RootDeviceIndicesContainer &rootDeviceIndices) { return std::nullopt; }
@@ -268,12 +265,11 @@ class MemoryManager {
 
     virtual uint64_t getCurrentUsedLocalMemorySize(uint32_t rootDeviceIndex, uint32_t deviceBitfield) = 0;
     virtual uint64_t getCurrentUsedSystemSharedMemorySize(uint32_t rootDeviceIndex) = 0;
+    virtual bool isMemoryBackingGuaranteed(const GraphicsAllocation &graphicsAllocation) const { return true; }
 
     uint64_t getMaxApplicationAddress() { return is64bit ? MemoryConstants::max64BitAppAddress : MemoryConstants::max32BitAppAddress; };
     MOCKABLE_VIRTUAL uint64_t getInternalHeapBaseAddress(uint32_t rootDeviceIndex, bool useLocalMemory);
     uint64_t getExternalHeapBaseAddress(uint32_t rootDeviceIndex, bool useLocalMemory);
-
-    MOCKABLE_VIRTUAL bool isLimitedRange(uint32_t rootDeviceIndex);
 
     bool peek64kbPagesEnabled(uint32_t rootDeviceIndex) const;
 
@@ -346,7 +342,7 @@ class MemoryManager {
     virtual bool copyMemoryToAllocationBanks(GraphicsAllocation *graphicsAllocation, size_t destinationOffset, const void *memoryToCopy, size_t sizeToCopy, DeviceBitfield handleMask);
     virtual bool memsetAllocation(GraphicsAllocation *graphicsAllocation, size_t destinationOffset, int value, size_t sizeToSet);
     virtual bool memsetAllocationBanks(GraphicsAllocation *graphicsAllocation, size_t destinationOffset, int value, size_t sizeToSet, DeviceBitfield handleMask);
-    HeapIndex selectHeap(const GraphicsAllocation *allocation, bool hasPointer, bool isFullRangeSVM, bool useFrontWindow);
+    HeapIndex selectHeap(const GraphicsAllocation *allocation, bool hasPointer, bool useFrontWindow);
     static std::unique_ptr<MemoryManager> createMemoryManager(ExecutionEnvironment &executionEnvironment, DriverModelType driverModel);
     virtual void *reserveCpuAddressRange(size_t size, uint32_t rootDeviceIndex) { return nullptr; };
     virtual void releaseReservedCpuAddressRange(void *reserved, size_t size, uint32_t rootDeviceIndex) {};
@@ -357,9 +353,12 @@ class MemoryManager {
     virtual size_t selectAlignmentAndHeap(size_t size, HeapIndex *heap) = 0;
     virtual size_t selectAlignmentAndHeap(const uint64_t requiredStartAddress, size_t size, HeapIndex *heap) = 0;
     virtual void freeGpuAddress(AddressRange addressRange, uint32_t rootDeviceIndex) = 0;
+    virtual AddressRange reserveGpuAddressOnRootDevices(const uint64_t requiredStartAddress, size_t size, const RootDeviceIndicesContainer &rootDeviceIndices, RootDeviceIndicesContainer &reservedOnRootDeviceIndices, HeapIndex heap, size_t alignment);
+    virtual void freeGpuAddressOnRootDevices(AddressRange addressRange, const RootDeviceIndicesContainer &rootDeviceIndices);
     virtual int getImportHandleFromReservedHandleData(void *reservedHandleData, uint32_t rootDeviceIndex) {
         return -1;
     };
+    virtual bool isReservedHandleDataExportUnsupported(uint32_t rootDeviceIndex) const { return false; }
     virtual AddressRange reserveCpuAddress(const uint64_t requiredStartAddress, size_t size) = 0;
     AddressRange reserveCpuAddressWithZeroBaseRetry(const uint64_t requiredStartAddress, size_t size);
     virtual void freeCpuAddress(AddressRange addressRange) = 0;
@@ -367,7 +366,7 @@ class MemoryManager {
     virtual bool appliesVirtualMemoryAccessFlags(const GraphicsAllocation &physicalAllocation) { return false; }
     // Re-applies access flags to a live mapping in place, so the mapping allocation that kernels and
     // command lists may already reference stays valid.
-    virtual bool updatePhysicalDeviceMemoryMappingAccess(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, size_t bufferSize, const MemoryFlags *memoryFlags, size_t offset, uint32_t rootDeviceIndex) { return true; }
+    virtual bool updatePhysicalDeviceMemoryMappingAccess(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, const MemoryFlags *memoryFlags, size_t offset) { return true; }
     virtual bool reserveExactCpuAddress(uint64_t requiredStartAddress, size_t size) { return false; }
     static HeapIndex selectInternalHeap(bool useLocalMemory);
     static HeapIndex selectExternalHeap(bool useLocalMemory);
@@ -376,6 +375,7 @@ class MemoryManager {
     virtual void commonCleanup() {};
     virtual bool isCpuCopyRequired(const void *ptr) { return false; }
     virtual bool isWCMemory(const void *ptr) { return false; }
+    virtual bool isHostMemoryMappable(const void *ptr, size_t size, bool writable) { return true; }
 
     virtual AllocationStatus registerSysMemAlloc(GraphicsAllocation *allocation);
     virtual AllocationStatus registerLocalMemAlloc(GraphicsAllocation *allocation, uint32_t rootDeviceIndex);
@@ -394,9 +394,6 @@ class MemoryManager {
     LocalMemoryUsageBankSelector *getLocalMemoryUsageBankSelector(AllocationType allocationType, uint32_t rootDeviceIndex);
 
     bool isLocalMemoryUsedForIsa(uint32_t rootDeviceIndex);
-    MOCKABLE_VIRTUAL bool isNonSvmBuffer(const void *hostPtr, AllocationType allocationType, uint32_t rootDeviceIndex) {
-        return hostPtr && !isHostPointerTrackingEnabled(rootDeviceIndex) && (allocationType == AllocationType::bufferHostMemory);
-    }
 
     virtual void releaseDeviceSpecificMemResources(uint32_t rootDeviceIndex) {};
     virtual void createDeviceSpecificMemResources(uint32_t rootDeviceIndex) {};
@@ -427,9 +424,9 @@ class MemoryManager {
     std::map<void *, PhysicalMemoryAllocation *> &getPhysicalMemoryAllocationMap() { return this->physicalMemoryAllocationMap; };
     [[nodiscard]] std::unique_lock<std::mutex> lockPhysicalMemoryAllocationMap() { return std::unique_lock<std::mutex>(this->physicalMemoryAllocationMapMutex); };
     virtual bool mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, const MemoryFlags *memoryflags, size_t offset) = 0;
-    virtual bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) = 0;
-    virtual bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) = 0;
-    virtual bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) = 0;
+    virtual bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) = 0;
+    virtual bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) = 0;
+    virtual bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) = 0;
     // False when one GEM handle cannot be placed at several VAs at once, i.e. vm_bind is unavailable.
     virtual bool supportsPhysicalDeviceMemoryMultiMapping(uint32_t rootDeviceIndex) const { return true; }
     void releaseParkedPhysicalMemoryMappings(uint64_t rangeStart, uint64_t rangeEnd);
@@ -450,7 +447,10 @@ class MemoryManager {
     static bool isUsmDeviceAllocationType(AllocationType allocationType) { return allocationType == AllocationType::buffer || allocationType == AllocationType::svmGpu; }
 
     bool shouldLimitAllocationsReuse() const {
-        return getUsedSystemMemorySize() >= usmReuseInfo.getLimitAllocationsReuseThreshold();
+        return shouldLimitAllocationsReuse(0u);
+    }
+    bool shouldLimitAllocationsReuse(size_t additionalSize) const {
+        return getUsedSystemMemorySize() + additionalSize >= usmReuseInfo.getLimitAllocationsReuseThreshold();
     }
 
     void addCustomHeapAllocatorConfig(AllocationType allocationType, bool isFrontWindowPool, uint32_t rootDeviceIndex, const CustomHeapAllocatorConfig &config);
@@ -467,15 +467,16 @@ class MemoryManager {
   protected:
     struct PhysicalMappingRelease {
         GraphicsAllocation *physicalAllocationToRelease = nullptr;
-        bool isLastMapping = true;
     };
     // A physical allocation outlives its mappings, which borrow its storage, GMMs and handles: a
     // release requested while mappings remain is carried out by the unmap of the last one.
-    void registerPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, GraphicsAllocation &mappedAllocation);
+    void registerPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation);
     // Parking and the count drop happen under one lock: once the count is zero the physical allocation, and
     // with it every parked mapping, may be released by another thread.
     PhysicalMappingRelease parkPhysicalMemoryMapping(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, size_t size);
-    GraphicsAllocation *takeParkedPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, uint64_t gpuRange, size_t size, bool anyPlacement);
+    void unregisterPhysicalMemoryMapping(GraphicsAllocation &mappedAllocation);
+    PhysicalMappingRelease dropLivePhysicalMemoryMappingLocked(GraphicsAllocation &physicalAllocation);
+    GraphicsAllocation *takeParkedPhysicalMemoryMapping(GraphicsAllocation &physicalAllocation, uint64_t gpuRange, size_t size);
     bool isLastLivePhysicalMemoryMapping(GraphicsAllocation &physicalAllocation);
     void destroyParkedPhysicalMemoryMappings(GraphicsAllocation &physicalAllocation);
     virtual void destroyParkedPhysicalMemoryMapping(GraphicsAllocation &mappedAllocation);
@@ -487,7 +488,7 @@ class MemoryManager {
 
     static bool isCopyRequired(ImageInfo &imgInfo, const void *hostPtr);
 
-    bool useNonSvmHostPtrAlloc(AllocationType allocationType, uint32_t rootDeviceIndex);
+    bool useNonSvmHostPtrAlloc(const AllocationData &allocationData);
     virtual StorageInfo createStorageInfoFromProperties(const AllocationProperties &properties);
 
     virtual GraphicsAllocation *createGraphicsAllocation(OsHandleStorage &handleStorage, const AllocationData &allocationData) = 0;

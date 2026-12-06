@@ -5,6 +5,7 @@
  *
  */
 
+#include "shared/source/helpers/constants.h"
 #include "shared/source/os_interface/os_library.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
 #include "shared/test/common/helpers/ult_hw_config.h"
@@ -42,7 +43,6 @@ TEST(AdditionalExtension, whenCheckIsLEOEnabledWithFlagSetTo1ThenReturnTrue) {
 
     debugManager.flags.EnableLEO.set(1);
     EXPECT_TRUE(isLeoForcedOn());
-    EXPECT_FALSE(isLeoForcedOff());
 
     leoTeardown();
 }
@@ -53,7 +53,6 @@ TEST(AdditionalExtension, whenCheckIsLEOEnabledWithFlagSetTo0ThenReturnFalse) {
     resetL0Library();
 
     debugManager.flags.EnableLEO.set(0);
-    EXPECT_TRUE(isLeoForcedOff());
     EXPECT_FALSE(isLeoForcedOn());
 
     leoTeardown();
@@ -110,6 +109,23 @@ static void *CL_API_CALL mockClGetExtensionFunctionAddressNoPlatforms(const char
     return nullptr;
 }
 
+static bool leoClHostMemAllocINTELCalled = false;
+
+static void *CL_API_CALL mockLeoClHostMemAllocINTEL(cl_context context, const cl_mem_properties_intel *properties, size_t size, cl_uint alignment, cl_int *errcodeRet) {
+    leoClHostMemAllocINTELCalled = true;
+    return nullptr;
+}
+
+static void *CL_API_CALL mockClGetExtensionFunctionAddressWithHostMemAlloc(const char *funcName) {
+    if (0 == strcmp(funcName, "clIcdGetPlatformIDsKHR")) {
+        return reinterpret_cast<void *>(mockClGetPlatformIDs);
+    }
+    if (0 == strcmp(funcName, "clHostMemAllocINTEL")) {
+        return reinterpret_cast<void *>(mockLeoClHostMemAllocINTEL);
+    }
+    return nullptr;
+}
+
 static cl_int CL_API_CALL mockClEnqueueMarkerWithSyncObjectINTEL(cl_command_queue commandQueue, cl_event *event, cl_context *context) {
     return CL_SUCCESS;
 }
@@ -155,9 +171,6 @@ TEST_F(L0LibraryLoadTest, givenEnableLEOWhenLoadingLibraryFailsThenForwardFuncti
     retVal = forwardClGetPlatformInfo(nullptr, 0, 0, nullptr, nullptr);
     EXPECT_EQ(CL_INVALID_PLATFORM, retVal);
 
-    auto funcAddr = forwardClGetExtensionFunctionAddress("someName");
-    EXPECT_EQ(nullptr, funcAddr);
-
     retVal = forwardClEnqueueMarkerWithSyncObjectINTEL(nullptr, nullptr, nullptr);
     EXPECT_EQ(CL_INVALID_OPERATION, retVal);
 
@@ -200,9 +213,6 @@ TEST_F(L0LibraryLoadTest, givenEnableLEOWhenLoadingLibrarySucceedsThenForwardFun
     retVal = forwardClGetPlatformInfo(nullptr, 0, 0, nullptr, nullptr);
     EXPECT_EQ(CL_SUCCESS, retVal);
 
-    auto funcAddr = forwardClGetExtensionFunctionAddress("someName");
-    EXPECT_EQ(reinterpret_cast<void *>(0x123), funcAddr);
-
     retVal = forwardClEnqueueMarkerWithSyncObjectINTEL(nullptr, nullptr, nullptr);
     EXPECT_EQ(CL_SUCCESS, retVal);
 
@@ -218,6 +228,28 @@ TEST_F(L0LibraryLoadTest, givenEnableLEOWhenLoadingLibrarySucceedsThenForwardFun
     OsLibrary::loadFunc = savedLoadFunc;
 }
 
+TEST_F(L0LibraryLoadTest, givenEnableLEOAndLoadedLibraryWhenExtensionFunctionGetsForeignObjectThenCallIsNotForwarded) {
+    debugManager.flags.EnableLEO.set(1);
+    VariableBackup<bool> selfLoadBackup{&ultHwConfig.leoForwardingSelfLoad, false};
+    VariableBackup<bool> calledBackup{&leoClHostMemAllocINTELCalled, false};
+
+    auto mockLibrary = new MockOsLibraryCustom(nullptr, true);
+    mockLibrary->procMap["clGetExtensionFunctionAddress"] = reinterpret_cast<void *>(mockClGetExtensionFunctionAddressWithHostMemAlloc);
+
+    VariableBackup<decltype(OsLibrary::loadFunc)> loadFuncBackup{&OsLibrary::loadFunc, MockOsLibrary::load};
+    MockOsLibrary::loadLibraryNewObject = mockLibrary;
+
+    ASSERT_TRUE(ensureLeoLibraryLoaded());
+    ASSERT_TRUE(hasLeoPlatforms());
+
+    uint64_t foreignContextStorage[64] = {};
+    auto foreignContext = reinterpret_cast<cl_context>(foreignContextStorage);
+    cl_int retVal = CL_SUCCESS;
+    EXPECT_EQ(nullptr, clHostMemAllocINTEL(foreignContext, nullptr, MemoryConstants::pageSize, 0, &retVal));
+    EXPECT_EQ(CL_INVALID_CONTEXT, retVal);
+    EXPECT_FALSE(leoClHostMemAllocINTELCalled);
+}
+
 TEST_F(L0LibraryLoadTest, givenEnableLEOAndLoadedLibraryWhenGettingExtensionFunctionAddressThenNativeFunctionIsReturned) {
     debugManager.flags.EnableLEO.set(1);
     VariableBackup<bool> selfLoadBackup{&ultHwConfig.leoForwardingSelfLoad, false};
@@ -229,7 +261,6 @@ TEST_F(L0LibraryLoadTest, givenEnableLEOAndLoadedLibraryWhenGettingExtensionFunc
     MockOsLibrary::loadLibraryNewObject = mockLibrary;
 
     ASSERT_TRUE(ensureLeoLibraryLoaded());
-    ASSERT_EQ(reinterpret_cast<void *>(0x123), forwardClGetExtensionFunctionAddress("clHostMemAllocINTEL"));
 
     EXPECT_EQ(reinterpret_cast<void *>(clHostMemAllocINTEL), clGetExtensionFunctionAddress("clHostMemAllocINTEL"));
 }
@@ -255,9 +286,6 @@ TEST_F(L0LibraryLoadTest, givenEnableLEOWhenLibraryLoadedButNotAllSymbolsResolve
 
     retVal = forwardClGetPlatformInfo(nullptr, 0, 0, nullptr, nullptr);
     EXPECT_EQ(CL_INVALID_PLATFORM, retVal);
-
-    auto funcAddr = forwardClGetExtensionFunctionAddress("someName");
-    EXPECT_EQ(nullptr, funcAddr);
 
     retVal = forwardClEnqueueMarkerWithSyncObjectINTEL(nullptr, nullptr, nullptr);
     EXPECT_EQ(CL_INVALID_OPERATION, retVal);
@@ -298,15 +326,6 @@ TEST_F(L0LibraryLoadTest, givenDefaultFlagWhenGettingLeoPlatformsThenLibraryIsLo
     EXPECT_EQ(42u, leoPlatforms.size());
 
     OsLibrary::loadFunc = savedLoadFunc;
-}
-
-TEST_F(L0LibraryLoadTest, givenFlagZeroThenLeoIsForcedOffAndNoPlatformsAreReported) {
-    debugManager.flags.EnableLEO.set(0);
-    VariableBackup<decltype(OsLibrary::loadFunc)> loadFuncBackup{&OsLibrary::loadFunc, mockCapturingLoad};
-
-    EXPECT_TRUE(isLeoForcedOff());
-    EXPECT_FALSE(isLeoForcedOn());
-    EXPECT_FALSE(hasLeoPlatforms());
 }
 
 TEST_F(L0LibraryLoadTest, givenLoadedLibraryWhenLeoIsResetThenLibraryIsUnloadedAgain) {
@@ -405,6 +424,12 @@ TEST_F(L0LibraryLoadTest, givenSelfLoadWhenLibraryIsLoadedThenForwardFunctionsAr
     EXPECT_EQ(0u, numPlatforms);
 
     OsLibrary::loadFunc = savedLoadFunc;
+}
+
+TEST(AdditionalExtension, givenNoLeoForwardingStateWhenEnsuringLibraryIsLoadedThenReturnFalse) {
+    leoTeardown();
+    EXPECT_EQ(nullptr, l0ForwardingState);
+    EXPECT_FALSE(ensureLeoLibraryLoaded());
 }
 
 } // namespace NEO

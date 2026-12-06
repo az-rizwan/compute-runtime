@@ -20,10 +20,6 @@ if(NOT NEO_SKIP_MT_UNIT_TESTS)
   ADD_SUPPORTED_TEST_PRODUCT_FAMILIES_DEFINITION()
 
   add_executable(${TARGET_NAME} EXCLUDE_FROM_ALL
-                 ${NEO_SOURCE_DIR}/level_zero/core/source/dll/disallow_deferred_deleter.cpp
-  )
-
-  target_sources(${TARGET_NAME} PRIVATE
                  ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                  ${NEO_SOURCE_DIR}/level_zero/core/test/unit_tests/mock.h
                  ${NEO_SOURCE_DIR}/level_zero/core/test/unit_tests/white_box.h
@@ -95,13 +91,7 @@ if(NOT NEO_SKIP_MT_UNIT_TESTS)
                  $<TARGET_OBJECTS:mock_gmm>
                  $<TARGET_OBJECTS:${TARGET_NAME_L0}_fixtures>
                  $<TARGET_OBJECTS:${TARGET_NAME_L0}_mocks>
-                 $<TARGET_OBJECTS:${BUILTINS_BINARIES_LIB_NAME}>
   )
-  if(TARGET ${BUILTINS_SPIRV_LIB_NAME})
-    target_sources(${TARGET_NAME} PRIVATE
-                   $<TARGET_OBJECTS:${BUILTINS_SPIRV_LIB_NAME}>
-    )
-  endif()
 
   create_source_tree(${TARGET_NAME} ${L0_ROOT_DIR}/..)
 endif()

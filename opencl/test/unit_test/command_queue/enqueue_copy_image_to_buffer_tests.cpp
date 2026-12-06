@@ -27,6 +27,10 @@ using namespace NEO;
 
 HWTEST2_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenGpgpuWalkerIsCorrect, IsGen12LP) {
     typedef typename FamilyType::GPGPU_WALKER GPGPU_WALKER;
+    auto mockCmdQ = std::make_unique<MockCommandQueueHw<FamilyType>>(context, pClDevice, nullptr);
+    VariableBackup<CommandQueue *> cmdQBackup(&pCmdQ, mockCmdQ.get());
+    mockCmdQ->storeMultiDispatchInfo = true;
+
     enqueueCopyImageToBuffer<FamilyType>();
 
     auto *cmd = reinterpret_cast<GPGPU_WALKER *>(cmdWalker);
@@ -38,7 +42,8 @@ HWTEST2_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenGpgpuWalkerI
     EXPECT_NE(0u, cmd->getThreadGroupIdZDimension());
     EXPECT_NE(0u, cmd->getRightExecutionMask());
     EXPECT_NE(0u, cmd->getBottomExecutionMask());
-    EXPECT_EQ(GPGPU_WALKER::SIMD_SIZE_SIMD32, cmd->getSimdSize());
+    auto kernel = mockCmdQ->storedMultiDispatchInfo.begin()->getKernel();
+    EXPECT_EQ(getSimdConfig<GPGPU_WALKER>(kernel->getKernelInfo().getMaxSimdSize()), cmd->getSimdSize());
     EXPECT_NE(0u, cmd->getIndirectDataLength());
     EXPECT_EQ(0u, cmd->getIndirectDataLength() % GPGPU_WALKER::INDIRECTDATASTARTADDRESS_ALIGN_SIZE);
     EXPECT_FALSE(cmd->getIndirectParameterEnable());
@@ -99,6 +104,41 @@ HWTEST_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenIndirectDataG
     EXPECT_NE(sshBefore, pSSH->getUsed());
 }
 
+HWTEST2_F(EnqueueCopyImageToBufferTest, givenHeaplessModeWhenBindlessSurfaceStatesArePatchedIntoCopyImageToBufferKernelThenOtherArgumentsAreNotOverwritten, HeaplessSupport) {
+    BuiltIn::OpParams dc;
+    dc.srcMemObj = srcImage;
+    dc.dstMemObj = dstBuffer;
+    dc.size = {1, 1, 1};
+    auto &builder = BuiltIn::DispatchBuilderOp::getBuiltinDispatchInfoBuilder(BuiltIn::BaseKernel::copyImage3dToBuffer, pCmdQ->getDefaultBuiltInMode(), pCmdQ->getClDevice());
+    MultiDispatchInfo multiDispatchInfo(dc);
+    ASSERT_TRUE(builder.buildDispatchInfos(multiDispatchInfo));
+
+    auto kernel = multiDispatchInfo.begin()->getKernel();
+    const auto &explicitArgs = kernel->getKernelInfo().kernelDescriptor.payloadMappings.explicitArgs;
+    ASSERT_TRUE(explicitArgs[0].is<ArgDescriptor::argTImage>());
+    ASSERT_TRUE(isValidOffset(explicitArgs[0].as<ArgDescImage>().bindless));
+
+    auto crossThreadData = reinterpret_cast<const uint8_t *>(kernel->getCrossThreadData());
+    std::vector<std::pair<CrossThreadDataOffset, std::vector<uint8_t>>> argValues;
+    for (const auto &arg : explicitArgs) {
+        if (arg.is<ArgDescriptor::argTPointer>() && isValidOffset(arg.as<ArgDescPointer>().stateless)) {
+            const auto &pointer = arg.as<ArgDescPointer>();
+            argValues.emplace_back(pointer.stateless, std::vector<uint8_t>(crossThreadData + pointer.stateless, crossThreadData + pointer.stateless + pointer.pointerSize));
+        } else if (arg.is<ArgDescriptor::argTValue>()) {
+            for (const auto &element : arg.as<ArgDescValue>().elements) {
+                argValues.emplace_back(element.offset, std::vector<uint8_t>(crossThreadData + element.offset, crossThreadData + element.offset + element.size));
+            }
+        }
+    }
+    ASSERT_FALSE(argValues.empty());
+
+    kernel->patchBindlessSurfaceStatesInCrossThreadData<true>(0xabcdef0012345000ull);
+
+    for (const auto &[offset, value] : argValues) {
+        EXPECT_EQ(value, std::vector<uint8_t>(crossThreadData + offset, crossThreadData + offset + value.size())) << "argument at offset " << offset;
+    }
+}
+
 HWTEST_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenL3ProgrammingIsCorrect) {
     enqueueCopyImageToBuffer<FamilyType>();
     validateL3Programming<FamilyType>(cmdList, itorWalker);
@@ -155,12 +195,9 @@ HWTEST2_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenInterfaceDes
     auto kernelStartPointer = interfaceDescriptorData.getKernelStartPointer();
     EXPECT_LE(kernelStartPointer, cmdSBA->getInstructionBufferSize() * MemoryConstants::pageSize);
 
-    size_t maxLocalSize = 256u;
-    auto localWorkSize = std::min(
-        maxLocalSize, Image2dDefaults::imageDesc.image_width * Image2dDefaults::imageDesc.image_height);
-    auto simd = 32u;
-    auto numThreadsPerThreadGroup = Math::divideAndRoundUp(localWorkSize, simd);
-    EXPECT_EQ(numThreadsPerThreadGroup, interfaceDescriptorData.getNumberOfThreadsInGpgpuThreadGroup());
+    auto walker = reinterpret_cast<typename FamilyType::GPGPU_WALKER *>(cmdWalker);
+    ASSERT_NE(nullptr, walker);
+    EXPECT_EQ(walker->getThreadWidthCounterMaximum(), interfaceDescriptorData.getNumberOfThreadsInGpgpuThreadGroup());
     EXPECT_NE(0u, interfaceDescriptorData.getCrossThreadConstantDataReadLength());
     EXPECT_NE(0u, interfaceDescriptorData.getConstantIndirectUrbEntryReadLength());
 
@@ -205,7 +242,7 @@ HWTEST2_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenNumberOfPipe
 
 HWTEST2_F(EnqueueCopyImageToBufferTest, WhenCopyingImageToBufferThenMediaVfeStateIsSetCorrectly, IsGen12LP) {
     enqueueCopyImageToBuffer<FamilyType>();
-    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState);
+    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState, pDevice->getUltCommandStreamReceiver<FamilyType>().requiredScratchSlot0Size);
 }
 
 typedef EnqueueCopyImageToBufferMipMapTest MipMapCopyImageToBufferTest;

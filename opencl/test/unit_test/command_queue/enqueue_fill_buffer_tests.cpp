@@ -14,10 +14,10 @@
 #include "shared/source/memory_manager/memory_manager.h"
 #include "shared/source/os_interface/os_context.h"
 #include "shared/source/os_interface/product_helper.h"
-#include "shared/source/utilities/idlist.h"
 #include "shared/test/common/helpers/gtest_helpers.h"
 #include "shared/test/common/helpers/unit_test_helper.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_builtins.h"
 #include "shared/test/common/test_macros/hw_test.h"
 #include "shared/test/common/test_macros/test.h"
@@ -64,6 +64,9 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenCommandsAreAdded) {
 
 HWTEST2_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenGpgpuWalkerIsCorrect, IsGen12LP) {
     typedef typename FamilyType::GPGPU_WALKER GPGPU_WALKER;
+    auto mockCmdQ = std::make_unique<MockCommandQueueHw<FamilyType>>(context, pClDevice, nullptr);
+    VariableBackup<CommandQueue *> cmdQBackup(&pCmdQ, mockCmdQ.get());
+    mockCmdQ->storeMultiDispatchInfo = true;
 
     enqueueFillBuffer<FamilyType>();
 
@@ -76,7 +79,8 @@ HWTEST2_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenGpgpuWalkerIsCorrect, 
     EXPECT_NE(0u, cmd->getThreadGroupIdZDimension());
     EXPECT_NE(0u, cmd->getRightExecutionMask());
     EXPECT_NE(0u, cmd->getBottomExecutionMask());
-    EXPECT_EQ(GPGPU_WALKER::SIMD_SIZE_SIMD32, cmd->getSimdSize());
+    auto kernel = mockCmdQ->storedMultiDispatchInfo.begin()->getKernel();
+    EXPECT_EQ(getSimdConfig<GPGPU_WALKER>(kernel->getKernelInfo().getMaxSimdSize()), cmd->getSimdSize());
     EXPECT_NE(0u, cmd->getIndirectDataLength());
     EXPECT_FALSE(cmd->getIndirectParameterEnable());
 
@@ -291,7 +295,7 @@ HWTEST2_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenNumberOfPipelineSelect
 
 HWTEST2_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenMediaVfeStateIsSetCorrectly, IsGen12LP) {
     enqueueFillBuffer<FamilyType>();
-    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState);
+    validateMediaVFEState<FamilyType>(&pDevice->getHardwareInfo(), cmdMediaVfeState, cmdList, itorMediaVfeState, pDevice->getUltCommandStreamReceiver<FamilyType>().requiredScratchSlot0Size);
 }
 
 HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenArgumentZeroShouldMatchDestAddress) {
@@ -445,16 +449,16 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenPatternShouldBeCopied) 
     ASSERT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
     EnqueueFillBufferHelper<>::enqueueFillBuffer(pCmdQ, buffer);
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
-    GraphicsAllocation *allocation = csr.getAllocationsForReuse().peekHead();
-
-    while (allocation != nullptr) {
-        if ((allocation->getUnderlyingBufferSize() >= sizeof(float)) &&
-            (allocation->getUnderlyingBuffer() != nullptr) &&
-            (*(static_cast<float *>(allocation->getUnderlyingBuffer())) == EnqueueFillBufferHelper<>::Traits::pattern[0]) &&
-            (pCmdQ->taskCount == allocation->getTaskCount(csr.getOsContext().getContextId()))) {
-            break;
+    auto &allocationsForReuse = MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse());
+    GraphicsAllocation *allocation = nullptr;
+    for (size_t index = 0; index < allocationsForReuse.peekSize() && allocation == nullptr; index++) {
+        auto candidate = allocationsForReuse.peekAt(index);
+        if ((candidate->getUnderlyingBufferSize() >= sizeof(float)) &&
+            (candidate->getUnderlyingBuffer() != nullptr) &&
+            (*(static_cast<float *>(candidate->getUnderlyingBuffer())) == EnqueueFillBufferHelper<>::Traits::pattern[0]) &&
+            (pCmdQ->taskCount == candidate->getTaskCount(csr.getOsContext().getContextId()))) {
+            allocation = candidate;
         }
-        allocation = allocation->next;
     }
 
     ASSERT_NE(nullptr, allocation);
@@ -466,16 +470,16 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenPatternShouldBeAligned)
     ASSERT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
     EnqueueFillBufferHelper<>::enqueueFillBuffer(pCmdQ, buffer);
     ASSERT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
-    GraphicsAllocation *allocation = csr.getAllocationsForReuse().peekHead();
-
-    while (allocation != nullptr) {
-        if ((allocation->getUnderlyingBufferSize() >= sizeof(float)) &&
-            (allocation->getUnderlyingBuffer() != nullptr) &&
-            (*(static_cast<float *>(allocation->getUnderlyingBuffer())) == EnqueueFillBufferHelper<>::Traits::pattern[0]) &&
-            (pCmdQ->taskCount == allocation->getTaskCount(csr.getOsContext().getContextId()))) {
-            break;
+    auto &allocationsForReuse = MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse());
+    GraphicsAllocation *allocation = nullptr;
+    for (size_t index = 0; index < allocationsForReuse.peekSize() && allocation == nullptr; index++) {
+        auto candidate = allocationsForReuse.peekAt(index);
+        if ((candidate->getUnderlyingBufferSize() >= sizeof(float)) &&
+            (candidate->getUnderlyingBuffer() != nullptr) &&
+            (*(static_cast<float *>(candidate->getUnderlyingBuffer())) == EnqueueFillBufferHelper<>::Traits::pattern[0]) &&
+            (pCmdQ->taskCount == candidate->getTaskCount(csr.getOsContext().getContextId()))) {
+            allocation = candidate;
         }
-        allocation = allocation->next;
     }
 
     ASSERT_NE(nullptr, allocation);
@@ -493,12 +497,12 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillBufferIsCalledTwiceThenPatternAlloca
     ASSERT_TRUE(csr.getAllocationsForReuse().peekIsEmpty());
     EnqueueFillBufferHelper<>::enqueueFillBuffer(pCmdQ, buffer);
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
-    GraphicsAllocation *allocation = csr.getAllocationsForReuse().peekHead();
+    GraphicsAllocation *allocation = MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront();
     EnqueueFillBufferHelper<>::enqueueFillBuffer(pCmdQ, buffer);
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
-    EXPECT_NE(csr.getAllocationsForReuse().peekHead(), nullptr);
-    EXPECT_EQ(allocation, csr.getAllocationsForReuse().peekHead());
-    EXPECT_EQ(csr.getAllocationsForReuse().peekTail(), allocation);
+    EXPECT_NE(MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront(), nullptr);
+    EXPECT_EQ(allocation, MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront());
+    EXPECT_EQ(MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekBack(), allocation);
 }
 
 HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenPatternOfSizeOneByteShouldGetPreparedForMiddleKernel) {
@@ -533,7 +537,7 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenPatternOfSizeOneByteSho
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
     ASSERT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
 
-    GraphicsAllocation *allocation = csr.getAllocationsForReuse().peekHead();
+    GraphicsAllocation *allocation = MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront();
     ASSERT_NE(nullptr, allocation);
 
     EXPECT_EQ(0, memcmp(allocation->getUnderlyingBuffer(), output, size));
@@ -571,7 +575,7 @@ HWTEST_F(EnqueueFillBufferCmdTests, WhenFillingBufferThenPatternOfSizeTwoBytesSh
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
     ASSERT_TRUE(csr.getTemporaryAllocations().peekIsEmpty());
 
-    GraphicsAllocation *allocation = csr.getAllocationsForReuse().peekHead();
+    GraphicsAllocation *allocation = MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront();
     ASSERT_NE(nullptr, allocation);
 
     EXPECT_EQ(0, memcmp(allocation->getUnderlyingBuffer(), output, size));
@@ -601,7 +605,7 @@ HWTEST_F(EnqueueFillBufferCmdTests, givenEnqueueFillBufferWhenPatternAllocationI
 
     ASSERT_FALSE(csr.getAllocationsForReuse().peekIsEmpty());
 
-    GraphicsAllocation *patternAllocation = pCmdQ->getHeaplessModeEnabled() ? csr.getAllocationsForReuse().peekTail() : csr.getAllocationsForReuse().peekHead();
+    GraphicsAllocation *patternAllocation = pCmdQ->getHeaplessModeEnabled() ? MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekBack() : MockAllocationsList::whiteboxCast(csr.getAllocationsForReuse()).peekFront();
     ASSERT_NE(nullptr, patternAllocation);
 
     EXPECT_EQ(AllocationType::fillPattern, patternAllocation->getAllocationType());

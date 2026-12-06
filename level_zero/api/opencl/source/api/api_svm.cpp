@@ -22,8 +22,6 @@
 #include "level_zero/api/opencl/source/helpers/leo_cl_validators.h"
 #include "level_zero/api/opencl/source/l0_dispatch/leo_l0_dispatch.h"
 #include "level_zero/api/opencl/source/tracing/leo_tracing_notify.h"
-#include "level_zero/core/source/context/context.h"
-#include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/source/memory/internal_mem_alloc_ext.h"
 #include "level_zero/driver_experimental/zex_memory.h"
 #include <level_zero/ze_api.h>
@@ -44,8 +42,7 @@ void *CL_API_CALL clSVMAlloc(cl_context context,
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     void *ptr = nullptr;
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClSvmAlloc, &ptr);
-        return ptr;
+        return tracingScope.exit(ptr);
     }
 
     {
@@ -67,8 +64,7 @@ void *CL_API_CALL clSVMAlloc(cl_context context,
               (tempFlags == (CL_MEM_WRITE_ONLY | CL_MEM_SVM_FINE_GRAIN_BUFFER | CL_MEM_SVM_ATOMICS)) ||
               (tempFlags == (CL_MEM_READ_ONLY | CL_MEM_SVM_FINE_GRAIN_BUFFER)) ||
               (tempFlags == (CL_MEM_READ_ONLY | CL_MEM_SVM_FINE_GRAIN_BUFFER | CL_MEM_SVM_ATOMICS)))) {
-            TRACING_EXIT(ClSvmAlloc, &ptr);
-            return ptr;
+            return tracingScope.exit(ptr);
         }
     }
 
@@ -77,13 +73,11 @@ void *CL_API_CALL clSVMAlloc(cl_context context,
 
     if ((size == 0) ||
         (!allowUnrestrictedSize && (size > pClDevice->getSharedDeviceInfo().maxMemAllocSize))) {
-        TRACING_EXIT(ClSvmAlloc, &ptr);
-        return ptr;
+        return tracingScope.exit(ptr);
     }
 
     if ((alignment && (alignment & (alignment - 1))) || (alignment > sizeof(cl_ulong16))) {
-        TRACING_EXIT(ClSvmAlloc, &ptr);
-        return ptr;
+        return tracingScope.exit(ptr);
     }
 
     if (flags & CL_MEM_SVM_FINE_GRAIN_BUFFER) {
@@ -92,20 +86,18 @@ void *CL_API_CALL clSVMAlloc(cl_context context,
             supportsFineGrained = !!NEO::debugManager.flags.ForceFineGrainedSVMSupport.get();
         }
         if (!supportsFineGrained) {
-            TRACING_EXIT(ClSvmAlloc, &ptr);
-            return ptr;
+            return tracingScope.exit(ptr);
         }
     }
 
-    auto svmManager = pContext->getL0Object()->getDriverHandle()->getSvmAllocsManager();
+    auto svmManager = pContext->getSvmAllocsManager();
 
     NEO::SVMAllocsManager::SvmAllocationProperties svmProperties{};
     svmProperties.coherent = (flags & CL_MEM_SVM_FINE_GRAIN_BUFFER) != 0;
     svmProperties.readOnly = (flags & CL_MEM_READ_ONLY) != 0;
 
     ptr = svmManager->createSVMAlloc(size, svmProperties, pContext->getRootDeviceIndices(), pContext->getDeviceBitfields());
-    TRACING_EXIT(ClSvmAlloc, &ptr);
-    return ptr;
+    return tracingScope.exit(ptr);
 }
 
 void CL_API_CALL clSVMFree(cl_context context,
@@ -113,12 +105,12 @@ void CL_API_CALL clSVMFree(cl_context context,
     TRACING_ENTER(ClSvmFree, &context, &svmPointer);
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) [[unlikely]] {
-        TRACING_EXIT(ClSvmFree, nullptr);
+        tracingScope.exit();
         return;
     }
 
     clMemFreeINTEL(context, svmPointer);
-    TRACING_EXIT(ClSvmFree, nullptr);
+    tracingScope.exit();
 }
 
 CL_API_ENTRY void *CL_API_CALL clHostMemAllocINTEL(
@@ -133,9 +125,7 @@ CL_API_ENTRY void *CL_API_CALL clHostMemAllocINTEL(
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) [[unlikely]] {
         err.set(retVal);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClHostMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     NEO::LEO::MemoryProperties memoryProperties{};
@@ -144,11 +134,9 @@ CL_API_ENTRY void *CL_API_CALL clHostMemAllocINTEL(
     cl_mem_alloc_flags_intel allocflags = 0;
     if (!NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
                                                                    NEO::LEO::ClMemoryPropertiesHelper::ObjType::unknown,
-                                                                   *NEO::LEO::castToObject<NEO::LEO::Context>(context))) {
+                                                                   *pContext)) {
         err.set(CL_INVALID_VALUE);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClHostMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     ze_host_mem_alloc_desc_t hostDesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
@@ -166,8 +154,7 @@ CL_API_ENTRY void *CL_API_CALL clHostMemAllocINTEL(
         ptr = nullptr;
     }
     err.set(L0ToClResultMapper(ret));
-    TRACING_EXIT(ClHostMemAllocINTEL, &ptr);
-    return ptr;
+    return tracingScope.exit(ptr);
 }
 
 CL_API_ENTRY void *CL_API_CALL clDeviceMemAllocINTEL(
@@ -183,9 +170,7 @@ CL_API_ENTRY void *CL_API_CALL clDeviceMemAllocINTEL(
     auto [retVal, pContext, pDevice] = NEO::LEO::validateAndCast(std::make_tuple(context, device));
     if (retVal != CL_SUCCESS) [[unlikely]] {
         err.set(retVal);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClDeviceMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     NEO::LEO::MemoryProperties memoryProperties{};
@@ -194,11 +179,9 @@ CL_API_ENTRY void *CL_API_CALL clDeviceMemAllocINTEL(
     cl_mem_alloc_flags_intel allocflags = 0;
     if (!NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
                                                                    NEO::LEO::ClMemoryPropertiesHelper::ObjType::unknown,
-                                                                   *NEO::LEO::castToObject<NEO::LEO::Context>(context))) {
+                                                                   *pContext)) {
         err.set(CL_INVALID_VALUE);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClDeviceMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     ze_device_mem_alloc_desc_t deviceDesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
@@ -211,8 +194,7 @@ CL_API_ENTRY void *CL_API_CALL clDeviceMemAllocINTEL(
     void *ptr = nullptr;
     ze_result_t ret = zeMemAllocDevice(pContext->getL0ContextHandle(), &deviceDesc, size, alignment, NEO::LEO::ConvertTo::zeDeviceHandle(device), &ptr);
     err.set(L0ToClResultMapper(ret));
-    TRACING_EXIT(ClDeviceMemAllocINTEL, &ptr);
-    return ptr;
+    return tracingScope.exit(ptr);
 }
 
 CL_API_ENTRY void *CL_API_CALL clSharedMemAllocINTEL(
@@ -228,9 +210,7 @@ CL_API_ENTRY void *CL_API_CALL clSharedMemAllocINTEL(
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) [[unlikely]] {
         err.set(retVal);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClSharedMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     NEO::LEO::MemoryProperties memoryProperties{};
@@ -239,11 +219,9 @@ CL_API_ENTRY void *CL_API_CALL clSharedMemAllocINTEL(
     cl_mem_alloc_flags_intel allocflags = 0;
     if (!NEO::LEO::ClMemoryPropertiesHelper::parseMemoryProperties(properties, memoryProperties, flags, flagsIntel, allocflags,
                                                                    NEO::LEO::ClMemoryPropertiesHelper::ObjType::unknown,
-                                                                   *NEO::LEO::castToObject<NEO::LEO::Context>(context))) {
+                                                                   *pContext)) {
         err.set(CL_INVALID_VALUE);
-        void *tracingRetVal = nullptr;
-        TRACING_EXIT(ClSharedMemAllocINTEL, &tracingRetVal);
-        return tracingRetVal;
+        return tracingScope.exit(nullptr);
     }
 
     ze_host_mem_alloc_desc_t hostDesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
@@ -268,8 +246,7 @@ CL_API_ENTRY void *CL_API_CALL clSharedMemAllocINTEL(
         ptr = nullptr;
     }
     err.set(L0ToClResultMapper(ret));
-    TRACING_EXIT(ClSharedMemAllocINTEL, &ptr);
-    return ptr;
+    return tracingScope.exit(ptr);
 }
 
 CL_API_ENTRY cl_int CL_API_CALL clMemFreeCommon(cl_context context,
@@ -293,18 +270,14 @@ CL_API_ENTRY cl_int CL_API_CALL clMemFreeINTEL(
     cl_context context,
     void *ptr) {
     TRACING_ENTER(ClMemFreeINTEL, &context, &ptr);
-    cl_int tracingRetVal = clMemFreeCommon(context, ptr, false);
-    TRACING_EXIT(ClMemFreeINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clMemFreeCommon(context, ptr, false));
 }
 
 CL_API_ENTRY cl_int CL_API_CALL clMemBlockingFreeINTEL(
     cl_context context,
     void *ptr) {
     TRACING_ENTER(ClMemBlockingFreeINTEL, &context, &ptr);
-    cl_int tracingRetVal = clMemFreeCommon(context, ptr, true);
-    TRACING_EXIT(ClMemBlockingFreeINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(clMemFreeCommon(context, ptr, true));
 }
 
 CL_API_ENTRY cl_int CL_API_CALL clGetMemAllocInfoINTEL(
@@ -317,13 +290,10 @@ CL_API_ENTRY cl_int CL_API_CALL clGetMemAllocInfoINTEL(
     TRACING_ENTER(ClGetMemAllocInfoINTEL, &context, &ptr, &paramName, &paramValueSize, &paramValue, &paramValueSizeRet);
     auto [retVal, pContext] = NEO::LEO::validateAndCast(std::make_tuple(context));
     if (retVal != CL_SUCCESS) {
-        TRACING_EXIT(ClGetMemAllocInfoINTEL, &retVal);
-        return retVal;
+        return tracingScope.exit(retVal);
     }
 
-    cl_int tracingRetVal = pContext->getMemAllocInfo(ptr, paramName, paramValueSize, paramValue, paramValueSizeRet);
-    TRACING_EXIT(ClGetMemAllocInfoINTEL, &tracingRetVal);
-    return tracingRetVal;
+    return tracingScope.exit(pContext->getMemAllocInfo(ptr, paramName, paramValueSize, paramValue, paramValueSizeRet));
 }
 
 } // extern "C"

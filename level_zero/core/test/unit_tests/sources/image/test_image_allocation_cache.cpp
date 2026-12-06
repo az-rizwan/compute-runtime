@@ -9,6 +9,7 @@
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/helpers/bindless_heaps_helper.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/image_plane.h"
 #include "shared/source/helpers/ptr_math.h"
 #include "shared/source/memory_manager/graphics_allocation.h"
 #include "shared/source/memory_manager/unified_memory_reuse.h"
@@ -331,6 +332,26 @@ TEST_F(ImageAllocationCacheTest, givenOldAndNewAllocationsWhenTrimmingOldAllocat
     ASSERT_EQ(1u, this->cache->allocations.size());
     EXPECT_EQ(64u, this->cache->allocations[0].key.imgInfo.imgDesc.imageWidth);
     EXPECT_FALSE(this->cache->isEmpty());
+}
+
+TEST_F(ImageAllocationCacheTest, givenDiscreteDeviceAndOnlyHostMemoryPressureWhenTrimmingUnderMemoryPressureThenOldAllocationsAreKept) {
+    this->neoDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->capabilityTable.isIntegratedDevice = false;
+    EXPECT_TRUE(this->cache->insert(createImageAllocationCacheKey(16u), {}, this->allocate()));
+    EXPECT_TRUE(this->cache->insert(createImageAllocationCacheKey(32u), {}, this->allocate()));
+
+    this->memoryManager->usmReuseInfo.init(MemoryConstants::gigaByte, 0u);
+    this->cache->trimOldAllocsUnderMemoryPressure(std::chrono::high_resolution_clock::now());
+    EXPECT_EQ(2u, this->cache->allocations.size());
+}
+
+TEST_F(ImageAllocationCacheTest, givenDiscreteDeviceAndDeviceMemoryPressureWhenTrimmingUnderMemoryPressureThenOldAllocationsAreFreed) {
+    this->neoDevice->getRootDeviceEnvironmentRef().getMutableHardwareInfo()->capabilityTable.isIntegratedDevice = false;
+    EXPECT_TRUE(this->cache->insert(createImageAllocationCacheKey(16u), {}, this->allocate()));
+    EXPECT_TRUE(this->cache->insert(createImageAllocationCacheKey(32u), {}, this->allocate()));
+
+    this->usmReuseInfo->init(MemoryConstants::gigaByte, 0u);
+    this->cache->trimOldAllocsUnderMemoryPressure(std::chrono::high_resolution_clock::now());
+    EXPECT_TRUE(this->cache->isEmpty());
 }
 
 TEST_F(ImageAllocationCacheTest, givenOldAllocationInUseWhenTrimmingOldAllocationsThenItIsNotFreed) {

@@ -19,7 +19,9 @@
 #include "shared/test/common/mocks/mock_execution_environment.h"
 #include "shared/test/common/test_macros/hw_test.h"
 
+#include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
+#include "level_zero/core/test/unit_tests/fixtures/device_fixture.h"
 
 #include "multitile_matchers.h"
 
@@ -63,6 +65,22 @@ HWTEST_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperWhenAskingForCmdListWaitOnMemD
     uint32_t expectedSize = FamilyType::isQwordInOrderCounter ? sizeof(uint64_t) : sizeof(uint32_t);
 
     EXPECT_EQ(expectedSize, l0GfxCoreHelper.getCmdListWaitOnMemoryDataSize());
+}
+
+HWTEST_F(L0GfxCoreHelperTest, givenPatchPreambleCrossSyncAndDebugFlagWhenAskingForGraphPatchPreambleBarrierSupportThenSupportedOnlyWithQwordInOrderCounterAndCrossSyncOrWhenForced) {
+    DebugManagerStateRestore restore;
+
+    MockExecutionEnvironment executionEnvironment;
+    auto &l0GfxCoreHelper = executionEnvironment.rootDeviceEnvironments[0]->getHelper<L0GfxCoreHelper>();
+
+    EXPECT_FALSE(l0GfxCoreHelper.isGraphPatchPreambleBarrierSupported(false));
+    EXPECT_EQ(FamilyType::isQwordInOrderCounter, l0GfxCoreHelper.isGraphPatchPreambleBarrierSupported(true));
+
+    NEO::debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(0);
+    EXPECT_FALSE(l0GfxCoreHelper.isGraphPatchPreambleBarrierSupported(true));
+
+    NEO::debugManager.flags.OverrideGraphPatchPreambleBarrierSupport.set(1);
+    EXPECT_EQ(FamilyType::isQwordInOrderCounter, l0GfxCoreHelper.isGraphPatchPreambleBarrierSupported(false));
 }
 
 HWTEST2_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperWhenAskingForUsmCompressionSupportThenReturnFalse, IsAtMostXeCore) {
@@ -1168,6 +1186,12 @@ HWTEST2_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperOnGenPlatformsWhenGettingReco
     EXPECT_EQ(0u, l0GfxCoreHelper.getPlatformRecordReplayGraphCapabilities());
 }
 
+HWTEST2_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperOnGenPlatformsWhenGettingMutableGraphCapabilityThenReturnZero, IsGen12LP) {
+    MockExecutionEnvironment executionEnvironment;
+    auto &l0GfxCoreHelper = executionEnvironment.rootDeviceEnvironments[0]->getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(0u, l0GfxCoreHelper.getPlatformMutableGraphCapabilities());
+}
+
 HWTEST_F(L0GfxCoreHelperTest, whenAskingForUnifiedPostSyncAllocLayoutThenCheckImmWriteOffset) {
     MockExecutionEnvironment executionEnvironment;
     auto &l0GfxCoreHelper = executionEnvironment.rootDeviceEnvironments[0]->getHelper<L0GfxCoreHelper>();
@@ -1275,6 +1299,25 @@ TEST_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperWhenGettingDefaultRecordReplayGr
     EXPECT_EQ(l0GfxCoreHelper.getPlatformRecordReplayGraphCapabilities(), L0GfxCoreHelper::getRecordReplayGraphCapabilities(rootDeviceEnvironment));
 }
 
+TEST_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperUsingOverrideDebugKeyWhenGettingMutableGraphCapabilityThenUseDbgKeyValue) {
+    DebugManagerStateRestore restorer;
+    MockExecutionEnvironment executionEnvironment;
+    const auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0].get();
+
+    constexpr uint32_t expectedValue = 2359;
+    debugManager.flags.OverrideMutableGraphCapability.set(static_cast<int32_t>(expectedValue));
+
+    EXPECT_EQ(expectedValue, L0GfxCoreHelper::getMutableGraphCapabilities(rootDeviceEnvironment));
+}
+
+TEST_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperWhenGettingDefaultMutableGraphCapabilityThenUsePlatformDefaultSetting) {
+    MockExecutionEnvironment executionEnvironment;
+    auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0].get();
+    auto &l0GfxCoreHelper = rootDeviceEnvironment.getHelper<L0GfxCoreHelper>();
+
+    EXPECT_EQ(l0GfxCoreHelper.getPlatformMutableGraphCapabilities(), L0GfxCoreHelper::getMutableGraphCapabilities(rootDeviceEnvironment));
+}
+
 HWTEST2_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperWhenGettingMaxFillPatternSizeForCopyEngineThenReturnCorrectValue, IsAtMostDg2) {
     MockExecutionEnvironment executionEnvironment;
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[0].get();
@@ -1321,6 +1364,66 @@ HWTEST2_F(L0GfxCoreHelperTest, givenL0GfxCoreHelperFromXe3pWhenAskingForOutOfOrd
     auto &l0GfxCoreHelper = rootDeviceEnvironment.getHelper<L0GfxCoreHelper>();
 
     EXPECT_TRUE(l0GfxCoreHelper.isCopyOffloadForOutOfOrderImmediateCmdListSupported());
+}
+
+using L0GfxCoreHelperDeviceTest = Test<DeviceFixture>;
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenGettingPlatformDefaultHeapAddressModelThenReturnPrivateHeaps, IsAtMostXe3Core) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(NEO::HeapAddressModel::privateHeaps, l0GfxCoreHelper.getPlatformHeapAddressModel(device->getNEODevice()->getRootDeviceEnvironment()));
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenGetIpSamplingMetricCountIsCalledThenProperValueIsReturned, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(0u, l0GfxCoreHelper.getIpSamplingMetricCount());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenGetStallSamplingReportMetricsThenEmptyListIsReturned, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    std::vector<std::pair<const char *, const char *>> expectedStallSamplingReportList = {};
+    EXPECT_EQ(expectedStallSamplingReportList, l0GfxCoreHelper.getStallSamplingReportMetrics());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenStallIpDataMapUpdateFromDataIsCalledThenFalseIsReturned, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    std::map<uint64_t, void *> stallSumIpDataMap;
+    EXPECT_FALSE(l0GfxCoreHelper.stallIpDataMapUpdateFromData(nullptr, stallSumIpDataMap, false));
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenStallIpDataMapDeleteIsCalledThenMapisUnchanged, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    std::map<uint64_t, void *> stallSumIpDataMap;
+    size_t mapSizeBefore = stallSumIpDataMap.size();
+    l0GfxCoreHelper.stallIpDataMapDeleteSumData(stallSumIpDataMap);
+    EXPECT_EQ(mapSizeBefore, stallSumIpDataMap.size());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenStallIpDataMapDeleteEntryIsCalledThenMapisUnchanged, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    std::map<uint64_t, void *> stallSumIpDataMap;
+    size_t mapSizeBefore = stallSumIpDataMap.size();
+    std::map<uint64_t, void *>::iterator it = stallSumIpDataMap.begin();
+    l0GfxCoreHelper.stallIpDataMapDeleteSumDataEntry(it);
+    EXPECT_EQ(mapSizeBefore, stallSumIpDataMap.size());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenStallSumIpDataToTypedValuesIsCalledThenNoChangeToDataValues, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    uint64_t ip = 0ull;
+    void *sumIpData = nullptr;
+    std::vector<zet_typed_value_t> ipDataValues;
+    l0GfxCoreHelper.stallSumIpDataToTypedValues(ip, sumIpData, ipDataValues);
+    EXPECT_EQ(0u, ipDataValues.size());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenGetIpSamplingIpMaskIsCalledThenZeroIsReturned, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(0u, l0GfxCoreHelper.getIpSamplingIpMask());
+}
+
+HWTEST2_F(L0GfxCoreHelperDeviceTest, whenGetIpSamplingIpBitShiftIsCalledThenZeroIsReturned, IsAtMostXeHpgCore) {
+    auto &l0GfxCoreHelper = getHelper<L0GfxCoreHelper>();
+    EXPECT_EQ(0u, l0GfxCoreHelper.getIpSamplingIpBitShift());
 }
 
 } // namespace ult

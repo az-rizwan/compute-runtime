@@ -7,7 +7,6 @@
 
 #pragma once
 #include "shared/source/command_stream/device_command_stream.h"
-#include "shared/source/os_interface/linux/drm_gem_close_worker.h"
 #include "shared/source/os_interface/linux/drm_wrappers.h"
 #include "shared/source/utilities/mockable_virtual_defaults.h"
 
@@ -76,6 +75,7 @@ class DrmCommandStreamReceiver : public DeviceCommandStreamReceiver<GfxFamily> {
 
     volatile uint32_t reserved = 0;
     int32_t kmdWaitTimeout = -1;
+    std::vector<TaskCountType> execCompletionValues;
 
     bool useUserFenceWait = true;
     const bool vmBindAvailable = false;

@@ -5,11 +5,13 @@
  *
  */
 
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/os_interface/linux/sys_calls_linux_ult.h"
 
 #include "level_zero/core/source/driver/driver.h"
 #include "level_zero/sysman/source/api/info_log/linux/sysman_os_info_log_imp.h"
 #include "level_zero/sysman/source/driver/sysman_driver.h"
+#include "level_zero/sysman/source/driver/sysman_driver_handle_imp.h"
 #include "level_zero/sysman/test/unit_tests/sources/events/linux/mock_events.h"
 #include "level_zero/sysman/test/unit_tests/sources/info_log/linux/mock_sysman_info_log.h"
 #include "level_zero/sysman/test/unit_tests/sources/linux/mock_sysman_fixture.h"
@@ -432,6 +434,40 @@ TEST_F(SysmanEventsInfoLogFixture, GivenLibUdevIsNotAvailableAndCperDataAvailabl
 
     EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
     EXPECT_EQ(-1, getCperTracePipeFd());
+}
+
+TEST_F(SysmanEventsInfoLogFixture, GivenCperDataAvailableIsRegisteredAndAnInstanceHoldsARecordWhenListeningForDriverEventsThenEventIsReportedWithoutWaitingInPoll) {
+    static int polledTimeout = 0;
+    polledTimeout = -1;
+    VariableBackup<decltype(SysCalls::sysCallsPipe)> mockPipe(&SysCalls::sysCallsPipe, mockSysCallsPipe);
+    VariableBackup<decltype(SysCalls::sysCallsPoll)> mockPoll(&SysCalls::sysCallsPoll, [](struct pollfd *pollFd, unsigned long int numberOfFds, int timeout) -> int {
+        recordPollCall(pollFd, numberOfFds);
+        polledTimeout = timeout;
+        return 0;
+    });
+
+    auto hInstance = createInfoLogInstance(getInfoLogHandle());
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventRegisterExt(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
+
+    constexpr uint32_t count = 1u;
+    zes_device_handle_t phDevices[count] = {device->toHandle()};
+    uint32_t numDeviceEvents = 0;
+    zes_event_type_flags_t pDeviceEvents[count] = {};
+    zes_event_type_flags_t driverEvents = 0;
+
+    pLinuxSysmanDriverImp->setCperRecordRetained(MockTraceFsApiWithData::mockTracePipeFd, true);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListenExt(driverHandle->toHandle(), 1000u, count, phDevices, &numDeviceEvents, pDeviceEvents, &driverEvents));
+    EXPECT_EQ(0u, numDeviceEvents);
+    EXPECT_EQ(static_cast<zes_event_type_flags_t>(ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT), driverEvents);
+    EXPECT_EQ(1u, pollCallCount);
+    EXPECT_EQ(0, polledTimeout);
+
+    pLinuxSysmanDriverImp->setCperRecordRetained(MockTraceFsApiWithData::mockTracePipeFd, false);
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverEventListenExt(driverHandle->toHandle(), 1000u, count, phDevices, &numDeviceEvents, pDeviceEvents, &driverEvents));
+    EXPECT_EQ(0u, driverEvents);
+    EXPECT_EQ(1000, polledTimeout);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, zesInfoLogInstanceDeleteExt(hInstance));
 }
 
 TEST_F(SysmanEventsInfoLogFixture, GivenCperDataAvailableIsRegisteredAndInfoLogCollectionIsNotEnabledWhenListeningForDriverEventsThenNoEventIsReported) {
@@ -1127,36 +1163,6 @@ TEST_F(SysmanEventsInfoLogFixture, GivenTracePipeFdIsStillRegisteredWhenDestroyi
         pDriverImp->registerCperTracePipeFd(MockTraceFsApiWithData::mockTracePipeFd);
     }
     EXPECT_EQ(1, MockTraceFsApiWithData::closeCallCount);
-}
-TEST_F(SysmanEventsInfoLogFixture, GivenSysmanOnlyInitWhenCallingExperimentalDriverEventEntryPointsThenUnsupportedFeatureIsReturned) {
-    constexpr uint32_t count = 1u;
-    zes_device_handle_t phDevices[count] = {device->toHandle()};
-    uint32_t numDeviceEvents = 0;
-    zes_event_type_flags_t pDeviceEvents[count] = {};
-    zes_event_type_flags_t driverEvents = 0;
-
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelDriverEventRegisterExp(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
-    EXPECT_EQ(0u, getDriverRegisteredEvents());
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelDriverEventListenExp(driverHandle->toHandle(), 0u, count, phDevices, &numDeviceEvents, pDeviceEvents, &driverEvents));
-
-    decltype(&::zesIntelDriverEventRegisterExp) pfnEventRegisterExp = nullptr;
-    decltype(&::zesIntelDriverEventListenExp) pfnEventListenExp = nullptr;
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelDriverEventRegisterExp", reinterpret_cast<void **>(&pfnEventRegisterExp)));
-    EXPECT_EQ(ZE_RESULT_SUCCESS, zesDriverGetExtensionFunctionAddress(driverHandle->toHandle(), "zesIntelDriverEventListenExp", reinterpret_cast<void **>(&pfnEventListenExp)));
-    ASSERT_NE(nullptr, pfnEventRegisterExp);
-    ASSERT_NE(nullptr, pfnEventListenExp);
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pfnEventRegisterExp(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, pfnEventListenExp(driverHandle->toHandle(), 0u, count, phDevices, &numDeviceEvents, pDeviceEvents, &driverEvents));
-}
-
-TEST_F(SysmanEventsInfoLogFixture, GivenCoreInitWhenCallingExperimentalDriverEventEntryPointsThenUnsupportedFeatureIsReturned) {
-    VariableBackup<bool> sysmanInitFromCoreBackup(&L0::sysmanInitFromCore, true);
-
-    uint32_t numDeviceEvents = 0;
-    zes_event_type_flags_t deviceEvents = 0;
-    zes_event_type_flags_t driverEvents = 0;
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelDriverEventRegisterExp(driverHandle->toHandle(), ZES_EVENT_TYPE_FLAG_INFO_LOG_CPER_DATA_AVAILABLE_EXT));
-    EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, ::zesIntelDriverEventListenExp(driverHandle->toHandle(), 0u, 1u, nullptr, &numDeviceEvents, &deviceEvents, &driverEvents));
 }
 
 } // namespace ult

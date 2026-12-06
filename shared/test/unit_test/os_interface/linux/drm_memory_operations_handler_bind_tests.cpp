@@ -11,7 +11,6 @@
 #include "shared/source/execution_environment/root_device_environment.h"
 #include "shared/source/gmm_helper/gmm.h"
 #include "shared/source/gmm_helper/resource_info.h"
-#include "shared/source/helpers/aligned_memory.h"
 #include "shared/source/helpers/timestamp_packet.h"
 #include "shared/source/os_interface/linux/cache_info.h"
 #include "shared/source/os_interface/linux/drm_allocation.h"
@@ -28,6 +27,7 @@
 #include "shared/test/common/libult/linux/drm_mock.h"
 #include "shared/test/common/libult/linux/drm_mock_helper.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
+#include "shared/test/common/mocks/linux/mock_buffer_object.h"
 #include "shared/test/common/mocks/linux/mock_drm_allocation.h"
 #include "shared/test/common/mocks/linux/mock_drm_memory_manager.h"
 #include "shared/test/common/mocks/linux/mock_ioctl_helper_with_capture.h"
@@ -330,6 +330,7 @@ using DrmMemoryOperationsHandlerBindTest = DrmMemoryOperationsHandlerBindFixture
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenObjectAlwaysResidentAndNotUsedWhenRunningOutOfMemoryThenUnusedAllocationIsNotUnbound) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation->setAllocationType(AllocationType::buffer);
 
     for (auto &engine : device->getAllEngines()) {
         *engine.commandStreamReceiver->getTagAddress() = 10;
@@ -396,6 +397,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenMakeEachAllocationResidentWhen
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, whenEvictUnusedResourcesWithWaitForCompletionThenWaitCsrMethodIsCalled) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation->setAllocationType(AllocationType::buffer);
 
     for (auto &engine : device->getAllEngines()) {
         *engine.commandStreamReceiver->getTagAddress() = 10;
@@ -428,6 +430,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, whenEvictUnusedResourcesWithWaitFor
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenGpuHangWhenEvictUnusedResourcesWithWaitForCompletionThenGpuHangIsReturned) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation->setAllocationType(AllocationType::buffer);
 
     auto &csr = device->getUltCommandStreamReceiver<FamilyType>();
     csr.callBaseWaitForCompletionWithTimeout = false;
@@ -441,6 +444,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenGpuHangWhenEvictUnusedResource
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, whenRunningOutOfMemoryThenUnusedAllocationsAreUnbound) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation->setAllocationType(AllocationType::buffer);
 
     for (auto &engine : device->getAllEngines()) {
         *engine.commandStreamReceiver->getTagAddress() = 10;
@@ -469,8 +473,45 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, whenRunningOutOfMemoryThenUnusedAlloc
     memoryManager->freeGraphicsMemory(allocation);
 }
 
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenUnusedDriverAndKernelAllocationsWhenRunningOutOfMemoryThenTheyAreNotUnbound) {
+    GraphicsAllocation *allocations[] = {
+        memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize}),
+        memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize}),
+        memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize}),
+        memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize})};
+    allocations[0]->setAllocationType(AllocationType::preemption);
+    allocations[1]->setAllocationType(AllocationType::kernelIsa);
+    allocations[2]->setAllocationType(AllocationType::globalSurface);
+    allocations[3]->setAllocationType(AllocationType::buffer);
+
+    for (auto &engine : device->getAllEngines()) {
+        *engine.commandStreamReceiver->getTagAddress() = 10;
+        for (auto allocation : allocations) {
+            allocation->updateTaskCount(8u, engine.osContext->getContextId());
+        }
+        EXPECT_EQ(operationHandler->makeResidentWithinOsContext(engine.osContext, ArrayRef<GraphicsAllocation *>(allocations), true, false, true), MemoryOperationsStatus::success);
+    }
+
+    EXPECT_EQ(mock->getMockIoctlHelper()->vmBindCalled, 8u);
+
+    operationHandler->evictUnusedAllocations(false, true);
+
+    EXPECT_EQ(mock->getMockIoctlHelper()->vmUnbindCalled, 2u);
+    for (auto allocation : allocations) {
+        const auto &bindInfo = static_cast<DrmAllocation *>(allocation)->getBO()->getBindInfo()[0u];
+        const bool expectedBound = allocation->getAllocationType() != AllocationType::buffer;
+        EXPECT_EQ(expectedBound, bindInfo[0u]);
+        EXPECT_EQ(expectedBound, bindInfo[1u]);
+    }
+
+    for (auto allocation : allocations) {
+        memoryManager->freeGraphicsMemory(allocation);
+    }
+}
+
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenUsedAllocationInBothSubdevicesWhenEvictUnusedThenNothingIsUnbound) {
     auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation->setAllocationType(AllocationType::buffer);
 
     for (auto &engine : device->getAllEngines()) {
         *engine.commandStreamReceiver->getTagAddress() = 5;
@@ -611,7 +652,7 @@ TEST_F(DrmMemoryOperationsHandlerBindTest,
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenDrmMemoryOperationBindWhenMakeResidentWithinOsContextEvictableAllocationThenAllocationIsNotMarkedAsAlwaysResident) {
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::buffer});
 
     EXPECT_EQ(operationHandler->makeResidentWithinOsContext(device->getDefaultEngine().osContext, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false, true), MemoryOperationsStatus::success);
     EXPECT_TRUE(allocation->isAlwaysResident(device->getDefaultEngine().osContext->getContextId()));
@@ -638,7 +679,7 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenExplicitlyResidentAllocationWhen
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenDrmMemoryOperationBindWhenMakeResidentWithChunkingWithinOsContextEvictableAllocationThenAllocationIsNotMarkedAsAlwaysResident) {
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::buffer});
     allocation->storageInfo.isChunked = true;
 
     EXPECT_EQ(operationHandler->makeResidentWithinOsContext(device->getDefaultEngine().osContext, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false, true), MemoryOperationsStatus::success);
@@ -653,7 +694,7 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenDrmMemoryOperationBindWhenMakeRe
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenDrmMemoryOperationBindWhenMakeResidentWithChunkingAndMultipleBanksWithinOsContextEvictableAllocationThenAllocationIsNotMarkedAsAlwaysResident) {
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::buffer});
     allocation->storageInfo.isChunked = true;
     allocation->storageInfo.memoryBanks = 0x5;
 
@@ -683,7 +724,7 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenViewAllocationWhenMakeResidentWi
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenViewAllocationWhenMakeResidentWithinOsContextEvictableThenParentAllocationIsNotMarkedAsAlwaysResident) {
-    auto parentAllocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize64k});
+    auto parentAllocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize64k, AllocationType::buffer});
     std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(MemoryConstants::pageSize, MemoryConstants::pageSize));
     auto viewAllocation = view.get();
     auto osContext = device->getDefaultEngine().osContext;
@@ -698,6 +739,7 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenViewAllocationWhenMakeResidentWi
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenNonEvictableViewAllocationWhenEvictUnusedAllocationsThenParentAllocationIsNotUnbound) {
     auto parentAllocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize64k});
+    parentAllocation->setAllocationType(AllocationType::buffer);
     std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(MemoryConstants::pageSize, MemoryConstants::pageSize));
     auto viewAllocation = view.get();
 
@@ -1239,16 +1281,12 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenPatIndexProgrammingEnabledWhen
     csr->setupContext(*osContext);
 
     auto &productHelper = executionEnvironment->rootDeviceEnvironments[0]->getHelper<ProductHelper>();
-    const auto &hwInfo = *executionEnvironment->rootDeviceEnvironments[0]->getHardwareInfo();
     auto &releaseHelper = executionEnvironment->rootDeviceEnvironments[0]->getReleaseHelper();
     const bool usesTwoWayCoherentPat = productHelper.isL3FlushAfterPostSyncSupported() &&
                                        !debugManager.flags.Disable2WayCoherencyOverride.get() &&
                                        !releaseHelper.isAppTransientCoherentPatRequired();
     const auto expectedGmmPatIndex = usesTwoWayCoherentPat ? MockGmmClientContextBase::MockPatIndex::twoWayCoherent
                                                            : MockGmmClientContextBase::MockPatIndex::cached;
-
-    bool closSupported = (hwInfo.caps.numCacheRegions > 0);
-    bool patIndexProgrammingSupported = productHelper.isVmBindPatIndexProgrammingSupported();
 
     uint64_t gpuAddress = 0x123000;
     size_t size = 1;
@@ -1257,45 +1295,28 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenPatIndexProgrammingEnabledWhen
 
     auto allocationPtr = static_cast<GraphicsAllocation *>(&allocation);
 
-    for (int32_t debugFlag : {-1, 0, 1}) {
-        if (debugFlag == 1 && !closSupported) {
-            continue;
-        }
+    mock->getMockIoctlHelper()->receivedVmBindPatIndex.reset();
+    mock->getMockIoctlHelper()->receivedVmUnbindPatIndex.reset();
 
-        debugManager.flags.ClosEnabled.set(debugFlag);
+    bo.setPatIndex(mock->getPatIndex(allocation.getDefaultGmm(), allocation.getAllocationType(), CachePolicy::writeBack, true, false));
 
-        mock->getMockIoctlHelper()->receivedVmBindPatIndex.reset();
-        mock->getMockIoctlHelper()->receivedVmUnbindPatIndex.reset();
+    operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&allocationPtr, 1), false, false);
 
-        bo.setPatIndex(mock->getPatIndex(allocation.getDefaultGmm(), allocation.getAllocationType(), CacheRegion::defaultRegion, CachePolicy::writeBack, (debugFlag == 1 && closSupported), true, false));
+    if (!productHelper.isVmBindPatIndexProgrammingSupported()) {
+        EXPECT_FALSE(mock->getMockIoctlHelper()->receivedVmBindPatIndex);
 
-        operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&allocationPtr, 1), false, false);
-
-        if (!patIndexProgrammingSupported) {
-            EXPECT_FALSE(mock->getMockIoctlHelper()->receivedVmBindPatIndex);
-
-            operationHandler->evict(device, allocation);
-            EXPECT_FALSE(mock->getMockIoctlHelper()->receivedVmUnbindPatIndex);
-
-            continue;
-        }
-
-        if (debugFlag == 0 || !closSupported || debugFlag == -1) {
-            auto expectedIndex = productHelper.overridePatIndex(false, static_cast<uint64_t>(expectedGmmPatIndex), allocation.getAllocationType());
-            expectedIndex = releaseHelper.overrideSystemMemoryPatIndex(expectedIndex);
-
-            EXPECT_EQ(expectedIndex, mock->getMockIoctlHelper()->receivedVmBindPatIndex.value());
-
-            operationHandler->evict(device, allocation);
-            EXPECT_EQ(expectedIndex, mock->getMockIoctlHelper()->receivedVmUnbindPatIndex.value());
-        } else {
-            auto expectedPatIndex = productHelper.getPatIndex(CacheRegion::defaultRegion, CachePolicy::writeBack);
-            EXPECT_EQ(expectedPatIndex, mock->getMockIoctlHelper()->receivedVmBindPatIndex.value());
-
-            operationHandler->evict(device, allocation);
-            EXPECT_EQ(expectedPatIndex, mock->getMockIoctlHelper()->receivedVmUnbindPatIndex.value());
-        }
+        operationHandler->evict(device, allocation);
+        EXPECT_FALSE(mock->getMockIoctlHelper()->receivedVmUnbindPatIndex);
+        return;
     }
+
+    auto expectedIndex = productHelper.overridePatIndex(false, static_cast<uint64_t>(expectedGmmPatIndex), allocation.getAllocationType());
+    expectedIndex = releaseHelper.overrideSystemMemoryPatIndex(expectedIndex);
+
+    EXPECT_EQ(expectedIndex, mock->getMockIoctlHelper()->receivedVmBindPatIndex.value());
+
+    operationHandler->evict(device, allocation);
+    EXPECT_EQ(expectedIndex, mock->getMockIoctlHelper()->receivedVmUnbindPatIndex.value());
 }
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenPatIndexErrorAndUncachedDebugFlagSetWhenGetPatIndexCalledThenAbort) {
@@ -1320,7 +1341,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenPatIndexErrorAndUncachedDebugF
     BufferObject bo(0, mock, static_cast<uint64_t>(MockGmmClientContextBase::MockPatIndex::cached), 0, 1, 1);
     DrmAllocation allocation(0, 1, AllocationType::buffer, &bo, nullptr, gpuAddress, size, MemoryPool::system4KBPages);
 
-    EXPECT_ANY_THROW(mock->getPatIndex(allocation.getDefaultGmm(), allocation.getAllocationType(), CacheRegion::defaultRegion, CachePolicy::writeBack, false, false, false));
+    EXPECT_ANY_THROW(mock->getPatIndex(allocation.getDefaultGmm(), allocation.getAllocationType(), CachePolicy::writeBack, false, false));
 }
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenUncachedDebugFlagSetWhenVmBindCalledThenSetCorrectPatIndexExtension) {
@@ -1355,22 +1376,16 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenUncachedDebugFlagSetWhenVmBind
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledThenOverridePatIndex) {
     debugManager.flags.UseVmBind.set(1);
-    debugManager.flags.ClosEnabled.set(1);
     debugManager.flags.OverridePatIndex.set(1);
 
     mock->bindAvailable = true;
+    mock->vmBindPatIndexProgrammingSupported = true;
 
     auto csr = std::make_unique<UltCommandStreamReceiver<FamilyType>>(*executionEnvironment, 0, DeviceBitfield(1));
     auto osContext = memoryManager->createAndRegisterOsContext(csr.get(), EngineDescriptorHelper::getDefaultDescriptor());
     csr->setupContext(*osContext);
 
     auto timestampStorageAlloc = csr->getTimestampPacketAllocator()->getTag()->getBaseGraphicsAllocation()->getDefaultGraphicsAllocation();
-
-    const auto &hwInfo = *executionEnvironment->rootDeviceEnvironments[0]->getHardwareInfo();
-
-    if (hwInfo.caps.numCacheRegions == 0) {
-        GTEST_SKIP();
-    }
 
     operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&timestampStorageAlloc, 1), false, false);
 
@@ -1383,7 +1398,6 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledThenOverridePatIndexForDeviceMem) {
     debugManager.flags.UseVmBind.set(1);
-    debugManager.flags.ClosEnabled.set(1);
     debugManager.flags.OverridePatIndex.set(1);
     debugManager.flags.OverridePatIndexForDeviceMemory.set(2);
     debugManager.flags.OverridePatIndexForSystemMemory.set(3);
@@ -1395,7 +1409,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
     auto osContext = memoryManager->createAndRegisterOsContext(csr.get(), EngineDescriptorHelper::getDefaultDescriptor());
     csr->setupContext(*osContext);
 
-    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CacheRegion::defaultRegion, CachePolicy::writeBack, false, false, false);
+    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CachePolicy::writeBack, false, false);
     EXPECT_EQ(2u, patIndex);
 
     MockBufferObject bo(0, mock, patIndex, 0, 0, 1);
@@ -1414,7 +1428,6 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledThenOverridePatIndexForSystemMem) {
     debugManager.flags.UseVmBind.set(1);
-    debugManager.flags.ClosEnabled.set(1);
     debugManager.flags.OverridePatIndex.set(1);
     debugManager.flags.OverridePatIndexForDeviceMemory.set(2);
     debugManager.flags.OverridePatIndexForSystemMemory.set(3);
@@ -1426,7 +1439,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
     auto osContext = memoryManager->createAndRegisterOsContext(csr.get(), EngineDescriptorHelper::getDefaultDescriptor());
     csr->setupContext(*osContext);
 
-    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CacheRegion::defaultRegion, CachePolicy::writeBack, false, true, false);
+    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CachePolicy::writeBack, true, false);
     EXPECT_EQ(3u, patIndex);
 
     MockBufferObject bo(0, mock, patIndex, 0, 0, 1);
@@ -1445,7 +1458,6 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
 
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledThenOverridePatIndexForAllocationsMatchingBitmask) {
     debugManager.flags.UseVmBind.set(1);
-    debugManager.flags.ClosEnabled.set(1);
     debugManager.flags.OverridePatIndex.set(7);
     debugManager.flags.OverridePatIndexForAllocations.set(1 << static_cast<int32_t>(AllocationType::buffer));
 
@@ -1456,7 +1468,7 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
     auto osContext = memoryManager->createAndRegisterOsContext(csr.get(), EngineDescriptorHelper::getDefaultDescriptor());
     csr->setupContext(*osContext);
 
-    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CacheRegion::defaultRegion, CachePolicy::writeBack, false, false, false);
+    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CachePolicy::writeBack, false, false);
     EXPECT_EQ(7u, patIndex);
 
     MockBufferObject bo(0, mock, patIndex, 0, 0, 1);
@@ -1480,16 +1492,13 @@ HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDebugFlagSetWhenVmBindCalledTh
     debugManager.flags.OverridePatIndexForAllocations.set(1 << static_cast<int32_t>(AllocationType::bufferHostMemory));
 
     mock->bindAvailable = true;
-    mock->vmBindPatIndexProgrammingSupported = false;
+    mock->vmBindPatIndexProgrammingSupported = true;
 
-    auto patIndex = mock->getPatIndex(nullptr, AllocationType::buffer, CacheRegion::defaultRegion, CachePolicy::writeBack, false, false, false);
-    EXPECT_NE(7u, patIndex);
-    EXPECT_EQ(CommonConstants::unsupportedPatIndex, patIndex);
+    EXPECT_NE(7u, mock->getPatIndex(nullptr, AllocationType::buffer, CachePolicy::writeBack, false, false));
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenClosEnabledAndAllocationToBeCachedInCacheRegionWhenVmBindIsCalledThenSetPatIndexCorrespondingToRequestedRegion) {
     debugManager.flags.UseVmBind.set(1);
-    debugManager.flags.ClosEnabled.set(1);
     mock->bindAvailable = true;
 
     auto csr = std::make_unique<MockCommandStreamReceiver>(*executionEnvironment, 0, 1);
@@ -1595,6 +1604,8 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenPreviouslyLockedMemoryWhenCallin
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenLockedAndResidentAllocationsWhenCallingEvictUnusedMemoryThenBothAllocationsAreNotEvicted) {
     auto allocation1 = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
     auto allocation2 = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    allocation1->setAllocationType(AllocationType::buffer);
+    allocation2->setAllocationType(AllocationType::buffer);
 
     EXPECT_EQ(operationHandler->isResident(device, *allocation1), MemoryOperationsStatus::memoryNotFound);
     EXPECT_EQ(operationHandler->isResident(device, *allocation2), MemoryOperationsStatus::memoryNotFound);
@@ -1645,7 +1656,7 @@ static void markCompressed(GraphicsAllocation &allocation, GmmHelper *gmmHelper)
         allocation.resizeGmms(1u);
     }
     if (allocation.getDefaultGmm() == nullptr) {
-        allocation.setGmm(new MockGmm(gmmHelper), 0u);
+        allocation.setGmm(std::make_unique<MockGmm>(gmmHelper), 0u);
     }
     allocation.getDefaultGmm()->setCompressionEnabled(true);
 }
@@ -1775,6 +1786,81 @@ HWTEST_F(DrmMemoryOperationsHandlerBindPerContextVmDecompressTest, givenPerConte
     memoryManager->freeGraphicsMemory(allocation);
 }
 
+template <typename FamilyType>
+struct RegisteredOsContextNotInDeviceEngines {
+    RegisteredOsContextNotInDeviceEngines(ExecutionEnvironment &executionEnvironment, MemoryManager &memoryManager, Device &device)
+        : csr(executionEnvironment, device.getRootDeviceIndex(), device.getDeviceBitfield()) {
+        osContext = memoryManager.createAndRegisterOsContext(&csr, EngineDescriptorHelper::getDefaultDescriptor(device.getDeviceBitfield()));
+        csr.setupContext(*osContext);
+    }
+
+    VariableBackup<uint32_t> maxOsContextCountBackup{&MemoryManager::maxOsContextCount, MemoryManager::maxOsContextCount + 1};
+    UltCommandStreamReceiver<FamilyType> csr;
+    OsContext *osContext = nullptr;
+};
+
+using DrmMemoryOperationsHandlerBindPerContextVmResidencyTest = DrmMemoryOperationsHandlerBindWithPerContextVms;
+
+HWTEST_F(DrmMemoryOperationsHandlerBindPerContextVmResidencyTest, givenPerContextVmsAndContextNotInDeviceEnginesWhenMakeResidentAndEvictOnDeviceThenResidencyIsUpdatedInAllRegisteredContexts) {
+    RegisteredOsContextNotInDeviceEngines<FamilyType> extraContext(*executionEnvironment, *memoryManager, *device);
+    auto osContext = extraContext.osContext;
+
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, allocation);
+
+    auto &registeredEngines = memoryManager->getRegisteredEngines(device->getRootDeviceIndex());
+    ASSERT_GT(registeredEngines.size(), device->getAllEngines().size());
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false));
+    EXPECT_TRUE(osContext->isInitialized());
+    for (const auto &engine : registeredEngines) {
+        EXPECT_TRUE(allocation->isAlwaysResident(engine.osContext->getContextId()));
+    }
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->isResident(device, *allocation));
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->evict(device, *allocation));
+    for (const auto &engine : registeredEngines) {
+        EXPECT_FALSE(allocation->isAlwaysResident(engine.osContext->getContextId()));
+    }
+    EXPECT_EQ(MemoryOperationsStatus::memoryNotFound, operationHandler->isResident(device, *allocation));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindPerContextVmResidencyTest, givenPerContextVmsWhenMakeResidentOnSubDeviceThenAllocationIsResidentInRegisteredContextsUsingItsTileOnly) {
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, allocation);
+    auto subDevice = device->getSubDevice(1u);
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->makeResident(subDevice, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false));
+
+    for (const auto &engine : memoryManager->getRegisteredEngines(device->getRootDeviceIndex())) {
+        EXPECT_EQ(engine.osContext->getDeviceBitfield().test(1u), allocation->isAlwaysResident(engine.osContext->getContextId()));
+    }
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->isResident(subDevice, *allocation));
+    EXPECT_EQ(MemoryOperationsStatus::memoryNotFound, operationHandler->isResident(device->getSubDevice(0u), *allocation));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenSharedVmAndContextNotInDeviceEnginesWhenMakeResidentOnDeviceThenOnlyDeviceEnginesAreHandled) {
+    RegisteredOsContextNotInDeviceEngines<FamilyType> extraContext(*executionEnvironment, *memoryManager, *device);
+    auto osContext = extraContext.osContext;
+
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize});
+    ASSERT_NE(nullptr, allocation);
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false));
+
+    EXPECT_FALSE(osContext->isInitialized());
+    EXPECT_FALSE(allocation->isAlwaysResident(osContext->getContextId()));
+    for (const auto &engine : device->getAllEngines()) {
+        EXPECT_TRUE(allocation->isAlwaysResident(engine.osContext->getContextId()));
+    }
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
 HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenAllocationWithPendingGpuWorkWhenDecompressCalledThenItDoesNotWaitForEnginesAndIssuesDecompressBind) {
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableLocalMemory.set(1);
@@ -1836,11 +1922,9 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenPatIndexProgrammingSupportedWhen
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
-    auto ownedGmm = std::make_unique<Gmm>(executionEnvironment->rootDeviceEnvironments[0]->getGmmHelper(), nullptr, MemoryConstants::pageSize, 0, GMM_RESOURCE_USAGE_OCL_BUFFER_CACHELINE_MISALIGNED, StorageInfo{}, gmmRequirements);
-    ownedGmm->setCompressionEnabled(true);
-    auto gmm = ownedGmm.get();
-    std::unique_ptr<Gmm> previousGmm(allocation->getDefaultGmm());
-    allocation->setDefaultGmm(ownedGmm.release());
+    allocation->setDefaultGmm(std::make_unique<Gmm>(executionEnvironment->rootDeviceEnvironments[0]->getGmmHelper(), nullptr, MemoryConstants::pageSize, 0, GMM_RESOURCE_USAGE_OCL_BUFFER_CACHELINE_MISALIGNED, StorageInfo{}, gmmRequirements));
+    auto gmm = allocation->getDefaultGmm();
+    gmm->setCompressionEnabled(true);
 
     auto drmAllocation = static_cast<DrmAllocation *>(allocation);
     for (auto bo : drmAllocation->getBOs()) {
@@ -2146,12 +2230,12 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenSecondTileOsContextWhenMakeResid
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenUsmHostAllocationBackedByFragmentsWhenMadeResidentAndEvictedThenFragmentsStayBoundInEveryVmUntilAllocationIsFreed) {
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableUsmHostPtrFragments.set(1);
-    auto buffer = alignedMalloc(4 * MemoryConstants::pageSize, MemoryConstants::pageSize);
+    auto hostPtrBase = reinterpret_cast<void *>(0x100000);
     AllocationProperties properties(device->getRootDeviceIndex(), false, 2 * MemoryConstants::pageSize, AllocationType::bufferHostMemory, false, device->getDeviceBitfield());
     properties.flags.isUSMHostAllocation = true;
-    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, ptrOffset(buffer, 0x40));
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(properties, ptrOffset(hostPtrBase, 0x40));
     ASSERT_NE(nullptr, allocation);
-    ASSERT_EQ(3u, allocation->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(3u, allocation->getFragmentCount());
 
     EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->makeResident(device, ArrayRef<GraphicsAllocation *>(&allocation, 1), false, false));
     EXPECT_EQ(6u, mock->getMockIoctlHelper()->vmBindCalled);
@@ -2161,27 +2245,175 @@ TEST_F(DrmMemoryOperationsHandlerBindTest, givenUsmHostAllocationBackedByFragmen
 
     memoryManager->freeGraphicsMemory(allocation);
     EXPECT_EQ(6u, mock->getMockIoctlHelper()->vmUnbindCalled);
-    alignedFree(buffer);
 }
 
 TEST_F(DrmMemoryOperationsHandlerBindTest, givenUsmHostAllocationBackedByFragmentsWhenMadeResidentAsyncThenEveryFragmentWaitsForPagingFence) {
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableUsmHostPtrFragments.set(1);
-    auto buffer = alignedMalloc(4 * MemoryConstants::pageSize, MemoryConstants::pageSize);
+    auto hostPtrBase = reinterpret_cast<void *>(0x100000);
     AllocationProperties properties(device->getRootDeviceIndex(), false, 2 * MemoryConstants::pageSize, AllocationType::bufferHostMemory, false, device->getDeviceBitfield());
     properties.flags.isUSMHostAllocation = true;
-    auto allocation = static_cast<DrmAllocation *>(memoryManager->allocateGraphicsMemoryWithProperties(properties, ptrOffset(buffer, 0x40)));
+    auto allocation = static_cast<DrmAllocation *>(memoryManager->allocateGraphicsMemoryWithProperties(properties, ptrOffset(hostPtrBase, 0x40)));
     ASSERT_NE(nullptr, allocation);
-    ASSERT_EQ(3u, allocation->fragmentsStorage.fragmentCount);
+    ASSERT_EQ(3u, allocation->getFragmentCount());
 
     auto osContext = device->getDefaultEngine().osContext;
     EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->makeResidentAsync(osContext, allocation));
-    for (auto fragmentId = 0u; fragmentId < allocation->fragmentsStorage.fragmentCount; fragmentId++) {
-        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage.fragmentStorageData[fragmentId].osHandleStorage)->bo;
+    for (auto fragmentId = 0u; fragmentId < allocation->getFragmentCount(); fragmentId++) {
+        auto bo = static_cast<OsHandleLinux *>(allocation->fragmentsStorage->fragmentStorageData[fragmentId].osHandleStorage)->bo;
         EXPECT_TRUE(bo->isAsyncPagingFenceRequired());
     }
     EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->waitForAsyncResidency(osContext, allocation));
 
     memoryManager->freeGraphicsMemory(allocation);
-    alignedFree(buffer);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenDriverInternalAllocationWhenMergedWithResidencyContainerThenItIsAlwaysResidentOnlyInThatContext) {
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::commandBuffer});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_TRUE(allocation->isAlwaysResident(osContext->getContextId()));
+    for (const auto &engine : device->getAllEngines()) {
+        if (engine.osContext != osContext) {
+            EXPECT_FALSE(allocation->isAlwaysResident(engine.osContext->getContextId()));
+        }
+    }
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenInternalHostMemoryAndHostFunctionAllocationsWhenMergedWithResidencyContainerThenTheyAreAlwaysResident) {
+    auto internalHostMemory = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::internalHostMemory});
+    ASSERT_NE(nullptr, internalHostMemory);
+    auto hostFunction = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::hostFunction});
+    ASSERT_NE(nullptr, hostFunction);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{internalHostMemory, hostFunction};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_TRUE(internalHostMemory->isAlwaysResident(osContext->getContextId()));
+    EXPECT_TRUE(hostFunction->isAlwaysResident(osContext->getContextId()));
+
+    memoryManager->freeGraphicsMemory(internalHostMemory);
+    memoryManager->freeGraphicsMemory(hostFunction);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenUserAllocationWhenMergedWithResidencyContainerThenItIsNotAlwaysResident) {
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::buffer});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_FALSE(allocation->isAlwaysResident(osContext->getContextId()));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenKeepDriverAllocationsResidentDisabledWhenDriverInternalAllocationIsMergedThenItIsNotAlwaysResident) {
+    debugManager.flags.KeepDriverAllocationsResident.set(0);
+    MockDrmMemoryOperationsHandlerBind handler(*executionEnvironment->rootDeviceEnvironments[0], 0u);
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::linearStream});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, handler.mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_FALSE(allocation->isAlwaysResident(osContext->getContextId()));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenHandlerCreatedWithAubDumpWhenDriverInternalAllocationIsMergedThenItIsNotAlwaysResident) {
+    mock->callBaseIsVmBindAvailable = false;
+    mock->setBindAvailable();
+    auto handler = DrmMemoryOperationsHandler::create(*mock, 0u, true);
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::internalHeap});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, handler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_NE(0u, mock->getMockIoctlHelper()->vmBindCalled);
+    EXPECT_FALSE(allocation->isAlwaysResident(osContext->getContextId()));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenHandlerCreatedWithAubDumpAndKeepDriverAllocationsResidentEnabledWhenDriverInternalAllocationIsMergedThenItIsAlwaysResident) {
+    debugManager.flags.KeepDriverAllocationsResident.set(1);
+    mock->callBaseIsVmBindAvailable = false;
+    mock->setBindAvailable();
+    auto handler = DrmMemoryOperationsHandler::create(*mock, 0u, true);
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::internalHeap});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, handler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_NE(0u, mock->getMockIoctlHelper()->vmBindCalled);
+    EXPECT_TRUE(allocation->isAlwaysResident(osContext->getContextId()));
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenBindFailureWhenDriverInternalAllocationIsMergedThenItIsNotAlwaysResident) {
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::tagBuffer});
+    ASSERT_NE(nullptr, allocation);
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{allocation};
+    mock->getMockIoctlHelper()->vmBindResult = -1;
+
+    EXPECT_EQ(MemoryOperationsStatus::outOfMemory, operationHandler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_FALSE(allocation->isAlwaysResident(osContext->getContextId()));
+
+    mock->getMockIoctlHelper()->vmBindResult = 0;
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+HWTEST_F(DrmMemoryOperationsHandlerBindTest, givenDriverInternalAllocationMergedOnceWhenCsrMakesItResidentAgainThenItIsNotAddedToResidencyListAndNotBoundAgain) {
+    auto &csr = device->getUltCommandStreamReceiver<FamilyType>();
+    auto allocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize, AllocationType::globalFence});
+    ASSERT_NE(nullptr, allocation);
+
+    csr.makeResident(*allocation);
+    ASSERT_EQ(1u, csr.getResidencyAllocations().size());
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(&csr.getOsContext(), csr.getResidencyAllocations()));
+    csr.makeSurfacePackNonResident(csr.getResidencyAllocations(), true);
+    auto vmBindCalls = mock->getMockIoctlHelper()->vmBindCalled;
+
+    csr.makeResident(*allocation);
+
+    EXPECT_EQ(0u, csr.getResidencyAllocations().size());
+    EXPECT_TRUE(allocation->isAlwaysResident(csr.getOsContext().getContextId()));
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(&csr.getOsContext(), csr.getResidencyAllocations()));
+    EXPECT_EQ(vmBindCalls, mock->getMockIoctlHelper()->vmBindCalled);
+
+    memoryManager->freeGraphicsMemory(allocation);
+}
+
+TEST_F(DrmMemoryOperationsHandlerBindTest, givenDriverInternalViewAllocationWhenMergedWithResidencyContainerThenViewAndParentAllocationAreAlwaysResident) {
+    auto parentAllocation = memoryManager->allocateGraphicsMemoryWithProperties(MockAllocationProperties{device->getRootDeviceIndex(), MemoryConstants::pageSize64k, AllocationType::commandBuffer});
+    ASSERT_NE(nullptr, parentAllocation);
+    std::unique_ptr<GraphicsAllocation> view(parentAllocation->createView(MemoryConstants::pageSize, MemoryConstants::pageSize));
+    auto osContext = device->getDefaultEngine().osContext;
+    ResidencyContainer residency{view.get()};
+
+    EXPECT_EQ(MemoryOperationsStatus::success, operationHandler->mergeWithResidencyContainer(osContext, residency));
+
+    EXPECT_TRUE(view->isAlwaysResident(osContext->getContextId()));
+    EXPECT_TRUE(parentAllocation->isAlwaysResident(osContext->getContextId()));
+
+    view.reset();
+    memoryManager->freeGraphicsMemory(parentAllocation);
 }

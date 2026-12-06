@@ -9,7 +9,9 @@
 
 #include "shared/source/command_stream/preemption_mode.h"
 #include "shared/source/gen12lp/hw_cmds_adls.h"
+#include "shared/source/helpers/cache_policy_gen12lp.inl"
 #include "shared/source/helpers/constants.h"
+#include "shared/source/helpers/enable_product.inl"
 #include "shared/source/release_helpers/caps/caps_setup.h"
 
 #include "aubstream/engine_node.h"
@@ -75,7 +77,6 @@ void ADLS::setupFeatureAndWorkaroundTable(HardwareInfo *hwInfo) {
 
     featureTable->flags.ftrL3IACoherency = true;
     featureTable->flags.ftrPPGTT = true;
-    featureTable->flags.ftrSVM = true;
     featureTable->flags.ftrIA32eGfxPTEs = true;
     featureTable->flags.ftrStandardMipTailFormat = true;
 
@@ -143,4 +144,7 @@ void ADLS::setupHardwareInfoImpl(HardwareInfo *hwInfo, bool setupFeatureTableAnd
 };
 
 void (*ADLS::setupHardwareInfo)(HardwareInfo *, bool) = ADLS::setupHardwareInfoImpl;
+
+template struct L1CachePolicyHelper<IGFX_ALDERLAKE_S>;
+template EnableGfxProductHw<IGFX_ALDERLAKE_S>::EnableGfxProductHw();
 } // namespace NEO

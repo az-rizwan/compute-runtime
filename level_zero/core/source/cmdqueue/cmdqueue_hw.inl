@@ -47,6 +47,7 @@
 #include "level_zero/core/source/device/device.h"
 #include "level_zero/core/source/driver/driver_handle.h"
 #include "level_zero/core/source/driver/kernel_dispatch_stats_reporter.h"
+#include "level_zero/core/source/event/event.h"
 #include "level_zero/core/source/fence/fence.h"
 #include "level_zero/core/source/gfx_core_helpers/l0_gfx_core_helper.h"
 #include "level_zero/core/source/helpers/error_code_helper_l0.h"
@@ -766,18 +767,21 @@ ze_result_t CommandQueueHw<gfxCoreFamily>::setupCmdListsAndContextParams(
         }
     }
 
-    this->ensurePatchPreambleCounterForCopyOffload(ctx, phCommandLists, numCommandLists);
+    this->ensurePatchPreambleCounterForSubCmdLists(ctx, phCommandLists, numCommandLists);
 
     this->getCsr()->getResidencyAllocations().reserve(ctx.spaceForResidency);
 
     for (auto i = 0u; i < numCommandLists; ++i) {
         auto commandList = CommandList::fromHandle(phCommandLists[i]);
         makeResidentAndMigrate(ctx.isMigrationRequested, commandList->getCmdContainer().getResidencyContainer());
-        commandList->dispatchRecordedBcsSplit();
-
-        auto copyOffloadDispatchResult = this->dispatchCopyOffloadCmdList(commandList, ctx);
-        if (copyOffloadDispatchResult != ZE_RESULT_SUCCESS) {
-            return copyOffloadDispatchResult;
+        auto subCmdListsDispatchResult = this->dispatchRecordedBcsSplit(commandList, ctx);
+        if (subCmdListsDispatchResult == ZE_RESULT_SUCCESS) {
+            subCmdListsDispatchResult = this->dispatchCopyOffloadCmdList(commandList, ctx);
+        }
+        if (subCmdListsDispatchResult != ZE_RESULT_SUCCESS) {
+            this->csr->makeSurfacePackNonResident(this->csr->getResidencyAllocations(), true);
+            this->heapContainer.clear();
+            return subCmdListsDispatchResult;
         }
     }
 
@@ -948,7 +952,9 @@ inline size_t CommandQueueHw<gfxCoreFamily>::estimateCommandListPatchPreambleReq
         encodeSize += commandList->getFrontEndPatchSize();
         encodeSize += commandList->getHostFunctionsPatchSize();
         encodeSize += commandList->getAsyncPatchlistPatchSize();
-        encodeSize += commandList->getActiveScratchPatchElemsPatchSize();
+        if (commandList->getActiveScratchPatchElemsPatchSize() > 0 && isScratchPatchRequired(*commandList, ctx)) {
+            encodeSize += commandList->getActiveScratchPatchElemsPatchSize();
+        }
         encodeSize += commandList->getTotalNoopSpacePatchSize();
 
         ctx.bufferSpaceForPatchPreamble += encodeSize;
@@ -1175,21 +1181,28 @@ void CommandQueueHw<gfxCoreFamily>::dispatchPatchPreambleInOrderNoop(CommandList
         UNRECOVERABLE_IF(deviceNodeGpuAddress == 0u);
         NEO::EncodeDataMemory<GfxFamily>::programNoop(ctx.currentPatchPreambleBuffer, deviceNodeGpuAddress, commandList->getInOrderExecDeviceRequiredSize());
 
-        auto hostNodeGpuAddress = commandList->getInOrderExecHostGpuAddress();
-        if (hostNodeGpuAddress != 0) {
-            NEO::EncodeDataMemory<GfxFamily>::programNoop(ctx.currentPatchPreambleBuffer, hostNodeGpuAddress, commandList->getInOrderExecHostRequiredSize());
+        for (uint32_t hostCounterSlot = 0; hostCounterSlot < NEO::InOrderExecInfo::maxHostCounterSlots; hostCounterSlot++) {
+            auto hostNodeGpuAddress = commandList->getInOrderExecHostGpuAddress(hostCounterSlot);
+            if (hostNodeGpuAddress != 0) {
+                NEO::EncodeDataMemory<GfxFamily>::programNoop(ctx.currentPatchPreambleBuffer, hostNodeGpuAddress, commandList->getInOrderExecHostSlotRequiredSize());
+            }
+        }
+
+        for (auto bcsSplitEventPackage : commandList->getEventsForRecordedBcsSplit()) {
+            NEO::EncodeDataMemory<GfxFamily>::programNoop(ctx.currentPatchPreambleBuffer, bcsSplitEventPackage->subcopyEvents[0]->getInOrderExecEventHelper().getBaseDeviceAddress(), sizeof(uint64_t));
         }
     }
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandQueueHw<gfxCoreFamily>::ensurePatchPreambleCounterForCopyOffload(CommandListExecutionContext &ctx, ze_command_list_handle_t *phCommandLists, uint32_t numCommandLists) {
+void CommandQueueHw<gfxCoreFamily>::ensurePatchPreambleCounterForSubCmdLists(CommandListExecutionContext &ctx, ze_command_list_handle_t *phCommandLists, uint32_t numCommandLists) {
     if (!ctx.patchPreambleEnabled || ctx.patchPreambleRequiredCounter > 0) {
         return;
     }
     for (auto i = 0u; i < numCommandLists; i++) {
-        if (CommandList::fromHandle(phCommandLists[i])->getCopyOffloadSubCmdList() != nullptr) {
-            // In-order counters are reset in patch preamble, so copy offload stream has to wait for patch preamble counter signaled after the reset.
+        auto commandList = CommandList::fromHandle(phCommandLists[i]);
+        if (commandList->isCopyOffloadStreamUsed() || !commandList->getSubCmdListsForRecordedBcsSplit().empty()) {
+            // In-order counters are reset in patch preamble, so sub cmd lists submitted to other engines have to wait for patch preamble counter signaled after the reset.
             // Counter is not required by upper layers, so queue acquires it on its own.
             uint64_t *hostAddress = nullptr;
             uint64_t hostGpuAddress = 0;
@@ -1245,10 +1258,10 @@ size_t CommandQueueHw<gfxCoreFamily>::estimatePatchPreambleBarrierSize(const Cou
 
 template <GFXCORE_FAMILY gfxCoreFamily>
 void CommandQueueHw<gfxCoreFamily>::dispatchPatchPreambleBarrierSignalAndWait(const PatchPreambleBarrier &barrier, uint64_t waitValue, NEO::LinearStream &commandStream) {
-    using ATOMIC_OPCODES = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODES;
+    using ATOMIC_OPCODE = typename GfxFamily::MI_ATOMIC::ATOMIC_OPCODE;
     using DATA_SIZE = typename GfxFamily::MI_ATOMIC::DATA_SIZE;
 
-    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(commandStream, barrier.counterGpuAddress, ATOMIC_OPCODES::ATOMIC_8B_INCREMENT,
+    NEO::EncodeAtomic<GfxFamily>::programMiAtomic(commandStream, barrier.counterGpuAddress, ATOMIC_OPCODE::ATOMIC_OPCODE_ATOMIC_INC8B,
                                                   DATA_SIZE::DATA_SIZE_QWORD, 0, 0, 0, 0);
     dispatchSingleSynchronizationCommand(commandStream, barrier.counterGpuAddress, waitValue, 1, 0, barrier.counterAllocation);
 }
@@ -1300,6 +1313,8 @@ ze_result_t CommandQueueHw<gfxCoreFamily>::handleScratchSpaceAndUpdateGSBAStateD
         ctx.pipelineCmdsDispatch |= ctx.gsbaStateDirty;
     }
     ctx.scratchGsba = ctx.scratchSpaceController->calculateNewGSH();
+    ctx.scratchPatchAddress = ctx.scratchSpaceController->getScratchPatchAddress();
+    ctx.scratch0SizeAllocated = this->csr->getPerThreadScratchSizeSlot0Allocated();
     return ZE_RESULT_SUCCESS;
 }
 
@@ -2249,9 +2264,9 @@ size_t CommandQueueHw<gfxCoreFamily>::estimateStateBaseAddressDebugTracking() {
 }
 
 template <GFXCORE_FAMILY gfxCoreFamily>
-void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, CommandListExecutionContext &ctx) {
-    bool patchNewScratchController = false;
-    uint64_t scratchAddress = ctx.scratchSpaceController->getScratchPatchAddress();
+void CommandQueueHw<gfxCoreFamily>::getScratchPatchParams(CommandList &commandList, CommandListExecutionContext &ctx, uint64_t &scratchAddress, bool &patchNewScratchController) {
+    patchNewScratchController = false;
+    scratchAddress = ctx.scratchPatchAddress;
 
     if (this->heaplessModeEnabled) {
         if (this->cmdListHeapAddressModel == NEO::HeapAddressModel::globalStateless) {
@@ -2262,8 +2277,24 @@ void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, Comm
             patchNewScratchController = true;
         }
     }
+}
 
-    patchCommands(commandList, scratchAddress, patchNewScratchController, ctx.patchPreambleEnabled, &ctx.currentPatchPreambleBuffer);
+template <GFXCORE_FAMILY gfxCoreFamily>
+bool CommandQueueHw<gfxCoreFamily>::isScratchPatchRequired(CommandList &commandList, CommandListExecutionContext &ctx) {
+    uint64_t scratchAddress = 0;
+    bool patchNewScratchController = false;
+    getScratchPatchParams(commandList, ctx, scratchAddress, patchNewScratchController);
+    return patchNewScratchController || (commandList.getPatchedScratchAddress() != scratchAddress);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, CommandListExecutionContext &ctx) {
+    bool patchNewScratchController = false;
+    uint64_t scratchAddress = 0;
+    getScratchPatchParams(commandList, ctx, scratchAddress, patchNewScratchController);
+
+    patchCommands(commandList, scratchAddress, ctx.scratch0SizeAllocated, patchNewScratchController, ctx.patchPreambleEnabled, &ctx.currentPatchPreambleBuffer);
+    commandList.setPatchedScratchAddress(scratchAddress);
 
     if (patchNewScratchController) {
         commandList.setCommandListUsedScratchController(ctx.scratchSpaceController);
@@ -2315,6 +2346,15 @@ void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, uint
                                                   bool patchNewScratchController,
                                                   bool patchPreambleEnabled,
                                                   void **patchPreambleBuffer) {
+    patchCommands(commandList, scratchAddress, csr->getPerThreadScratchSizeSlot0Allocated(), patchNewScratchController, patchPreambleEnabled, patchPreambleBuffer);
+}
+
+template <GFXCORE_FAMILY gfxCoreFamily>
+void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, uint64_t scratchAddress,
+                                                  uint32_t scratch0SizeAllocated,
+                                                  bool patchNewScratchController,
+                                                  bool patchPreambleEnabled,
+                                                  void **patchPreambleBuffer) {
     uint32_t hostFunctionsCounter = 0;
 
     auto commandsToPatch = commandList.getCommandsToPatch();
@@ -2323,6 +2363,7 @@ void CommandQueueHw<gfxCoreFamily>::patchCommands(CommandList &commandList, uint
         std::visit(CommandsToPatchVisitor{*this,
                                           hostFunctionsCounter,
                                           scratchAddress,
+                                          scratch0SizeAllocated,
                                           patchPreambleBuffer,
                                           patchNewScratchController,
                                           patchPreambleEnabled},

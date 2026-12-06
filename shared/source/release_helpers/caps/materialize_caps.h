@@ -43,6 +43,8 @@ namespace NEO {
     NEO_COPY_CAP_FUNC(adjustWalkOrderAvailable)                                  \
     NEO_COPY_CAP_FUNC(auxSurfaceModeOverrideRequired)                            \
     NEO_COPY_CAP_FUNC(availableSemaphore64)                                      \
+    NEO_COPY_CAP_FUNC(bcsSplitAggregatedModeEnabled)                             \
+    NEO_COPY_CAP_FUNC(bcsVirtualEngineForAllCopyEnginesSupported)                \
     NEO_COPY_CAP_FUNC(bFloat16ConversionSupported)                               \
     NEO_COPY_CAP_FUNC(bindlessAddressingDisabled)                                \
     NEO_COPY_CAP_FUNC(blitImageAllowedForDepthFormat)                            \
@@ -55,15 +57,16 @@ namespace NEO {
     NEO_COPY_CAP_FUNC(directSubmissionLightSupported)                            \
     NEO_COPY_CAP_FUNC(dotProductAccumulateSystolicSupported)                     \
     NEO_COPY_CAP_FUNC(dummyBlitWaRequired)                                       \
-    NEO_COPY_CAP_FUNC(exposingSubdevicesAllowed)                                 \
     NEO_COPY_CAP_FUNC(forceEmuInt32DivRemSPRequired)                             \
     NEO_COPY_CAP_FUNC(ftrXe2Compression)                                         \
     NEO_COPY_CAP_FUNC(globalBindlessAllocatorEnabled)                            \
+    NEO_COPY_CAP_FUNC(goSyncWithWalkerPostSyncRequired)                          \
     NEO_COPY_CAP_FUNC(grfLimitedPreferredSlmSizeEnabled)                         \
     NEO_COPY_CAP_FUNC(hvAlign4Required)                                          \
     NEO_COPY_CAP_FUNC(initBuiltinAsyncSupported)                                 \
     NEO_COPY_CAP_FUNC(initDeviceWithFirstSubmissionRequired)                     \
     NEO_COPY_CAP_FUNC(latePreemptionStartSupported)                              \
+    NEO_COPY_CAP_FUNC(leoSupported)                                              \
     NEO_COPY_CAP_FUNC(localOnlyAllowed)                                          \
     NEO_COPY_CAP_FUNC(memSetExtendedPayloadSupported)                            \
     NEO_COPY_CAP_FUNC(misalignedUserPtr2WayCoherent)                             \
@@ -85,7 +88,6 @@ namespace NEO {
     NEO_COPY_CAP_FUNC(reducedSurfaceStateSupported)                              \
     NEO_COPY_CAP_FUNC(scratchSpaceBasePointerInGrf)                              \
     NEO_COPY_CAP_FUNC(sharedUsmAllocationReuseSupported)                         \
-    NEO_COPY_CAP_FUNC(sharingWith3dOrMediaAllowed)                               \
     NEO_COPY_CAP_FUNC(singleDispatchRequiredForMultiCCS)                         \
     NEO_COPY_CAP_FUNC(splitMatrixMultiplyAccumulateSupported)                    \
     NEO_COPY_CAP_FUNC(storageInfoAdjustmentRequired)                             \

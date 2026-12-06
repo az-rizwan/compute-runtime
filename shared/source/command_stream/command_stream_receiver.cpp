@@ -28,6 +28,7 @@
 #include "shared/source/helpers/flat_batch_buffer_helper.h"
 #include "shared/source/helpers/flush_stamp.h"
 #include "shared/source/helpers/gfx_core_helper.h"
+#include "shared/source/helpers/mt_helpers.h"
 #include "shared/source/helpers/pause_on_gpu_properties.h"
 #include "shared/source/helpers/ray_tracing_helper.h"
 #include "shared/source/host_function/host_function_allocator.h"
@@ -358,9 +359,8 @@ void CommandStreamReceiver::ensureCommandBufferAllocation(LinearStream &commandS
     GraphicsAllocation *allocation = nullptr;
 
     if (this->device && CommandBufferPoolAllocator::isEnabled(getProductHelper())) {
-        auto ctx = createDeferredFreeContext();
         auto &poolAllocator = this->device->getCommandBufferPoolAllocator();
-        allocation = poolAllocator.allocate(allocationSize, &ctx);
+        allocation = poolAllocator.allocate(allocationSize);
     }
 
     if (allocation == nullptr) {
@@ -1011,11 +1011,9 @@ void CommandStreamReceiver::allocateHeapMemory(IndirectHeap::Type heapType,
     if (device) {
         auto &productHelper = device->getProductHelper();
         if (allocationType == AllocationType::linearStream && LinearStreamPoolAllocator::isEnabled(productHelper)) {
-            auto ctx = createDeferredFreeContext();
-            heapMemory = device->getLinearStreamPoolAllocator().allocate(allocationSize, &ctx);
+            heapMemory = device->getLinearStreamPoolAllocator().allocate(allocationSize);
         } else if (allocationType == AllocationType::internalHeap && InternalHeapPoolAllocator::isEnabled(productHelper)) {
-            auto ctx = createDeferredFreeContext();
-            heapMemory = device->getInternalHeapPoolAllocator().allocate(allocationSize, &ctx);
+            heapMemory = device->getInternalHeapPoolAllocator().allocate(allocationSize);
         }
     }
     if (!heapMemory) {
@@ -1066,11 +1064,11 @@ void CommandStreamReceiver::releaseHeapAllocation(GraphicsAllocation *heapMemory
     if (device) {
         auto *parent = heapMemory->getParentAllocation();
         if (parent && device->getLinearStreamPoolAllocator().isPoolBuffer(parent)) {
-            device->getLinearStreamPoolAllocator().free(heapMemory, peekTaskCount(), osContext->getContextId());
+            device->getLinearStreamPoolAllocator().free(heapMemory, {{this, peekTaskCount()}});
             return;
         }
         if (parent && device->getInternalHeapPoolAllocator().isPoolBuffer(parent)) {
-            device->getInternalHeapPoolAllocator().free(heapMemory, peekTaskCount(), osContext->getContextId());
+            device->getInternalHeapPoolAllocator().free(heapMemory, {{this, peekTaskCount()}});
             return;
         }
     }
@@ -1084,7 +1082,7 @@ void CommandStreamReceiver::releaseCommandBufferAllocation(GraphicsAllocation *c
             auto &poolAllocator = device->getCommandBufferPoolAllocator();
             auto parent = commandBufferMemory->getParentAllocation();
             if (parent && poolAllocator.isPoolBuffer(parent)) {
-                poolAllocator.free(commandBufferMemory, peekTaskCount(), osContext->getContextId());
+                poolAllocator.free(commandBufferMemory, {{this, peekTaskCount()}});
                 return;
             }
         }
@@ -1531,6 +1529,10 @@ bool CommandStreamReceiver::isTagReached(volatile TagAddressType *pollAddress, T
     return true;
 }
 
+void CommandStreamReceiver::updateHostObservedCompletedTaskCount(TaskCountType completedTaskCount) {
+    MultiThreadHelpers::interlockedMax(this->hostObservedCompletedTaskCount, completedTaskCount);
+}
+
 bool CommandStreamReceiver::testTaskCountReady(volatile TagAddressType *pollAddress, TaskCountType taskCountToWait, bool blockOnMiss) {
     if (!isTagReached(pollAddress, taskCountToWait, blockOnMiss)) {
         return false;
@@ -1700,19 +1702,35 @@ bool CommandStreamReceiver::isRayTracingStateProgramingNeeded(Device &device) co
 }
 
 void CommandStreamReceiver::registerClient(void *client) {
+    registerClientImpl(client, nullptr);
+}
+
+void CommandStreamReceiver::registerClient(void *client, std::atomic<bool> &clientRegistered) {
+    registerClientImpl(client, &clientRegistered);
+}
+
+void CommandStreamReceiver::registerClientImpl(void *client, std::atomic<bool> *clientRegistered) {
     std::unique_lock<MutexType> lock(registeredClientsMutex);
-    auto element = std::find(registeredClients.begin(), registeredClients.end(), client);
+    auto element = std::find_if(registeredClients.begin(), registeredClients.end(), [client](const RegisteredClient &entry) { return entry.client == client; });
     if (element == registeredClients.end()) {
-        registeredClients.push_back(client);
+        registeredClients.push_back({client, clientRegistered});
         numClients++;
+    } else if (clientRegistered) {
+        element->clientRegistered = clientRegistered;
+    }
+    if (clientRegistered) {
+        clientRegistered->store(true);
     }
 }
 
 void CommandStreamReceiver::unregisterClient(void *client) {
     std::unique_lock<MutexType> lock(registeredClientsMutex);
 
-    auto element = std::find(registeredClients.begin(), registeredClients.end(), client);
+    auto element = std::find_if(registeredClients.begin(), registeredClients.end(), [client](const RegisteredClient &entry) { return entry.client == client; });
     if (element != registeredClients.end()) {
+        if (element->clientRegistered) {
+            element->clientRegistered->store(false);
+        }
         registeredClients.erase(element);
         numClients--;
     }
@@ -1724,15 +1742,5 @@ void CommandStreamReceiver::ensurePrimaryCsrInitialized(Device &device) {
 }
 
 void CommandStreamReceiver::addToEvictionContainer(GraphicsAllocation &gfxAllocation) {}
-
-DeferredFreeContext CommandStreamReceiver::createDeferredFreeContext() const {
-    DeferredFreeContext ctx{};
-    ctx.tagAddress = getTagAddress();
-    ctx.ucTagAddress = getUcTagAddress();
-    ctx.contextId = getOsContext().getContextId();
-    ctx.partitionCount = getActivePartitions();
-    ctx.tagOffset = getImmWritePostSyncWriteOffset();
-    return ctx;
-}
 
 } // namespace NEO

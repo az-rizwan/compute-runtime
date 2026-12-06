@@ -571,8 +571,7 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenAlignmentThenHostUnifiedMemoryAllocatio
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenExternalHostPointerWhenCreatingHostUnifiedMemoryAllocationThenRequestedSizeIsNotAlignedUpAndAlignmentIsNotSet) {
     constexpr size_t requestedSize = MemoryConstants::pageSize + 1;
-    auto externalHostPointer = alignedMalloc(requestedSize, MemoryConstants::pageSize);
-    ASSERT_NE(nullptr, externalHostPointer);
+    auto externalHostPointer = reinterpret_cast<void *>(0x100000);
 
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, MemoryConstants::pageSize64k, rootDeviceIndices, deviceBitfields);
     unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(externalHostPointer);
@@ -584,13 +583,32 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenExternalHostPointerWhenCreatingHostUnif
     EXPECT_EQ(requestedSize, memoryManager->lastAllocationProperties->size);
 
     svmManager->freeSVMAlloc(ptr);
-    alignedFree(externalHostPointer);
+}
+
+TEST_F(SVMLocalMemoryAllocatorTest, givenReadOnlyFlagWhenCreatingHostUnifiedMemoryAllocationThenReadOnlyIsPassedToAllocationProperties) {
+    auto externalHostPointer = reinterpret_cast<void *>(0x100000);
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    unifiedMemoryProperties.allocationFlags.flags.readOnly = 1u;
+
+    for (auto hostPointer : {externalHostPointer, static_cast<void *>(nullptr)}) {
+        unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(hostPointer);
+        uint32_t validatedCount = 0u;
+        memoryManager->validateAllocateProperties = [&](const AllocationProperties &properties) {
+            EXPECT_EQ(1u, properties.flags.readOnly);
+            validatedCount++;
+        };
+
+        auto ptr = svmManager->createHostUnifiedMemoryAllocation(MemoryConstants::pageSize, unifiedMemoryProperties);
+        memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+        ASSERT_NE(nullptr, ptr);
+        EXPECT_EQ(1u, validatedCount);
+        svmManager->freeSVMAlloc(ptr);
+    }
 }
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenDefaultSettingsAndExternalHostPointerWhenCreatingUnifiedMemoryAllocationThenRequestedSizeIsAlignedUpToPage) {
     constexpr size_t requestedSize = MemoryConstants::pageSize + 1;
-    auto externalHostPointer = alignedMalloc(2 * MemoryConstants::pageSize, MemoryConstants::pageSize);
-    ASSERT_NE(nullptr, externalHostPointer);
+    auto externalHostPointer = reinterpret_cast<void *>(0x100000);
 
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, MemoryConstants::pageSize64k, rootDeviceIndices, deviceBitfields);
     unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(externalHostPointer);
@@ -602,15 +620,13 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenDefaultSettingsAndExternalHostPointerWh
     EXPECT_EQ(2 * MemoryConstants::pageSize, memoryManager->lastAllocationProperties->size);
 
     svmManager->freeSVMAlloc(ptr);
-    alignedFree(externalHostPointer);
 }
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenUsmHostPtrFragmentsEnabledAndExternalHostPointerWhenCreatingUnifiedMemoryAllocationThenRequestedSizeIsNotAlignedUp) {
     DebugManagerStateRestore restorer;
     debugManager.flags.EnableUsmHostPtrFragments.set(1);
     constexpr size_t requestedSize = MemoryConstants::pageSize + 1;
-    auto externalHostPointer = alignedMalloc(requestedSize, MemoryConstants::pageSize);
-    ASSERT_NE(nullptr, externalHostPointer);
+    auto externalHostPointer = reinterpret_cast<void *>(0x100000);
 
     UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, MemoryConstants::pageSize64k, rootDeviceIndices, deviceBitfields);
     unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(externalHostPointer);
@@ -622,7 +638,6 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenUsmHostPtrFragmentsEnabledAndExternalHo
     EXPECT_EQ(requestedSize, memoryManager->lastAllocationProperties->size);
 
     svmManager->freeSVMAlloc(ptr);
-    alignedFree(externalHostPointer);
 }
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenShareableHostUnifiedMemoryPropertiesWhenCreatingAllocationThenShareableAndIpcSupportedFlagsArePassedToAllocationProperties) {
@@ -661,6 +676,32 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenNonShareableHostUnifiedMemoryProperties
 
     memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
     svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SVMLocalMemoryAllocatorTest, givenMakeDeviceBufferLockableWhenCreatingDeviceUnifiedMemoryAllocationThenItIsPassedToAllocationProperties) {
+    std::unique_ptr<UltDeviceFactory> deviceFactory(new UltDeviceFactory(1, 2));
+    auto device = deviceFactory->rootDevices[0];
+    auto memoryManager = static_cast<MockMemoryManager *>(device->getMemoryManager());
+    auto svmManager = std::make_unique<MockSVMAllocsManager>(memoryManager);
+
+    for (const bool makeDeviceBufferLockable : {false, true}) {
+        UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+        unifiedMemoryProperties.device = device;
+        unifiedMemoryProperties.makeDeviceBufferLockable = makeDeviceBufferLockable;
+
+        uint32_t validatedCount = 0u;
+        memoryManager->validateAllocateProperties = [&validatedCount, makeDeviceBufferLockable](const AllocationProperties &properties) {
+            EXPECT_EQ(makeDeviceBufferLockable, properties.makeDeviceBufferLockable);
+            validatedCount++;
+        };
+
+        auto ptr = svmManager->createUnifiedMemoryAllocation(MemoryConstants::pageSize, unifiedMemoryProperties);
+        ASSERT_NE(nullptr, ptr);
+        EXPECT_EQ(1u, validatedCount);
+
+        memoryManager->validateAllocateProperties = [](const AllocationProperties &) -> void {};
+        svmManager->freeSVMAlloc(ptr);
+    }
 }
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenUncachedHostAllocationThenSetAllocationAsUncached) {
@@ -973,7 +1014,79 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenLocalMemoryEnabledAndCompressionEnabled
     svmManager->freeSVMAlloc(ptr);
 }
 
-struct SVMLocalMemoryAllocatorPeerAccessCompressionTest : public SVMLocalMemoryAllocatorTest {
+struct SVMLocalMemoryAllocatorUsmCompressionDisabledTest : public SVMLocalMemoryAllocatorTest {
+    void SetUp() override {
+        debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+        debugManager.flags.EnableUsmCompression.set(0);
+        SVMLocalMemoryAllocatorTest::SetUp();
+        deviceFactory = std::make_unique<UltDeviceFactory>(1, 2);
+        device = deviceFactory->rootDevices[0];
+        if (!device->getGfxCoreHelper().usmCompressionSupported(device->getHardwareInfo())) {
+            GTEST_SKIP();
+        }
+    }
+
+    DebugManagerStateRestore restore;
+    std::unique_ptr<UltDeviceFactory> deviceFactory;
+    MockDevice *device = nullptr;
+};
+
+TEST_F(SVMLocalMemoryAllocatorUsmCompressionDisabledTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingDeviceUsmThenAllocationIsNotCompressed) {
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    unifiedMemoryProperties.device = device;
+    auto ptr = svmManager->createUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, ptr);
+
+    EXPECT_FALSE(svmManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->isCompressionEnabled());
+
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SVMLocalMemoryAllocatorUsmCompressionDisabledTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingDeviceUsmWithCompressedHintThenAllocationIsNotCompressed) {
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    unifiedMemoryProperties.device = device;
+    unifiedMemoryProperties.allocationFlags.flags.compressedHint = 1u;
+    auto ptr = svmManager->createUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties);
+    ASSERT_NE(nullptr, ptr);
+
+    EXPECT_FALSE(svmManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->isCompressionEnabled());
+
+    svmManager->freeSVMAlloc(ptr);
+}
+
+TEST_F(SVMLocalMemoryAllocatorUsmCompressionDisabledTest, givenUsmCompressionDisabledByDebugFlagWhenAllocatingSharedUsmThenDeviceSideIsNotCompressed) {
+    void *cmdQ = reinterpret_cast<void *>(0x12345);
+    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::sharedUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+    unifiedMemoryProperties.device = device;
+    auto ptr = svmManager->createSharedUnifiedMemoryAllocation(4096, unifiedMemoryProperties, &cmdQ);
+    ASSERT_NE(nullptr, ptr);
+
+    EXPECT_FALSE(svmManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->isCompressionEnabled());
+
+    svmManager->freeSVMAlloc(ptr);
+}
+
+struct SVMLocalMemoryAllocatorCompressionTest : public SVMLocalMemoryAllocatorTest {
+    bool isDeviceUsmCompressed(UnifiedMemoryProperties &unifiedMemoryProperties) {
+        auto ptr = svmManager->createUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties);
+        EXPECT_NE(nullptr, ptr);
+        const bool compressed = svmManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->isCompressionEnabled();
+        svmManager->freeSVMAlloc(ptr);
+        return compressed;
+    }
+
+    bool isDeviceUsmCompressed() {
+        UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
+        unifiedMemoryProperties.device = device;
+        return isDeviceUsmCompressed(unifiedMemoryProperties);
+    }
+
+    DebugManagerStateRestore restore;
+    std::unique_ptr<UltDeviceFactory> deviceFactory;
+    MockDevice *device = nullptr;
+};
+
+struct SVMLocalMemoryAllocatorPeerAccessCompressionTest : public SVMLocalMemoryAllocatorCompressionTest {
     void SetUp() override {
         debugManager.flags.RenderCompressedBuffersEnabled.set(1);
         SVMLocalMemoryAllocatorTest::SetUp();
@@ -984,26 +1097,12 @@ struct SVMLocalMemoryAllocatorPeerAccessCompressionTest : public SVMLocalMemoryA
         }
         device->hasPeerAccess = true;
     }
-
-    bool isDeviceUsmCompressed(UnifiedMemoryProperties &unifiedMemoryProperties) {
-        auto ptr = svmManager->createUnifiedMemoryAllocation(MemoryConstants::pageSize64k, unifiedMemoryProperties);
-        EXPECT_NE(nullptr, ptr);
-        const bool compressed = svmManager->getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->isCompressionEnabled();
-        svmManager->freeSVMAlloc(ptr);
-        return compressed;
-    }
-
-    DebugManagerStateRestore restore;
-    std::unique_ptr<UltDeviceFactory> deviceFactory;
-    MockDevice *device = nullptr;
 };
 
 TEST_F(SVMLocalMemoryAllocatorPeerAccessCompressionTest, givenPeerAccessAndResourceDecompressionDisabledWhenAllocatingDeviceUsmWithoutHintThenAllocationIsNotCompressed) {
     device->getExecutionEnvironment()->setResourceDecompressionEnabled(false);
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    unifiedMemoryProperties.device = device;
 
-    EXPECT_FALSE(isDeviceUsmCompressed(unifiedMemoryProperties));
+    EXPECT_FALSE(isDeviceUsmCompressed());
 }
 
 TEST_F(SVMLocalMemoryAllocatorPeerAccessCompressionTest, givenPeerAccessAndResourceDecompressionDisabledWhenAllocatingDeviceUsmWithCompressedHintThenAllocationIsCompressed) {
@@ -1017,10 +1116,57 @@ TEST_F(SVMLocalMemoryAllocatorPeerAccessCompressionTest, givenPeerAccessAndResou
 
 TEST_F(SVMLocalMemoryAllocatorPeerAccessCompressionTest, givenPeerAccessAndResourceDecompressionEnabledWhenAllocatingDeviceUsmWithoutHintThenAllocationIsCompressed) {
     device->getExecutionEnvironment()->setResourceDecompressionEnabled(true);
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::deviceUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    unifiedMemoryProperties.device = device;
 
-    EXPECT_TRUE(isDeviceUsmCompressed(unifiedMemoryProperties));
+    EXPECT_TRUE(isDeviceUsmCompressed());
+}
+
+TEST_F(SVMLocalMemoryAllocatorPeerAccessCompressionTest, givenNoPeerAccessAndNoHiddenRootDevicesAndResourceDecompressionDisabledWhenAllocatingDeviceUsmWithoutHintThenAllocationIsCompressed) {
+    device->hasPeerAccess = false;
+    device->getExecutionEnvironment()->setResourceDecompressionEnabled(false);
+    ASSERT_FALSE(device->getExecutionEnvironment()->areRootDevicesHiddenByAffinityMask());
+
+    EXPECT_TRUE(isDeviceUsmCompressed());
+}
+
+struct SVMLocalMemoryAllocatorHiddenRootDeviceCompressionTest : public SVMLocalMemoryAllocatorCompressionTest {
+    void SetUp() override {
+        debugManager.flags.RenderCompressedBuffersEnabled.set(1);
+        debugManager.flags.ZE_AFFINITY_MASK.set("0");
+        SVMLocalMemoryAllocatorTest::SetUp();
+        deviceFactory = std::make_unique<UltDeviceFactory>(2, 2);
+        ASSERT_EQ(1u, deviceFactory->rootDevices.size());
+        device = deviceFactory->rootDevices[0];
+        if (!device->getGfxCoreHelper().usmCompressionSupported(device->getHardwareInfo())) {
+            GTEST_SKIP();
+        }
+        ASSERT_TRUE(device->getExecutionEnvironment()->areRootDevicesHiddenByAffinityMask());
+        device->hasPeerAccess = false;
+    }
+};
+
+TEST_F(SVMLocalMemoryAllocatorHiddenRootDeviceCompressionTest, givenRootDevicesHiddenByAffinityMaskAndNoVisiblePeerAndResourceDecompressionDisabledWhenAllocatingDeviceUsmWithoutHintThenAllocationIsNotCompressed) {
+    device->getExecutionEnvironment()->setResourceDecompressionEnabled(false);
+
+    EXPECT_FALSE(isDeviceUsmCompressed());
+}
+
+TEST_F(SVMLocalMemoryAllocatorHiddenRootDeviceCompressionTest, givenRootDevicesHiddenByAffinityMaskAndResourceDecompressionEnabledWhenAllocatingDeviceUsmWithoutHintThenAllocationIsCompressed) {
+    device->getExecutionEnvironment()->setResourceDecompressionEnabled(true);
+
+    EXPECT_TRUE(isDeviceUsmCompressed());
+}
+
+TEST_F(SVMLocalMemoryAllocatorHiddenRootDeviceCompressionTest, givenRootDevicesHiddenByAffinityMaskAndPeerAccessNotQueriedWhenAllocatingDeviceUsmWithoutHintThenAllocationIsCompressed) {
+    device->hasPeerAccess = std::nullopt;
+    device->getExecutionEnvironment()->setResourceDecompressionEnabled(false);
+
+    EXPECT_TRUE(isDeviceUsmCompressed());
+}
+
+TEST_F(SVMLocalMemoryAllocatorHiddenRootDeviceCompressionTest, givenRootDevicesHiddenByAffinityMaskAndResourceDecompressionSupportNotQueriedWhenAllocatingDeviceUsmWithoutHintThenAllocationIsCompressed) {
+    ASSERT_FALSE(device->getExecutionEnvironment()->isResourceDecompressionSupportQueried());
+
+    EXPECT_TRUE(isDeviceUsmCompressed());
 }
 
 TEST_F(SVMLocalMemoryAllocatorTest, givenReadOnlyFlagSetInAllocationPropertiesWhenCreatingUnifiedMemoryAllocationThenAllocationIsNotWritable) {
@@ -1094,38 +1240,6 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenFabricAccessibleIpcHandleRequestedWhenR
     svmManager->cleanupUSMAllocCaches();
 }
 
-TEST_F(SVMLocalMemoryAllocatorTest, givenFabricAccessibleIpcHandleRequestedWhenCachedHostAllocationNotInSvmAllocsThenPropertyIsNotSet) {
-    DebugManagerStateRestore restore;
-    debugManager.flags.ExperimentalEnableHostAllocationCache.set(1);
-
-    std::unique_ptr<UltDeviceFactory> deviceFactory(new UltDeviceFactory(1, 2));
-    auto device = deviceFactory->rootDevices[0];
-    auto svmManager = std::make_unique<MockSVMAllocsManager>(device->getMemoryManager());
-    device->usmReuseInfo.init(1 * MemoryConstants::gigaByte, UsmReuseInfo::notLimited);
-    svmManager->initUsmAllocationsCaches(*device);
-    ASSERT_NE(nullptr, svmManager->usmHostAllocationsCache);
-
-    UnifiedMemoryProperties unifiedMemoryProperties(InternalMemoryType::hostUnifiedMemory, 1, rootDeviceIndices, deviceBitfields);
-    auto cachedPtr = svmManager->createHostUnifiedMemoryAllocation(4096, unifiedMemoryProperties);
-    ASSERT_NE(nullptr, cachedPtr);
-    svmManager->freeSVMAlloc(cachedPtr);
-    ASSERT_EQ(1u, svmManager->usmHostAllocationsCache->allocations.size());
-
-    // Replace the cached allocation pointer with one not tracked in svmAllocs so that
-    // getSVMAlloc returns null, exercising the defensive null check at the decision point.
-    void *unmappedPtr = reinterpret_cast<void *>(uintptr_t(1));
-    svmManager->usmHostAllocationsCache->allocations[0].allocation = unmappedPtr;
-
-    unifiedMemoryProperties.ipcHandleTypeFlags = NEO::unifiedMemoryPropertiesIpcHandleTypeFlagFabricAccessible;
-    auto ptr = svmManager->createHostUnifiedMemoryAllocation(4096, unifiedMemoryProperties);
-    EXPECT_EQ(unmappedPtr, ptr);
-    EXPECT_EQ(nullptr, svmManager->getSVMAlloc(unmappedPtr));
-    EXPECT_EQ(0u, svmManager->usmHostAllocationsCache->allocations.size());
-
-    svmManager->freeSVMAlloc(cachedPtr);
-    svmManager->cleanupUSMAllocCaches();
-}
-
 TEST_F(SVMLocalMemoryAllocatorTest, givenFabricAccessibleIpcHandleRequestedWhenReusingCachedDeviceAllocationThenPropertyIsSetOnSvmData) {
     DebugManagerStateRestore restore;
     debugManager.flags.ExperimentalEnableDeviceAllocationCache.set(1);
@@ -1179,17 +1293,6 @@ TEST_F(SVMLocalMemoryAllocatorTest, givenAllocationAbsentOnOneRootDeviceWhenCapt
     EXPECT_EQ(taskCount, snapshot[0].second);
 }
 
-class NumaPreferringMockMemoryManager : public MockMemoryManager {
-  public:
-    using MockMemoryManager::MockMemoryManager;
-    std::optional<uint32_t> getRootDeviceIndexClosestToPreferredNumaNode(const RootDeviceIndicesContainer &rootDeviceIndices) override {
-        getRootDeviceIndexClosestToPreferredNumaNodeCalled++;
-        return numaRootDeviceIndex;
-    }
-    std::optional<uint32_t> numaRootDeviceIndex;
-    uint32_t getRootDeviceIndexClosestToPreferredNumaNodeCalled = 0u;
-};
-
 struct SvmHostAllocationNumaTest : public ::testing::Test {
     SvmHostAllocationNumaTest() : executionEnvironment(defaultHwInfo.get(), false, 3u),
                                   memoryManager(false, false, executionEnvironment),
@@ -1233,7 +1336,7 @@ TEST_F(SvmHostAllocationNumaTest, givenNoRootDeviceClosestToPreferredNumaNodeWhe
 
 TEST_F(SvmHostAllocationNumaTest, givenExternalHostPointerWhenCreatingHostAllocationThenRootDeviceClosestToPreferredNumaNodeIsNotQueried) {
     memoryManager.numaRootDeviceIndex = 1u;
-    auto externalHostPointer = alignedMalloc(MemoryConstants::pageSize, MemoryConstants::pageSize);
+    auto externalHostPointer = reinterpret_cast<void *>(0x100000);
     unifiedMemoryProperties.allocationFlags.hostptr = reinterpret_cast<uintptr_t>(externalHostPointer);
 
     auto ptr = svmManager.createHostUnifiedMemoryAllocation(MemoryConstants::pageSize, unifiedMemoryProperties);
@@ -1243,7 +1346,6 @@ TEST_F(SvmHostAllocationNumaTest, givenExternalHostPointerWhenCreatingHostAlloca
     EXPECT_EQ(0u, svmManager.getSVMAlloc(ptr)->gpuAllocations.getDefaultGraphicsAllocation()->getRootDeviceIndex());
 
     svmManager.freeSVMAlloc(ptr);
-    alignedFree(externalHostPointer);
 }
 
 TEST_F(SvmHostAllocationNumaTest, givenHostAllocationCacheWhenRootDeviceClosestToPreferredNumaNodeChangesThenAllocationOwnedByOtherRootDeviceIsNotReused) {
@@ -1272,4 +1374,14 @@ TEST_F(SvmHostAllocationNumaTest, givenHostAllocationCacheWhenRootDeviceClosestT
     svmManager.freeSVMAlloc(reusedPtr);
     svmManager.freeSVMAlloc(ptrOwnedByRootDevice2);
     svmManager.cleanupUSMAllocCaches();
+}
+
+TEST(SvmAllocationDataTest, givenRemoteReadDeniedSetWhenSvmAllocationDataIsCopiedThenFlagIsCopied) {
+    SvmAllocationData defaultData(1u);
+    EXPECT_FALSE(defaultData.remoteReadDenied);
+
+    SvmAllocationData sourceData(1u);
+    sourceData.remoteReadDenied = true;
+    SvmAllocationData copiedData(sourceData);
+    EXPECT_TRUE(copiedData.remoteReadDenied);
 }

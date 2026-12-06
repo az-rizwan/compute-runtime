@@ -15,9 +15,11 @@
 #include "level_zero/core/source/cmdlist/cmdlist_hw.h"
 #include "level_zero/core/source/cmdlist/cmdlist_memory_copy_params.h"
 
+#include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -71,11 +73,11 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
 
     CommandListCoreFamilyImmediate(uint32_t numIddsPerBlock);
 
-    ze_result_t appendLaunchKernel(ze_kernel_handle_t kernelHandle,
-                                   const ze_group_count_t &threadGroupDimensions,
-                                   ze_event_handle_t hEvent, uint32_t numWaitEvents,
-                                   ze_event_handle_t *phWaitEvents,
-                                   CmdListKernelLaunchParams &launchParams) override;
+    HOT_SECTION ze_result_t appendLaunchKernel(ze_kernel_handle_t kernelHandle,
+                                               const ze_group_count_t &threadGroupDimensions,
+                                               ze_event_handle_t hEvent, uint32_t numWaitEvents,
+                                               ze_event_handle_t *phWaitEvents,
+                                               CmdListKernelLaunchParams &launchParams) override;
 
     ze_result_t appendLaunchKernelIndirect(ze_kernel_handle_t kernelHandle,
                                            const ze_group_count_t &pDispatchArgumentsBuffer,
@@ -152,20 +154,6 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     ze_result_t appendMemoryCopyFromContext(void *dstptr, ze_context_handle_t hContextSrc, const void *srcptr,
                                             size_t size, ze_event_handle_t hSignalEvent,
                                             uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) override;
-
-    ze_result_t appendImageCopyFromMemory(ze_image_handle_t hDstImage,
-                                          const void *srcPtr,
-                                          const ze_image_region_t *pDstRegion,
-                                          ze_event_handle_t hEvent,
-                                          uint32_t numWaitEvents,
-                                          ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) override;
-
-    ze_result_t appendImageCopyToMemory(void *dstPtr,
-                                        ze_image_handle_t hSrcImage,
-                                        const ze_image_region_t *pSrcRegion,
-                                        ze_event_handle_t hEvent,
-                                        uint32_t numWaitEvents,
-                                        ze_event_handle_t *phWaitEvents, CmdListMemoryCopyParams &memoryCopyParams) override;
 
     ze_result_t appendImageCopyFromMemoryExt(ze_image_handle_t hDstImage,
                                              const void *srcPtr,
@@ -251,7 +239,7 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     void handleHeapsAndResidencyForImmediateRegularTask(void *&sshCpuBaseAddress);
     void handleDebugSurfaceStateUpdate(NEO::IndirectHeap *ssh);
 
-    ze_result_t checkAvailableSpace(uint32_t numEvents, bool hasRelaxedOrderingDependencies, size_t commandSize, bool requestCommandBufferInLocalMem);
+    MOCKABLE_VIRTUAL ze_result_t checkAvailableSpace(uint32_t numEvents, bool hasRelaxedOrderingDependencies, size_t commandSize, bool requestCommandBufferInLocalMem);
     template <typename AppendMetricCommandsFunctionT>
     ze_result_t appendMetricCommandsAndFlush(AppendMetricCommandsFunctionT &&appendMetricCommands, ze_event_handle_t hSignalEvent,
                                              uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
@@ -273,10 +261,11 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     ze_result_t performCpuMemcpy(const CpuMemCopyInfo &cpuMemCopyInfo, ze_event_handle_t hSignalEvent, uint32_t numWaitEvents, ze_event_handle_t *phWaitEvents);
     void *obtainLockedPtrFromDevice(NEO::SvmAllocationData *alloc, void *ptr, bool &lockingFailed);
     TransferType getTransferType(const CpuMemCopyInfo &cpuMemCopyInfo);
-    size_t getCpuCopyThreshold(TransferType transferType);
+    size_t getCpuCopyThreshold(TransferType transferType, bool isHostPtrStaged);
     bool isBarrierRequired();
     bool hasPendingInOrderWork() const;
     bool hasPendingStagingDependency() const;
+    bool areTaskCountsReady(TaskCountType mainTaskCount, TaskCountType copyOffloadTaskCount) const;
     void recordStagingDependency();
     bool isRelaxedOrderingDispatchAllowed(uint32_t numWaitEvents, bool copyOffload) override;
     void handlePostSyncPrintfAndAssert(bool hangDetected) final;
@@ -293,12 +282,31 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     void releasePreviousCsrCompletionTarget();
     bool hasStallingCmdsForRelaxedOrdering(uint32_t numWaitEvents, bool relaxedOrderingDispatch) const;
     void setupFlushMethod(const NEO::RootDeviceEnvironment &rootDeviceEnvironment) override;
-    void allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) override;
+    ze_result_t allocateOrReuseKernelPrivateMemoryIfNeeded(Kernel *kernel, uint32_t sizePerHwThread) override;
     CommandQueue *getCmdQImmediate(CopyOffloadMode copyOffloadMode) const;
+    size_t selectCopyOffloadQueueIndex(const void *dstPtr, size_t dstSize, const NEO::GraphicsAllocation *explicitDstAlloc, std::optional<NEO::SvmAllocationData *> &dstSvmAlloc) const;
+
+    class CopyOffloadQueueSelectionScope : NEO::NonCopyableAndNonMovableClass {
+      public:
+        CopyOffloadQueueSelectionScope(CommandListCoreFamilyImmediate &cmdList, const void *dstPtr, size_t dstSize, const NEO::GraphicsAllocation *explicitDstAlloc) : cmdList(cmdList) {
+            this->cmdList.activeCopyOffloadQueueIndex = this->cmdList.selectCopyOffloadQueueIndex(dstPtr, dstSize, explicitDstAlloc, this->dstSvmAlloc);
+        }
+        ~CopyOffloadQueueSelectionScope() {
+            this->cmdList.activeCopyOffloadQueueIndex = DualStreamCopyOffload::copyOffloadReadIndex;
+        }
+        const std::optional<NEO::SvmAllocationData *> &getDstSvmAlloc() const { return this->dstSvmAlloc; }
+
+      protected:
+        CommandListCoreFamilyImmediate &cmdList;
+        std::optional<NEO::SvmAllocationData *> dstSvmAlloc;
+    };
+
     NEO::LinearStream *getOptionalEpilogueCmdStream(NEO::LinearStream *taskCmdStream, NEO::AppendOperations appendOperation);
 
     bool hasDependenciesForStaging(uint32_t numWaitEvents) const;
     bool isValidForStagingTransfer(const CpuMemCopyInfo &cpuMemCopyInfo, uint32_t numWaitEvents);
+    bool isStagingAllowedForCopy(const CpuMemCopyInfo &cpuMemCopyInfo);
+    bool isHostPtrStagedForCopy(const CpuMemCopyInfo &cpuMemCopyInfo, const void *hostPtr, uint32_t numWaitEvents);
     bool isValidForStagingImageTransfer(const void *ptr, size_t size, uint32_t numWaitEvents);
     MOCKABLE_VIRTUAL ze_result_t appendStagingMemoryCopy(const CpuMemCopyInfo &cpuMemCopyInfo, ze_event_handle_t hSignalEvent, CmdListMemoryCopyParams &memoryCopyParams);
     MOCKABLE_VIRTUAL ze_result_t appendStagingImageTransfer(ze_image_handle_t hImage, const void *ptr, const ze_image_region_t *pRegion, size_t rowPitch, size_t slicePitch, bool isRead, ze_event_handle_t hSignalEvent, CmdListMemoryCopyParams &memoryCopyParams);
@@ -309,9 +317,10 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     void tryResetKernelWithAssertFlag();
     ze_result_t estimatePerfCountersCommandsSize(Event *signalEvent, size_t &perfCountersCommandsSize);
     ze_result_t reserveScratchSpaceForKernel(ze_kernel_handle_t kernelHandle, uint32_t externalPerThreadScratchSizeSlot0, uint32_t externalPerThreadScratchSizeSlot1);
-    void obtainAllocData(CpuMemCopyInfo &cpuMemCopyInfo, bool copyOffload);
+    void obtainAllocData(CpuMemCopyInfo &cpuMemCopyInfo, bool copyOffload, const std::optional<NEO::SvmAllocationData *> &dstSvmAlloc);
     size_t estimateCommandSizeForImageCopyBlit(ze_image_handle_t hImage, const ze_image_region_t *pRegion) const;
-    size_t estimateCopyBlitCommandsSize(size_t nBlits, size_t sizePerBlit, bool isDstSystemOrRemoteMemory) const;
+    size_t estimateCommandSizeForImageToImageCopyBlit(ze_image_handle_t hDstImage, ze_image_handle_t hSrcImage, const ze_image_region_t *pDstRegion, const ze_image_region_t *pSrcRegion) const;
+    size_t estimateCopyBlitCommandsSize(size_t nBlits, size_t sizePerBlit, bool isDstRemoteMemory) const;
 
     MOCKABLE_VIRTUAL void checkAssert();
     ComputeFlushMethodType computeFlushMethod = nullptr;
@@ -319,6 +328,7 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     std::atomic<bool> dependenciesPresent{false};
     uint64_t stagingDependencyCounterValue = 0;
     uint32_t stagingDependencyAllocationOffset = 0;
+    uint32_t stagingDependencyHostCounterSlot = 0;
     struct SynchronizationTaskCounts {
         bool matches(TaskCountType mainTaskCount, TaskCountType copyOffloadTaskCount) const {
             return main.load() == mainTaskCount && copyOffload.load() == copyOffloadTaskCount;
@@ -341,12 +351,14 @@ struct CommandListCoreFamilyImmediate : public CommandListCoreFamily<gfxCoreFami
     SynchronizationTaskCounts lastHostSynchronizeTaskCounts;
     SynchronizationTaskCounts stagingDependencyTaskCounts;
     NEO::CommandStreamReceiver *csrBeforeReassignment = nullptr;
+    NEO::CommandStreamReceiver *scratchReservationCsr = nullptr;
+    std::array<uint32_t, 2> reservedPerThreadScratchSize{};
     std::vector<std::pair<NEO::CommandStreamReceiver *, TaskCountType>> previousCsrsAwaitingCompletion;
     TaskCountType taskCountBeforeReassignment = 0;
     bool csrReassignmentSuspended = false;
     bool latestFlushIsHostVisible = false;
     bool keepRelaxedOrderingEnabled = false;
-    bool copyOffloadTagUpdateRequired = false;
+    std::array<bool, DualStreamCopyOffload::numCopyOffloadQueues> copyOffloadTagUpdateRequired{};
 };
 
 } // namespace L0

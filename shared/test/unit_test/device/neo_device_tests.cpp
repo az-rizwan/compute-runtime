@@ -21,6 +21,7 @@
 #include "shared/source/os_interface/os_context.h"
 #include "shared/source/os_interface/os_interface.h"
 #include "shared/source/release_helpers/release_helper/release_helper.h"
+#include "shared/source/unified_memory/usm_memory_support.h"
 #include "shared/test/common/compiler_interface/spirv_extensions_yaml_igc_sample.h"
 #include "shared/test/common/fixtures/device_fixture.h"
 #include "shared/test/common/helpers/debug_manager_state_restore.h"
@@ -33,6 +34,7 @@
 #include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/ult_command_stream_receiver.h"
 #include "shared/test/common/mocks/mock_allocation_properties.h"
+#include "shared/test/common/mocks/mock_allocations_list.h"
 #include "shared/test/common/mocks/mock_builtins.h"
 #include "shared/test/common/mocks/mock_compiler_interface.h"
 #include "shared/test/common/mocks/mock_compilers.h"
@@ -51,6 +53,9 @@
 #include "shared/test/common/test_macros/test.h"
 
 #include "spirv/unified1/spirv.hpp"
+
+#include <algorithm>
+#include <set>
 
 using namespace NEO;
 extern ApiSpecificConfig::ApiType apiTypeForUlts;
@@ -213,6 +218,34 @@ struct DeviceWithDisabledL0DebuggerTests : public DeviceFixture, public ::testin
 
 TEST_F(DeviceWithDisabledL0DebuggerTests, givenSetFlagDisableSupportForL0DebuggerWhenCreateDeviceThenCapabilityL0DebuggerSupportedIsDisabled) {
     EXPECT_FALSE(pDevice->getHardwareInfo().capabilityTable.l0DebuggerSupported);
+}
+
+TEST(Device, givenDeviceWithSharedSystemUsmAccessCapabilitiesThenQueryFunctionReturnsTrue) {
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.sharedSystemMemCapabilities = (UnifiedSharedMemoryFlags::access | UnifiedSharedMemoryFlags::atomicAccess | UnifiedSharedMemoryFlags::concurrentAccess | UnifiedSharedMemoryFlags::concurrentAtomicAccess);
+    EXPECT_TRUE(Device::areSharedSystemAllocationsAllowed(hwInfo));
+}
+
+TEST(Device, givenDeviceWithDebugFlagForPageFaultsDisabledThenSharedSystemAllocationsAllowedFunctionReturnsFalse) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.EnableRecoverablePageFaults.set(0);
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.sharedSystemMemCapabilities = (UnifiedSharedMemoryFlags::access | UnifiedSharedMemoryFlags::atomicAccess | UnifiedSharedMemoryFlags::concurrentAccess | UnifiedSharedMemoryFlags::concurrentAtomicAccess);
+    EXPECT_FALSE(Device::areSharedSystemAllocationsAllowed(hwInfo));
+}
+
+TEST(Device, givenDeviceWithDebugFlagForSharedSystemUsmDisabledThenSharedSystemAllocationsAllowedFunctionReturnsFalse) {
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.EnableSharedSystemUsmSupport.set(0);
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.sharedSystemMemCapabilities = (UnifiedSharedMemoryFlags::access | UnifiedSharedMemoryFlags::atomicAccess | UnifiedSharedMemoryFlags::concurrentAccess | UnifiedSharedMemoryFlags::concurrentAtomicAccess);
+    EXPECT_FALSE(Device::areSharedSystemAllocationsAllowed(hwInfo));
+}
+
+TEST(Device, givenDeviceWithoutSharedSystemUsmAccessCapabilitiesThenQueryFunctionReturnsFalse) {
+    auto hwInfo = *defaultHwInfo;
+    hwInfo.capabilityTable.sharedSystemMemCapabilities = 0;
+    EXPECT_FALSE(Device::areSharedSystemAllocationsAllowed(hwInfo));
 }
 
 TEST(Device, givenDeviceWithBrandingStringNameWhenGettingDeviceNameThenBrandingStringIsReturned) {
@@ -600,12 +633,18 @@ TEST_F(DeviceGetCapsTest, givenInvalidIgcYamlWhenInitializingSpirvQueriesRepeate
     EXPECT_TRUE(pDevice->getDeviceInfo().spirvExtensions.empty());
 }
 
+struct MockDeviceWithCompilerInterface : public MockDevice {
+    using MockDevice::MockDevice;
+
+    CompilerInterface *getCompilerInterface() const override {
+        return compilerInterfaceReturnValue;
+    }
+
+    CompilerInterface *compilerInterfaceReturnValue = nullptr;
+};
+
 TEST_F(DeviceGetCapsTest, givenNoCompilerWhenInitializingSpirvQueriesThenBaseCapabilitiesAreReported) {
-    struct DeviceWithoutCompiler : MockDevice {
-        using MockDevice::MockDevice;
-        CompilerInterface *getCompilerInterface() const override { return nullptr; }
-    };
-    auto device = std::unique_ptr<DeviceWithoutCompiler>(MockDevice::createWithNewExecutionEnvironment<DeviceWithoutCompiler>(defaultHwInfo.get()));
+    auto device = std::unique_ptr<MockDeviceWithCompilerInterface>(MockDevice::createWithNewExecutionEnvironment<MockDeviceWithCompilerInterface>(defaultHwInfo.get()));
     device->initializeSpirvQueries();
     EXPECT_EQ(device->getSpirvBaseCapabilities(), device->getDeviceInfo().spirvCapabilities);
     EXPECT_TRUE(device->getDeviceInfo().spirvExtensions.empty());
@@ -817,10 +856,10 @@ TEST_F(DeviceGetCapsTest, givenFlagEnabled64kbPagesWhenCallConstructorMemoryMana
         GraphicsAllocation *allocatePhysicalDeviceMemory(const AllocationData &allocationData, AllocationStatus &status) override { return nullptr; };
         GraphicsAllocation *allocatePhysicalLocalDeviceMemory(const AllocationData &allocationData, AllocationStatus &status) override { return nullptr; };
         GraphicsAllocation *allocatePhysicalHostMemory(const AllocationData &allocationData, AllocationStatus &status) override { return nullptr; };
-        bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) override { return false; };
-        bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) override { return false; };
+        bool unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) override { return false; };
+        bool unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) override { return false; };
         bool mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, const MemoryFlags *memoryflags, size_t offset) override { return false; };
-        bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) override { return false; };
+        bool mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) override { return false; };
 
         GraphicsAllocation *allocateGraphicsMemoryForImageImpl(const AllocationData &allocationData, std::unique_ptr<Gmm> gmm) override { return nullptr; };
         GraphicsAllocation *allocateMemoryByKMD(const AllocationData &allocationData) override { return nullptr; };
@@ -1746,43 +1785,56 @@ TEST_F(DeviceTests, givenDeviceThreadGroupPreemptionWhenDebuggerDisabledThenStat
     EXPECT_FALSE(device->isStateSipRequired());
 }
 
-TEST_F(DeviceTests, WhenIsStateSipRequiredIsCalledThenCorrectValueIsReturned) {
-    struct MockRootDeviceEnvironment : RootDeviceEnvironment {
-        using RootDeviceEnvironment::RootDeviceEnvironment;
-        CompilerInterface *getCompilerInterface() override {
-            return compilerInterfaceReturnValue;
-        }
-        CompilerInterface *compilerInterfaceReturnValue = nullptr;
-    };
-    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(defaultHwInfo.get()));
-    auto mockRootDeviceEnvironment = new MockRootDeviceEnvironment{*device->executionEnvironment};
-    auto backupenv = device->executionEnvironment->rootDeviceEnvironments[0].release();
-    device->executionEnvironment->rootDeviceEnvironments[0].reset(mockRootDeviceEnvironment);
-    device->executionEnvironment->rootDeviceEnvironments[0]->compilerInterface.release();
-    device->executionEnvironment->rootDeviceEnvironments[0]->debugger.release();
+HWTEST_F(DeviceTests, givenBuiltinsSipSourceWhenIsStateSipRequiredIsCalledThenCompilerInterfaceIsRequired) {
+    auto device = std::unique_ptr<MockDeviceWithCompilerInterface>(MockDevice::createWithNewExecutionEnvironment<MockDeviceWithCompilerInterface>(defaultHwInfo.get()));
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*device->executionEnvironment->rootDeviceEnvironments[0]};
+    auto debugger = reinterpret_cast<Debugger *>(0x1234);
+    auto compilerInterface = reinterpret_cast<CompilerInterface *>(0x5678);
 
-    std::array<std::tuple<PreemptionMode, Debugger *, CompilerInterface *, bool>, 8> testParameters = {
-        {{PreemptionMode::Disabled, nullptr, nullptr, false},
-         {PreemptionMode::MidThread, nullptr, nullptr, false},
-         {PreemptionMode::Disabled, (Debugger *)0x1234, nullptr, false},
-         {PreemptionMode::MidThread, (Debugger *)0x1234, nullptr, false},
-
-         {PreemptionMode::Disabled, nullptr, (CompilerInterface *)0x1234, false},
-         {PreemptionMode::MidThread, nullptr, (CompilerInterface *)0x1234, true},
-         {PreemptionMode::Disabled, (Debugger *)0x1234, (CompilerInterface *)0x1234, true},
-         {PreemptionMode::MidThread, (Debugger *)0x1234, (CompilerInterface *)0x1234, true}}};
-
-    for (const auto &[preemptionMode, debugger, compilerInterface, expectedResult] : testParameters) {
+    const std::array<std::tuple<PreemptionMode, Debugger *, CompilerInterface *, bool>, 8> testParameters = {{
+        {PreemptionMode::Disabled, nullptr, nullptr, false},
+        {PreemptionMode::MidThread, nullptr, nullptr, false},
+        {PreemptionMode::Disabled, debugger, nullptr, false},
+        {PreemptionMode::MidThread, debugger, nullptr, false},
+        {PreemptionMode::Disabled, nullptr, compilerInterface, false},
+        {PreemptionMode::MidThread, nullptr, compilerInterface, true},
+        {PreemptionMode::Disabled, debugger, compilerInterface, true},
+        {PreemptionMode::MidThread, debugger, compilerInterface, true},
+    }};
+    for (const auto &[preemptionMode, deviceDebugger, deviceCompilerInterface, expectedResult] : testParameters) {
         device->setPreemptionMode(preemptionMode);
-        device->setDebugger(debugger);
-        mockRootDeviceEnvironment->compilerInterfaceReturnValue = compilerInterface;
+        device->setDebugger(deviceDebugger);
+        device->compilerInterfaceReturnValue = deviceCompilerInterface;
 
         EXPECT_EQ(expectedResult, device->isStateSipRequired());
     }
-    device->executionEnvironment->rootDeviceEnvironments[0]->debugger.release();
-    mockRootDeviceEnvironment->compilerInterfaceReturnValue = nullptr;
-    delete device->executionEnvironment->rootDeviceEnvironments[0].release();
-    device->executionEnvironment->rootDeviceEnvironments[0].reset(backupenv);
+    device->setDebugger(nullptr);
+}
+
+HWTEST_F(DeviceTests, givenSipSourceOtherThanBuiltinsWhenIsStateSipRequiredIsCalledThenCompilerInterfaceIsNotRequired) {
+    DebugManagerStateRestore restorer;
+    auto device = std::unique_ptr<MockDeviceWithCompilerInterface>(MockDevice::createWithNewExecutionEnvironment<MockDeviceWithCompilerInterface>(defaultHwInfo.get()));
+    RAIIGfxCoreHelperFactory<MockGfxCoreHelperHw<FamilyType>> gfxCoreHelperBackup{*device->executionEnvironment->rootDeviceEnvironments[0]};
+    auto debugger = reinterpret_cast<Debugger *>(0x1234);
+
+    for (const bool sipExternalLibRequired : {true, false}) {
+        gfxCoreHelperBackup.mockGfxCoreHelper->sipExternalLibRequired = sipExternalLibRequired;
+        debugManager.flags.LoadBinarySipFromFile.set(sipExternalLibRequired ? "unk" : "sip.bin");
+
+        const std::array<std::tuple<PreemptionMode, Debugger *, bool>, 4> testParameters = {{
+            {PreemptionMode::Disabled, nullptr, false},
+            {PreemptionMode::MidThread, nullptr, true},
+            {PreemptionMode::Disabled, debugger, true},
+            {PreemptionMode::MidThread, debugger, true},
+        }};
+        for (const auto &[preemptionMode, deviceDebugger, expectedResult] : testParameters) {
+            device->setPreemptionMode(preemptionMode);
+            device->setDebugger(deviceDebugger);
+
+            EXPECT_EQ(expectedResult, device->isStateSipRequired());
+        }
+    }
+    device->setDebugger(nullptr);
 }
 
 HWTEST2_F(DeviceTests, GivenXeHpAndLaterThenDefaultPreemptionModeIsThreadGroup, IsXeCore) {
@@ -2337,7 +2389,7 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
     EXPECT_NE(nullptr, device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::internal));
 }
 
-HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeAndReservedContextInitializationFailureWhenDeviceIsCreatedThenDeviceCreationFails) {
+HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeWhenDeviceIsCreatedThenReservedSecondaryContextIsNotInitialized) {
     VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(1);
     debugManager.flags.CreateMultipleSubDevices.set(2);
@@ -2345,7 +2397,13 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
     auto executionEnvironment = MockDevice::prepareExecutionEnvironment(&hwInfo, 0);
     executionEnvironment->rootDeviceEnvironments[0]->setExposeSingleDeviceMode(true);
     auto device = std::unique_ptr<FailingSecondaryEngineInitializationMockDevice>(MockDevice::createWithExecutionEnvironment<FailingSecondaryEngineInitializationMockDevice>(&hwInfo, executionEnvironment, 0));
-    EXPECT_EQ(nullptr, device);
+    ASSERT_NE(nullptr, device);
+    EXPECT_EQ(0u, device->initializeSecondaryEngineCalled);
+
+    auto &secondaryEngines = device->secondaryEngines[aub_stream::EngineType::ENGINE_CCS];
+    ASSERT_EQ(reservedInternalEngineIndex, secondaryEngines.internalEngineIndex);
+    EXPECT_FALSE(secondaryEngines.engines[reservedInternalEngineIndex].osContext->isInitialized());
+    EXPECT_TRUE(secondaryEngines.engines[0].osContext->isInitialized());
 }
 
 HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndContextGroupDisabledWhenDeviceIsCreatedThenDedicatedInternalEngineIsCreatedAndReturned) {
@@ -2368,15 +2426,23 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
 }
 
 struct InternalEngineFromSecondaryContextMultiProcessTests : public InternalEngineFromSecondaryContextTests {
-    std::unique_ptr<MockDevice> createDeviceForProcessCount(uint32_t processCount) {
-        debugManager.flags.ContextGroupSize.set(fullContextGroupSize);
+    void createExecutionEnvironmentWithOsInterface() {
         executionEnvironment = new MockExecutionEnvironment(&hwInfo, false, 1);
         executionEnvironment->incRefInternal();
-        auto osInterface = new MockOsInterface();
+        osInterface = new MockOsInterface();
         osInterface->setDriverModel(std::make_unique<MockDriverModel>());
-        osInterface->numberOfProcesses = processCount;
         executionEnvironment->rootDeviceEnvironments[0]->osInterface.reset(osInterface);
+    }
+
+    std::unique_ptr<MockDevice> createDeviceWithOsInterface() {
         return std::unique_ptr<MockDevice>(MockDevice::createWithExecutionEnvironment<MockDevice>(&hwInfo, executionEnvironment, 0));
+    }
+
+    std::unique_ptr<MockDevice> createDeviceForProcessCount(uint32_t processCount) {
+        debugManager.flags.ContextGroupSize.set(fullContextGroupSize);
+        createExecutionEnvironmentWithOsInterface();
+        osInterface->numberOfProcesses = processCount;
+        return createDeviceWithOsInterface();
     }
 
     void TearDown() override {
@@ -2388,6 +2454,7 @@ struct InternalEngineFromSecondaryContextMultiProcessTests : public InternalEngi
 
     static constexpr uint32_t fullContextGroupSize = 64;
     MockExecutionEnvironment *executionEnvironment = nullptr;
+    MockOsInterface *osInterface = nullptr;
 };
 
 HWTEST_F(InternalEngineFromSecondaryContextMultiProcessTests, givenUseSecondaryContextForInternalEngineEnabledAndMaxProcessCountWhenDeviceIsCreatedThenSecondaryContextIsReservedForInternalEngine) {
@@ -2423,7 +2490,7 @@ HWTEST_F(InternalEngineFromSecondaryContextMultiProcessTests, givenUseSecondaryC
     EXPECT_EQ(dedicatedInternalEngine, &device->getInternalEngine());
 }
 
-HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeWhenDeviceIsCreatedThenReservedSecondaryContextsAreInitializedAndUsed) {
+HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeWhenInternalEngineIsUsedThenReservedSecondaryContextIsInitializedAndUsed) {
     VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(1);
     debugManager.flags.CreateMultipleSubDevices.set(2);
@@ -2439,23 +2506,24 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
     ASSERT_EQ(reservedInternalEngineIndex, rootSecondaryEngines.internalEngineIndex);
     auto &reservedRootEngine = rootSecondaryEngines.engines[reservedInternalEngineIndex];
     EXPECT_TRUE(reservedRootEngine.osContext->isReservedForInternalEngine());
-    EXPECT_TRUE(reservedRootEngine.osContext->isInitialized());
-
-    auto &internalEngine = device->getInternalEngine();
-    EXPECT_EQ(reservedRootEngine.commandStreamReceiver, internalEngine.commandStreamReceiver);
-    EXPECT_EQ(2u, internalEngine.osContext->getDeviceBitfield().count());
+    EXPECT_FALSE(reservedRootEngine.osContext->isInitialized());
 
     auto memoryManager = device->getMemoryManager();
     for (auto subDevice : device->getSubDevices()) {
         auto subDeviceBitfield = subDevice->getDeviceBitfield();
         auto defaultEngineContext = memoryManager->getDefaultEngineContext(device->getRootDeviceIndex(), subDeviceBitfield);
         EXPECT_EQ(subDeviceBitfield, defaultEngineContext->getDeviceBitfield());
-        EXPECT_TRUE(defaultEngineContext->isInternalEngine() || defaultEngineContext->isReservedForInternalEngine());
+        EXPECT_FALSE(defaultEngineContext->isReservedForInternalEngine());
         EXPECT_TRUE(defaultEngineContext->isInitialized());
     }
+
+    auto &internalEngine = device->getInternalEngine();
+    EXPECT_EQ(reservedRootEngine.commandStreamReceiver, internalEngine.commandStreamReceiver);
+    EXPECT_TRUE(reservedRootEngine.osContext->isInitialized());
+    EXPECT_EQ(2u, internalEngine.osContext->getDeviceBitfield().count());
 }
 
-HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeAndLevelZeroWhenDeviceIsCreatedThenPrimaryContextIsInitializedBeforeReservedSecondaryContext) {
+HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInternalEngineEnabledAndExposeSingleDeviceModeAndLevelZeroWhenReservedSecondaryContextIsInitializedOnFirstUseThenPrimaryContextIsAlreadyInitialized) {
     VariableBackup<ApiSpecificConfig::ApiType> apiTypeBackup(&NEO::apiTypeForUlts, ApiSpecificConfig::L0);
     VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
     debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(1);
@@ -2469,7 +2537,11 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
 
     uint32_t initializedReservedContexts = 0;
     for (auto subDevice : device->getSubDevices()) {
-        for (auto &[engineType, secondaryEnginesForType] : static_cast<MockSubDevice *>(subDevice)->secondaryEngines) {
+        auto mockSubDevice = static_cast<MockSubDevice *>(subDevice);
+        for (auto &[engineType, secondaryEnginesForType] : mockSubDevice->secondaryEngines) {
+            mockSubDevice->tryGetInternalSecondaryEngine(engineType);
+        }
+        for (auto &[engineType, secondaryEnginesForType] : mockSubDevice->secondaryEngines) {
             if (secondaryEnginesForType.internalEngineIndex == 0 ||
                 !secondaryEnginesForType.engines[secondaryEnginesForType.internalEngineIndex].osContext->isInitialized()) {
                 continue;
@@ -2493,6 +2565,412 @@ HWTEST_F(InternalEngineFromSecondaryContextTests, givenUseSecondaryContextForInt
         EXPECT_EQ(i == reservedInternalEngineIndex, secondaryEngines.engines[i].osContext->isReservedForInternalEngine());
     }
     EXPECT_FALSE(secondaryEngines.engines[reservedInternalEngineIndex].osContext->isInitialized());
+}
+
+using LowPriorityContextGroupTests = InternalEngineFromSecondaryContextMultiProcessTests;
+
+HWTEST_F(LowPriorityContextGroupTests, givenContextGroupSupportedWhenDeviceIsCreatedThenLowPriorityEngineIsPrimaryOfSeparateLowPriorityContextGroup) {
+    debugManager.flags.ExperimentalUseSecondaryContextForInternalEngine.set(1);
+    auto device = createDevice();
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr || !device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    EXPECT_TRUE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_TRUE(lowPriorityEngine->osContext->getIsPrimaryEngine());
+    EXPECT_EQ(nullptr, lowPriorityEngine->osContext->getPrimaryContext());
+
+    auto lowPrioritySecondaryEnginesIt = device->lowPrioritySecondaryEngines.find(aub_stream::EngineType::ENGINE_CCS);
+    ASSERT_NE(device->lowPrioritySecondaryEngines.end(), lowPrioritySecondaryEnginesIt);
+    auto &lowPrioritySecondaryEngines = lowPrioritySecondaryEnginesIt->second;
+    ASSERT_EQ(contextGroupSize, lowPrioritySecondaryEngines.engines.size());
+    EXPECT_EQ(contextGroupSize, lowPrioritySecondaryEngines.regularEnginesTotal);
+    EXPECT_EQ(0u, lowPrioritySecondaryEngines.highPriorityEnginesTotal);
+    EXPECT_EQ(0u, lowPrioritySecondaryEngines.internalEngineIndex);
+    EXPECT_EQ(lowPriorityEngine->commandStreamReceiver, lowPrioritySecondaryEngines.engines[0].commandStreamReceiver);
+
+    for (uint32_t i = 1; i < lowPrioritySecondaryEngines.engines.size(); i++) {
+        auto &secondaryOsContext = *lowPrioritySecondaryEngines.engines[i].osContext;
+        EXPECT_TRUE(secondaryOsContext.isLowPriority());
+        EXPECT_TRUE(secondaryOsContext.isPartOfContextGroup());
+        EXPECT_FALSE(secondaryOsContext.isReservedForInternalEngine());
+        EXPECT_EQ(lowPriorityEngine->osContext, secondaryOsContext.getPrimaryContext());
+    }
+
+    auto &regularSecondaryEngines = device->secondaryEngines[aub_stream::EngineType::ENGINE_CCS];
+    for (auto &regularEngine : regularSecondaryEngines.engines) {
+        EXPECT_FALSE(regularEngine.osContext->isLowPriority());
+    }
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenLowPriorityContextGroupWhenGettingLowPrioritySecondaryEnginesThenEnginesFromLowPriorityGroupAreReturned) {
+    auto device = createDevice();
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr || !device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    auto &lowPrioritySecondaryEngines = device->lowPrioritySecondaryEngines[aub_stream::EngineType::ENGINE_CCS];
+
+    std::set<CommandStreamReceiver *> assignedCsrs;
+    for (uint32_t i = 0; i < contextGroupSize; i++) {
+        auto engine = device->getSecondaryEngineCsr({aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority}, std::nullopt);
+        ASSERT_NE(nullptr, engine);
+        EXPECT_EQ(&lowPrioritySecondaryEngines.engines[i], engine);
+        EXPECT_TRUE(engine->osContext->isLowPriority());
+        assignedCsrs.insert(engine->commandStreamReceiver);
+    }
+    EXPECT_EQ(contextGroupSize, assignedCsrs.size());
+
+    auto sharedEngine = device->getSecondaryEngineCsr({aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority}, std::nullopt);
+    ASSERT_NE(nullptr, sharedEngine);
+    EXPECT_TRUE(sharedEngine->osContext->isLowPriority());
+    EXPECT_NE(assignedCsrs.end(), assignedCsrs.find(sharedEngine->commandStreamReceiver));
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenNoLowPriorityContextGroupForEngineTypeWhenGettingLowPrioritySecondaryEngineThenNullptrIsReturned) {
+    auto device = createDevice();
+
+    EXPECT_FALSE(device->lowPrioritySecondaryEngines.contains(aub_stream::EngineType::ENGINE_CCS3));
+    EXPECT_EQ(nullptr, device->getSecondaryEngineCsr({aub_stream::EngineType::ENGINE_CCS3, EngineUsage::lowPriority}, std::nullopt));
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenContextGroupNotSupportedWhenDeviceIsCreatedThenLowPriorityEngineIsNotPartOfContextGroup) {
+    debugManager.flags.ContextGroupSize.set(0);
+    auto device = createDevice();
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr) {
+        GTEST_SKIP();
+    }
+    EXPECT_FALSE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_FALSE(lowPriorityEngine->osContext->getIsPrimaryEngine());
+    EXPECT_TRUE(device->lowPrioritySecondaryEngines.empty());
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenComputeEngineExcludedFromSecondaryContextsWhenDeviceIsCreatedThenLowPriorityComputeEngineIsNotPartOfContextGroup) {
+    debugManager.flags.SecondaryContextEngineTypeMask.set(~(1 << static_cast<int32_t>(aub_stream::EngineType::ENGINE_CCS)));
+    auto device = createDevice();
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr) {
+        GTEST_SKIP();
+    }
+    EXPECT_FALSE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_FALSE(device->lowPrioritySecondaryEngines.contains(aub_stream::EngineType::ENGINE_CCS));
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenMultipleProcessesWhenDeviceIsCreatedThenLowPriorityContextGroupSizeIsReduced) {
+    constexpr uint32_t processCount = 4;
+    auto device = createDeviceForProcessCount(processCount);
+    ASSERT_NE(nullptr, device);
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr || !device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    auto &lowPrioritySecondaryEngines = device->lowPrioritySecondaryEngines[aub_stream::EngineType::ENGINE_CCS];
+    EXPECT_EQ(fullContextGroupSize / processCount, lowPrioritySecondaryEngines.engines.size());
+    EXPECT_EQ(fullContextGroupSize / processCount, lowPrioritySecondaryEngines.regularEnginesTotal);
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenMultipleSubDevicesWhenRootDeviceIsCreatedThenRootLowPriorityEngineIsPrimaryOfLowPriorityContextGroup) {
+    VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo, 0));
+    ASSERT_NE(nullptr, device);
+    if (!device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    ASSERT_NE(nullptr, lowPriorityEngine);
+    EXPECT_TRUE(lowPriorityEngine->osContext->isRootDevice());
+    EXPECT_TRUE(lowPriorityEngine->osContext->isPartOfContextGroup());
+
+    auto lowPrioritySecondaryEnginesIt = device->lowPrioritySecondaryEngines.find(aub_stream::EngineType::ENGINE_CCS);
+    ASSERT_NE(device->lowPrioritySecondaryEngines.end(), lowPrioritySecondaryEnginesIt);
+    auto &lowPrioritySecondaryEngines = lowPrioritySecondaryEnginesIt->second;
+    ASSERT_EQ(contextGroupSize, lowPrioritySecondaryEngines.engines.size());
+    EXPECT_EQ(lowPriorityEngine->commandStreamReceiver, lowPrioritySecondaryEngines.engines[0].commandStreamReceiver);
+    for (uint32_t i = 1; i < lowPrioritySecondaryEngines.engines.size(); i++) {
+        EXPECT_TRUE(lowPrioritySecondaryEngines.engines[i].osContext->isLowPriority());
+        EXPECT_TRUE(lowPrioritySecondaryEngines.engines[i].osContext->isRootDevice());
+    }
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenMultipleSubDevicesAndContextGroupNotSupportedWhenRootDeviceIsCreatedThenRootLowPriorityEngineIsNotCreated) {
+    VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.ContextGroupSize.set(0);
+
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo, 0));
+    ASSERT_NE(nullptr, device);
+
+    EXPECT_EQ(nullptr, device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority));
+    EXPECT_TRUE(device->lowPrioritySecondaryEngines.empty());
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenMultipleSubDevicesAndImplicitScalingEnabledWhenRootDeviceIsCreatedThenRootLowPriorityEngineIsNotCreated) {
+    VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.EnableImplicitScaling.set(1);
+
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo, 0));
+    ASSERT_NE(nullptr, device);
+
+    EXPECT_EQ(nullptr, device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority));
+    EXPECT_TRUE(device->lowPrioritySecondaryEngines.empty());
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenOsInterfaceNotSupportingLowPriorityContextGroupWhenDeviceIsCreatedThenLowPriorityEngineIsNotPartOfContextGroup) {
+    createExecutionEnvironmentWithOsInterface();
+    osInterface->lowPriorityContextGroupSupported = false;
+    auto device = createDeviceWithOsInterface();
+    ASSERT_NE(nullptr, device);
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr) {
+        GTEST_SKIP();
+    }
+    EXPECT_FALSE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_FALSE(lowPriorityEngine->osContext->getIsPrimaryEngine());
+    EXPECT_TRUE(device->lowPrioritySecondaryEngines.empty());
+    EXPECT_FALSE(device->secondaryEngines.empty());
+}
+
+HWTEST2_PRODUCT_F(LowPriorityContextGroupTests, givenProductHelperNotSupportingLowPriorityContextGroupWhenDeviceIsCreatedThenLowPriorityEngineIsNotPartOfContextGroup, MatchAny) {
+    struct ProductHelperWithoutLowPriorityContextGroup : ProductHelperHw<productFamily> {
+        bool isLowPriorityContextGroupSupported() const override {
+            return false;
+        }
+    };
+
+    executionEnvironment = new MockExecutionEnvironment(&hwInfo, false, 1);
+    executionEnvironment->incRefInternal();
+    RAIIProductHelperFactory<ProductHelperWithoutLowPriorityContextGroup> raiiProductHelper(*executionEnvironment->rootDeviceEnvironments[0]);
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithExecutionEnvironment<MockDevice>(&hwInfo, executionEnvironment, 0));
+    ASSERT_NE(nullptr, device);
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr) {
+        GTEST_SKIP();
+    }
+    EXPECT_FALSE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_FALSE(lowPriorityEngine->osContext->getIsPrimaryEngine());
+    EXPECT_TRUE(device->lowPrioritySecondaryEngines.empty());
+    EXPECT_FALSE(device->secondaryEngines.empty());
+}
+
+struct LowPriorityContextGroupMaxOsContextCountTests : public LowPriorityContextGroupTests {
+    uint32_t calculateMaxOsContextCount() {
+        executionEnvironment->calculateMaxOsContextCount();
+        return MemoryManager::maxOsContextCount;
+    }
+
+    uint32_t getLowPriorityEnginesCount() const {
+        auto &rootDeviceEnvironment = *executionEnvironment->rootDeviceEnvironments[0];
+        auto &engineInstances = rootDeviceEnvironment.getHelper<GfxCoreHelper>().getGpgpuEngineInstances(rootDeviceEnvironment);
+        return static_cast<uint32_t>(std::count_if(engineInstances.begin(), engineInstances.end(), [](const auto &engine) { return engine.second == EngineUsage::lowPriority; }));
+    }
+
+    bool isLowPriorityContextGroupCounted() const {
+        return getLowPriorityEnginesCount() > 0 && executionEnvironment->rootDeviceEnvironments[0]->isLowPriorityContextGroupSupported();
+    }
+};
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenOsInterfaceNotSupportingLowPriorityContextGroupWhenCalculatingMaxOsContextCountThenEachLowPriorityEngineIsCountedAsSingleContext) {
+    createExecutionEnvironmentWithOsInterface();
+    if (!isLowPriorityContextGroupCounted()) {
+        GTEST_SKIP();
+    }
+    const auto maxOsContextCountWithLowPriorityContextGroups = calculateMaxOsContextCount();
+
+    osInterface->lowPriorityContextGroupSupported = false;
+    EXPECT_FALSE(executionEnvironment->rootDeviceEnvironments[0]->isLowPriorityContextGroupSupported());
+    EXPECT_EQ(maxOsContextCountWithLowPriorityContextGroups - getLowPriorityEnginesCount() * (contextGroupSize - 1), calculateMaxOsContextCount());
+}
+
+HWTEST2_PRODUCT_F(LowPriorityContextGroupMaxOsContextCountTests, givenProductHelperNotSupportingLowPriorityContextGroupWhenCalculatingMaxOsContextCountThenEachLowPriorityEngineIsCountedAsSingleContext, MatchAny) {
+    struct ProductHelperWithoutLowPriorityContextGroup : ProductHelperHw<productFamily> {
+        bool isLowPriorityContextGroupSupported() const override {
+            return false;
+        }
+    };
+
+    createExecutionEnvironmentWithOsInterface();
+    if (!isLowPriorityContextGroupCounted()) {
+        GTEST_SKIP();
+    }
+    const auto maxOsContextCountWithLowPriorityContextGroups = calculateMaxOsContextCount();
+    const auto lowPriorityEnginesCount = getLowPriorityEnginesCount();
+
+    RAIIProductHelperFactory<ProductHelperWithoutLowPriorityContextGroup> raiiProductHelper(*executionEnvironment->rootDeviceEnvironments[0]);
+    EXPECT_FALSE(executionEnvironment->rootDeviceEnvironments[0]->isLowPriorityContextGroupSupported());
+    EXPECT_EQ(maxOsContextCountWithLowPriorityContextGroups - lowPriorityEnginesCount * (contextGroupSize - 1), calculateMaxOsContextCount());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenContextGroupNotSupportedWhenCheckingLowPriorityContextGroupSupportThenFalseIsReturned) {
+    debugManager.flags.ContextGroupSize.set(0);
+    createExecutionEnvironmentWithOsInterface();
+
+    EXPECT_FALSE(executionEnvironment->rootDeviceEnvironments[0]->isLowPriorityContextGroupSupported());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenMultipleSubDevicesAndOsInterfaceNotSupportingLowPriorityContextGroupWhenCalculatingMaxOsContextCountThenRootLowPriorityContextGroupIsNotCounted) {
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.EnableImplicitScaling.set(0);
+    createExecutionEnvironmentWithOsInterface();
+    if (!isLowPriorityContextGroupCounted()) {
+        GTEST_SKIP();
+    }
+    const auto maxOsContextCountWithLowPriorityContextGroups = calculateMaxOsContextCount();
+
+    osInterface->lowPriorityContextGroupSupported = false;
+    constexpr uint32_t subDevicesCount = 2;
+    const auto lowPrioritySubDeviceContextsCount = subDevicesCount * getLowPriorityEnginesCount() * (contextGroupSize - 1);
+    EXPECT_EQ(maxOsContextCountWithLowPriorityContextGroups - lowPrioritySubDeviceContextsCount - contextGroupSize, calculateMaxOsContextCount());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenMultipleSubDevicesAndImplicitScalingEnabledWhenCalculatingMaxOsContextCountThenRootLowPriorityContextGroupIsNotCounted) {
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.EnableImplicitScaling.set(0);
+    createExecutionEnvironmentWithOsInterface();
+    if (!isLowPriorityContextGroupCounted()) {
+        GTEST_SKIP();
+    }
+    const auto maxOsContextCountWithRootLowPriorityContextGroup = calculateMaxOsContextCount();
+
+    debugManager.flags.EnableImplicitScaling.set(1);
+    EXPECT_EQ(maxOsContextCountWithRootLowPriorityContextGroup - contextGroupSize, calculateMaxOsContextCount());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenTwoStandaloneLowPriorityEnginesAndFullContextGroupSizeWhenCalculatingMaxOsContextCountThenEachLowPriorityEngineIsCountedAsSingleContext) {
+    struct GfxCoreHelperWithTwoLowPriorityEngines : GfxCoreHelperHw<FamilyType> {
+        const EngineInstancesContainer getGpgpuEngineInstances(const RootDeviceEnvironment &rootDeviceEnvironment) const override {
+            return {{aub_stream::ENGINE_CCS, EngineUsage::regular},
+                    {aub_stream::ENGINE_CCS, EngineUsage::lowPriority},
+                    {aub_stream::ENGINE_BCS, EngineUsage::regular},
+                    {aub_stream::ENGINE_BCS, EngineUsage::lowPriority}};
+        }
+    };
+
+    debugManager.flags.ContextGroupSize.set(fullContextGroupSize);
+    createExecutionEnvironmentWithOsInterface();
+    osInterface->lowPriorityContextGroupSupported = false;
+    RAIIGfxCoreHelperFactory<GfxCoreHelperWithTwoLowPriorityEngines> raiiGfxCoreHelper(*executionEnvironment->rootDeviceEnvironments[0]);
+
+    constexpr uint32_t regularContextGroupsCount = 2;
+    constexpr uint32_t standaloneLowPriorityEnginesCount = 2;
+    EXPECT_EQ(regularContextGroupsCount * fullContextGroupSize + standaloneLowPriorityEnginesCount, calculateMaxOsContextCount());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenImplicitScalingEnabledAndAffinityMaskWithSingleSubDeviceWhenCalculatingMaxOsContextCountThenRootLowPriorityContextGroupIsCounted) {
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+    debugManager.flags.EnableImplicitScaling.set(1);
+    createExecutionEnvironmentWithOsInterface();
+    if (!isLowPriorityContextGroupCounted()) {
+        GTEST_SKIP();
+    }
+    const auto maxOsContextCountWithoutRootLowPriorityContextGroup = calculateMaxOsContextCount();
+
+    auto &deviceAffinityMask = executionEnvironment->rootDeviceEnvironments[0]->deviceAffinityMask;
+    deviceAffinityMask = AffinityMaskHelper(false);
+    deviceAffinityMask.enableGenericSubDevice(0);
+    EXPECT_EQ(maxOsContextCountWithoutRootLowPriorityContextGroup + contextGroupSize, calculateMaxOsContextCount());
+}
+
+HWTEST_F(LowPriorityContextGroupMaxOsContextCountTests, givenMultipleSubDevicesWhenDeviceIsCreatedThenRegisteredOsContextsFitInMaxOsContextCount) {
+    VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+
+    for (auto enableImplicitScaling : {0, 1}) {
+        for (auto lowPriorityContextGroupSupported : {true, false}) {
+            debugManager.flags.EnableImplicitScaling.set(enableImplicitScaling);
+            createExecutionEnvironmentWithOsInterface();
+            osInterface->lowPriorityContextGroupSupported = lowPriorityContextGroupSupported;
+            auto device = createDeviceWithOsInterface();
+            ASSERT_NE(nullptr, device);
+
+            EXPECT_LE(device->getMemoryManager()->getRegisteredEngines(0).size(), MemoryManager::maxOsContextCount);
+
+            device.reset();
+            executionEnvironment->decRefInternal();
+            executionEnvironment = nullptr;
+        }
+    }
+}
+
+template <typename GfxFamily>
+struct FirstSubmissionOrderRecordingCsr : public UltCommandStreamReceiver<GfxFamily> {
+    using UltCommandStreamReceiver<GfxFamily>::UltCommandStreamReceiver;
+
+    SubmissionStatus initializeDeviceWithFirstSubmission(Device &device) override {
+        if (firstSubmissionOrder == 0) {
+            firstSubmissionOrder = ++firstSubmissionsCount;
+        }
+        return UltCommandStreamReceiver<GfxFamily>::initializeDeviceWithFirstSubmission(device);
+    }
+
+    uint32_t firstSubmissionOrder = 0;
+    static inline uint32_t firstSubmissionsCount = 0;
+};
+
+HWTEST_F(LowPriorityContextGroupTests, givenLowPriorityContextGroupWhenDeviceIsCreatedThenLowPriorityPrimaryIsInitializedBeforeRegularEngine) {
+    using RecordingCsr = FirstSubmissionOrderRecordingCsr<FamilyType>;
+    VariableBackup<uint32_t> firstSubmissionsCountBackup(&RecordingCsr::firstSubmissionsCount, 0u);
+    EnvironmentWithCsrWrapper environment;
+    environment.setCsrType<RecordingCsr>();
+
+    auto device = createDevice();
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr || !device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    auto regularEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::regular);
+    ASSERT_NE(nullptr, regularEngine);
+
+    auto lowPriorityCsr = static_cast<RecordingCsr *>(lowPriorityEngine->commandStreamReceiver);
+    auto regularCsr = static_cast<RecordingCsr *>(regularEngine->commandStreamReceiver);
+    EXPECT_NE(0u, lowPriorityCsr->firstSubmissionOrder);
+    EXPECT_NE(0u, regularCsr->firstSubmissionOrder);
+    EXPECT_LT(lowPriorityCsr->firstSubmissionOrder, regularCsr->firstSubmissionOrder);
+}
+
+HWTEST_F(LowPriorityContextGroupTests, givenExposeSingleDeviceModeWhenRootDeviceIsCreatedThenLowPriorityRootEngineIsPrimaryOfLowPriorityContextGroup) {
+    VariableBackup<bool> mockDeviceFlagBackup(&MockDevice::createSingleDevice, false);
+    debugManager.flags.CreateMultipleSubDevices.set(2);
+
+    auto rootExecutionEnvironment = MockDevice::prepareExecutionEnvironment(&hwInfo, 0);
+    rootExecutionEnvironment->rootDeviceEnvironments[0]->setExposeSingleDeviceMode(true);
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithExecutionEnvironment<MockDevice>(&hwInfo, rootExecutionEnvironment, 0));
+    ASSERT_NE(nullptr, device);
+
+    auto lowPriorityEngine = device->tryGetEngine(aub_stream::EngineType::ENGINE_CCS, EngineUsage::lowPriority);
+    if (lowPriorityEngine == nullptr || !device->getProductHelper().isLowPriorityContextGroupSupported()) {
+        GTEST_SKIP();
+    }
+    EXPECT_TRUE(lowPriorityEngine->osContext->isRootDevice());
+    EXPECT_TRUE(lowPriorityEngine->osContext->isPartOfContextGroup());
+    EXPECT_TRUE(lowPriorityEngine->osContext->getIsPrimaryEngine());
+
+    auto lowPrioritySecondaryEnginesIt = device->lowPrioritySecondaryEngines.find(aub_stream::EngineType::ENGINE_CCS);
+    ASSERT_NE(device->lowPrioritySecondaryEngines.end(), lowPrioritySecondaryEnginesIt);
+    auto &lowPrioritySecondaryEngines = lowPrioritySecondaryEnginesIt->second;
+    ASSERT_EQ(contextGroupSize, lowPrioritySecondaryEngines.engines.size());
+    for (uint32_t i = 1; i < lowPrioritySecondaryEngines.engines.size(); i++) {
+        auto &secondaryOsContext = *lowPrioritySecondaryEngines.engines[i].osContext;
+        EXPECT_TRUE(secondaryOsContext.isLowPriority());
+        EXPECT_TRUE(secondaryOsContext.isRootDevice());
+        EXPECT_EQ(lowPriorityEngine->osContext, secondaryOsContext.getPrimaryContext());
+    }
+
+    auto &regularSecondaryEngines = device->secondaryEngines[aub_stream::EngineType::ENGINE_CCS];
+    ASSERT_FALSE(regularSecondaryEngines.engines.empty());
+    EXPECT_FALSE(regularSecondaryEngines.engines[0].osContext->isLowPriority());
 }
 
 HWTEST_F(DeviceTests, givenRootDeviceWithCCSEngineAndContextGroupSizeEnabledWhenDeviceIsCreatedThenSecondaryEnginesAreCreated) {
@@ -3475,7 +3953,11 @@ HWTEST_F(DeviceTests, givenContextGroupEnabledWhenDeviceIsDestroyedThenSecondary
     auto secondaryEnginesCount = secondaryEngines.engines.size();
     ASSERT_EQ(5u, secondaryEnginesCount);
     ASSERT_LE(1u, memoryManager->secondaryEngines.size());
-    EXPECT_EQ(secondaryEnginesCount - 1, memoryManager->secondaryEngines[0].size());
+    auto expectedSecondaryContextsCount = secondaryEnginesCount - 1;
+    for (auto &lowPrioritySecondaryEngines : device->lowPrioritySecondaryEngines) {
+        expectedSecondaryContextsCount += lowPrioritySecondaryEngines.second.engines.size() - 1;
+    }
+    EXPECT_EQ(expectedSecondaryContextsCount, memoryManager->secondaryEngines[0].size());
 
     device.reset(nullptr);
 
@@ -3530,7 +4012,7 @@ HWTEST_F(DeviceTests, givenContextGroupEnabledAndAllocationUsedBySeconadryContex
     memoryManager->checkGpuUsageAndDestroyGraphicsAllocations(usedAllocationAndNotGpuCompleted2);
     EXPECT_TRUE(csr->getTemporaryAllocations().peekIsEmpty());
     EXPECT_FALSE(csr->getDeferredAllocations().peekIsEmpty());
-    EXPECT_EQ(csr->getDeferredAllocations().peekHead(), usedAllocationAndNotGpuCompleted);
+    EXPECT_EQ(MockAllocationsList::whiteboxCast(csr->getDeferredAllocations()).peekFront(), usedAllocationAndNotGpuCompleted);
 
     usedAllocationAndNotGpuCompleted->updateTaskCount(csr->peekLatestFlushedTaskCount(), csr->getOsContext().getContextId());
     usedAllocationAndNotGpuCompleted2->updateTaskCount(csr2->peekLatestFlushedTaskCount(), csr2->getOsContext().getContextId());
@@ -3755,6 +4237,26 @@ TEST_F(DeviceTests, givenDebuggerRequestedByUserAndNotAvailableWhenDeviceIsIniti
 
     EXPECT_EQ(std::string("Debug mode is not enabled in the system.\n"), output);
     EXPECT_EQ(nullptr, device);
+}
+
+TEST_F(DeviceTests, givenDebuggingEnabledAndSipExternalLibRequiredButNotAvailableWhenDeviceIsInitializedThenDeviceIsNullAndDebuggerIsReleasedAndErrorIsPrinted) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.GetSipBinaryFromExternalLib.set(1);
+    debugManager.flags.PrintDebugMessages.set(1);
+    VariableBackup<bool> mockSipBackup(&MockSipData::useMockSip, false);
+    auto executionEnvironment = MockDevice::prepareExecutionEnvironment(defaultHwInfo.get(), 0u);
+    executionEnvironment->setDebuggingMode(NEO::DebuggingMode::online);
+    executionEnvironment->rootDeviceEnvironments[0]->sipExternalLibLookupDone = true;
+    executionEnvironment->incRefInternal();
+    StreamCapture capture;
+    capture.captureStderr();
+
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithExecutionEnvironment<MockDevice>(defaultHwInfo.get(), executionEnvironment, 0u));
+
+    EXPECT_EQ(std::string("SIP external library is required but not available.\n"), capture.getCapturedStderr());
+    EXPECT_EQ(nullptr, device);
+    EXPECT_EQ(nullptr, executionEnvironment->rootDeviceEnvironments[0]->debugger);
+    executionEnvironment->decRefInternal();
 }
 
 TEST_F(DeviceTests, givenDebuggerRequestedByUserWhenDeviceWithSubDevicesCreatedThenInitializeDebuggerOncePerRootDevice) {
@@ -4038,10 +4540,13 @@ HWTEST_F(DeviceTests, givenEngineUsageWhenCreatingRootDeviceEngineThenIsPartOfCo
         bool expectedIsPartOfContextGroup;
     };
 
+    MockExecutionEnvironment mockExecutionEnvironment;
+    const bool lowPriorityContextGroupSupported = mockExecutionEnvironment.rootDeviceEnvironments[0]->getProductHelper().isLowPriorityContextGroupSupported();
+
     std::vector<TestCase> testCases = {
         {EngineUsage::regular, true},       // Regular engine should be part of context group
         {EngineUsage::highPriority, false}, // High-priority engine should NOT be part of context group
-        {EngineUsage::lowPriority, false},  // Low-priority engine should NOT be part of context group
+        {EngineUsage::lowPriority, lowPriorityContextGroupSupported},
     };
 
     for (const auto &testCase : testCases) {
@@ -4363,6 +4868,75 @@ HWTEST2_F(DeviceTests, givenSkipHpBcsInitializationWhenDeviceCreatedThenHpCopyEn
     EXPECT_EQ(nullptr, device->getHpCopyEngine());
 }
 
+HWTEST2_F(DeviceTests, givenCriWhenDeviceCreatedThenHpCopyEngineIsNotCreatedAndEachCopyEngineHasRegularAndHighPriorityContexts, IsCRI) {
+    HardwareInfo hwInfo = *defaultHwInfo;
+
+    DebugManagerStateRestore dbgRestorer;
+    debugManager.flags.ContextGroupSize.set(64);
+
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+    hwInfo.featureTable.ftrBcsInfo = 0b1111;
+
+    auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo, 0));
+
+    EXPECT_EQ(aub_stream::EngineType::NUM_ENGINES, device->getGfxCoreHelper().getDefaultHpCopyEngine(hwInfo));
+    EXPECT_EQ(nullptr, device->getHpCopyEngine());
+
+    auto copyEngineGroup = device->tryGetRegularEngineGroup(EngineGroupType::copy);
+    ASSERT_NE(nullptr, copyEngineGroup);
+    ASSERT_EQ(3u, copyEngineGroup->engines.size());
+
+    for (auto &engine : copyEngineGroup->engines) {
+        EXPECT_FALSE(engine.osContext->isHighPriority());
+        auto &secondaryEngines = device->secondaryEngines[engine.getEngineType()];
+        EXPECT_EQ(64u, secondaryEngines.engines.size());
+        EXPECT_EQ(60u, secondaryEngines.regularEnginesTotal);
+        EXPECT_EQ(4u, secondaryEngines.highPriorityEnginesTotal);
+    }
+}
+
+HWTEST2_F(DeviceTests, givenNoDedicatedHpCopyEngineAndTwoCopyEnginesWhenDeviceCreatedThenEachCopyEngineUsesWholeContextGroupWithRegularAndHighPriorityContexts, IsAtLeastXe3pCore) {
+    struct ContextGroupConfig {
+        int32_t contextGroupSize;
+        uint32_t expectedContextCount;
+        uint32_t expectedRegularContextCount;
+        uint32_t expectedHighPriorityContextCount;
+    };
+    const ContextGroupConfig configs[] = {
+        {8, 8u, 4u, 4u},
+        {2, 2u, 1u, 1u},
+    };
+
+    HardwareInfo hwInfo = *defaultHwInfo;
+    hwInfo.featureTable.flags.ftrCCSNode = true;
+    hwInfo.capabilityTable.defaultEngineType = aub_stream::ENGINE_CCS;
+    hwInfo.gtSystemInfo.CCSInfo.NumberOfCCSEnabled = 1;
+    hwInfo.capabilityTable.blitterOperationsSupported = true;
+    hwInfo.featureTable.ftrBcsInfo = 0b110;
+
+    for (const auto &config : configs) {
+        DebugManagerStateRestore dbgRestorer;
+        debugManager.flags.ContextGroupSize.set(config.contextGroupSize);
+        debugManager.flags.SkipHpBcsInitialization.set(1);
+
+        auto device = std::unique_ptr<MockDevice>(MockDevice::createWithNewExecutionEnvironment<MockDevice>(&hwInfo, 0));
+
+        EXPECT_EQ(nullptr, device->getHpCopyEngine());
+
+        for (auto engineType : {aub_stream::ENGINE_BCS1, aub_stream::ENGINE_BCS2}) {
+            auto secondaryEnginesIt = device->secondaryEngines.find(engineType);
+            ASSERT_NE(device->secondaryEngines.end(), secondaryEnginesIt);
+            auto &secondaryEngines = secondaryEnginesIt->second;
+            EXPECT_EQ(config.expectedContextCount, secondaryEngines.engines.size());
+            EXPECT_EQ(config.expectedRegularContextCount, secondaryEngines.regularEnginesTotal);
+            EXPECT_EQ(config.expectedHighPriorityContextCount, secondaryEngines.highPriorityEnginesTotal);
+        }
+    }
+}
+
 namespace {
 class MockMemoryManagerWithUsage : public MockMemoryManager {
   public:
@@ -4392,7 +4966,7 @@ TEST_F(DeviceTest, givenDeviceWithSharedSystemMemoryWhenQueryingUsableMemorySize
 
     device->deviceInfo.globalMemSize = 16 * MemoryConstants::gigaByte;
     const uint64_t expectedUsableMemSize = device->deviceInfo.globalMemSize - MockMemoryManagerWithUsage::systemMemUsedSize;
-    auto usableMemSize = device->getUsableMemorySize();
+    auto usableMemSize = device->getUsableMemorySize(0u);
 
     EXPECT_EQ(expectedUsableMemSize, usableMemSize);
 
@@ -4407,7 +4981,7 @@ TEST_F(DeviceTest, givenDeviceWithLocalMemoryEnabledWhenQueryingUsableMemorySize
 
     device->deviceInfo.globalMemSize = 16 * MemoryConstants::gigaByte;
     const uint64_t expectedUsableMemSize = device->deviceInfo.globalMemSize - MockMemoryManagerWithUsage::localMemUsedSize;
-    auto usableMemSize = device->getUsableMemorySize();
+    auto usableMemSize = device->getUsableMemorySize(0u);
 
     EXPECT_EQ(expectedUsableMemSize, usableMemSize);
 
@@ -4420,8 +4994,22 @@ TEST_F(DeviceTest, givenUsedMemoryExceedsTotalMemoryWhenQueryingUsableMemorySize
         new MockMemoryManagerWithUsage(*pDevice->getExecutionEnvironment(), false));
 
     pDevice->deviceInfo.globalMemSize = MockMemoryManagerWithUsage::systemMemUsedSize - 1;
-    auto usableMemSize = pDevice->getUsableMemorySize();
+    auto usableMemSize = pDevice->getUsableMemorySize(0u);
     EXPECT_EQ(0u, usableMemSize);
+
+    pDevice->getExecutionEnvironment()->memoryManager.reset(originalMemoryManager);
+}
+
+TEST_F(DeviceTest, givenUsedMemoryExceedsTotalMemoryWhenQueryingUsableMemorySizeWithRecycledMemoryThenRecycledMemoryIsSubtractedFromUsedMemoryFirst) {
+    auto originalMemoryManager = pDevice->getExecutionEnvironment()->memoryManager.release();
+    pDevice->getExecutionEnvironment()->memoryManager.reset(
+        new MockMemoryManagerWithUsage(*pDevice->getExecutionEnvironment(), false));
+    const auto usedSize = MockMemoryManagerWithUsage::systemMemUsedSize;
+    pDevice->deviceInfo.globalMemSize = usedSize - MemoryConstants::megaByte;
+
+    EXPECT_EQ(0u, pDevice->getUsableMemorySize(MemoryConstants::megaByte / 2));
+    EXPECT_EQ(MemoryConstants::megaByte, pDevice->getUsableMemorySize(2 * MemoryConstants::megaByte));
+    EXPECT_EQ(pDevice->deviceInfo.globalMemSize, pDevice->getUsableMemorySize(2 * usedSize));
 
     pDevice->getExecutionEnvironment()->memoryManager.reset(originalMemoryManager);
 }

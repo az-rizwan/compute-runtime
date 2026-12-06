@@ -483,7 +483,7 @@ HWTEST2_F(MutableHwCommandTest,
     NEO::EncodeDispatchKernel<FamilyType>::encodeThreadGroupDispatch(controlIdd, *neoDevice, neoDevice->getHardwareInfo(),
                                                                      walkerArgs.threadGroupDimensions, walkerArgs.threadGroupCount,
                                                                      walkerArgs.requiredThreadGroupDispatchSize, walkerArgs.grfCount,
-                                                                     walkerArgs.threadsPerThreadGroup, *controlWalker);
+                                                                     walkerArgs.threadsPerThreadGroup, walkerArgs.slmTotalSizePerThreadGroup > 0, *controlWalker);
     NEO::EncodeWalkerArgs encodeWalkerArgs{
         .kernelExecutionType = NEO::KernelExecutionType::defaultType,
         .requiredDispatchWalkOrder = NEO::RequiredDispatchWalkOrder::none,
@@ -595,6 +595,56 @@ HWCMDTEST_F(IGFX_XE_HP_CORE,
     auto iddCpu = walkerCmdCpu->getInterfaceDescriptor();
 
     EXPECT_EQ(0u, iddCpu.getPreferredSlmAllocationSize());
+}
+
+HWCMDTEST_F(IGFX_XE_HP_CORE,
+            MutableHwCommandTest,
+            givenMutableComputeWalkerOnSlmKernelWhenOnlyGroupCountIsUpdatedThenPreferredSlmSizeIsEncodedForNewGroupCount) {
+    using WalkerType = typename FamilyType::PorWalkerType;
+
+    auto walkerTemplate = FamilyType::template getInitGpuWalker<WalkerType>();
+    alignas(8) uint8_t controlWalkerBuffer[sizeof(WalkerType)];
+    auto controlWalker = reinterpret_cast<WalkerType *>(controlWalkerBuffer);
+    *controlWalker = walkerTemplate;
+    auto controlIdd = controlWalker->getInterfaceDescriptor();
+
+    this->stageCommit = true;
+    createDefaultMutableWalker<FamilyType, WalkerType>(&walkerTemplate, true, true);
+
+    this->slmTotalSizePerThreadGroup = 4 * MemoryConstants::kiloByte;
+    auto walkerArgs = createMutableWalkerSpecificFieldsArguments();
+    walkerArgs.isSlmKernel = true;
+    walkerArgs.updateGroupCount = true;
+
+    NEO::EncodeSlmSizePerSubSliceArgs slmArgs{
+        .threadsPerThreadGroup = walkerArgs.threadsPerThreadGroup,
+        .workloadThreadGroupCount = walkerArgs.threadGroupCount,
+        .slmTotalSizePerThreadGroup = walkerArgs.slmTotalSizePerThreadGroup,
+        .grfCount = walkerArgs.grfCount,
+        .slmPolicy = static_cast<NEO::SlmPolicy>(walkerArgs.slmPolicy)};
+
+    NEO::EncodeDispatchKernel<FamilyType>::encodeSlmSizePerSubSlice(&controlIdd, neoDevice->getRootDeviceEnvironment(), slmArgs);
+    if (controlIdd.getPreferredSlmAllocationSize() == 0u) {
+        GTEST_SKIP();
+    }
+
+    fillWalkerFields<WalkerType>(this->cmdBufferCpuPtr);
+
+    mutableWalker->updateSpecificFields(*neoDevice, walkerArgs);
+    auto walkerCmdCpu = reinterpret_cast<WalkerType *>(this->cmdBufferCpuPtr);
+    auto iddCpu = walkerCmdCpu->getInterfaceDescriptor();
+
+    EXPECT_EQ(controlIdd.getPreferredSlmAllocationSize(), iddCpu.getPreferredSlmAllocationSize());
+
+    this->stageCommit = false;
+    createDefaultMutableWalker<FamilyType, WalkerType>(&walkerTemplate, true, true);
+    fillWalkerFields<WalkerType>(this->cmdBufferCpuPtr);
+
+    mutableWalker->updateSpecificFields(*neoDevice, walkerArgs);
+    auto walkerCmdGpu = reinterpret_cast<WalkerType *>(this->cmdBufferGpuPtr);
+    auto iddGpu = walkerCmdGpu->getInterfaceDescriptor();
+
+    EXPECT_EQ(controlIdd.getPreferredSlmAllocationSize(), iddGpu.getPreferredSlmAllocationSize());
 }
 
 HWCMDTEST_F(IGFX_XE_HP_CORE,

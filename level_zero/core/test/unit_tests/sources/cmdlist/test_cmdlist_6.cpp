@@ -237,6 +237,42 @@ HWTEST_F(CommandListExecuteImmediate, givenOutOfDeviceMemoryErrorOnFlushWhenExec
     EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, commandListImmediate.executeCommandListImmediateWithFlushTask(false, false, false, NEO::AppendOperations::nonKernel, false, false, nullptr, nullptr));
 }
 
+HWTEST_F(CommandListExecuteImmediate, givenGpuHangDetectedWhenFlushFailsThenDeviceLostIsReturnedAndResidencyContainerIsCleared) {
+    std::unique_ptr<L0::CommandList> commandList;
+    const ze_command_queue_desc_t desc = {};
+    ze_result_t returnValue;
+    commandList.reset(CommandList::createImmediate(device, &desc, false, NEO::EngineGroupType::renderCompute, returnValue));
+    auto &commandListImmediate = static_cast<MockCommandListImmediate<FamilyType::gfxCoreFamily> &>(*commandList);
+
+    MockGraphicsAllocation allocation;
+    commandListImmediate.getCmdContainer().addToResidencyContainer(&allocation);
+
+    auto &commandStreamReceiver = neoDevice->getUltCommandStreamReceiver<FamilyType>();
+    commandStreamReceiver.flushReturnValue = SubmissionStatus::failed;
+    commandStreamReceiver.isGpuHangDetectedReturnValue = true;
+    EXPECT_EQ(ZE_RESULT_ERROR_DEVICE_LOST, commandListImmediate.executeCommandListImmediateWithFlushTask(false, false, false, NEO::AppendOperations::nonKernel, false, false, nullptr, nullptr));
+    EXPECT_TRUE(commandListImmediate.getCmdContainer().getResidencyContainer().empty());
+}
+
+HWTEST_F(CommandListExecuteImmediate, givenNoGpuHangWhenFlushFailsThenResidencyContainerIsKeptForNextFlush) {
+    std::unique_ptr<L0::CommandList> commandList;
+    const ze_command_queue_desc_t desc = {};
+    ze_result_t returnValue;
+    commandList.reset(CommandList::createImmediate(device, &desc, false, NEO::EngineGroupType::renderCompute, returnValue));
+    auto &commandListImmediate = static_cast<MockCommandListImmediate<FamilyType::gfxCoreFamily> &>(*commandList);
+
+    MockGraphicsAllocation allocation;
+    commandListImmediate.getCmdContainer().addToResidencyContainer(&allocation);
+
+    auto &commandStreamReceiver = neoDevice->getUltCommandStreamReceiver<FamilyType>();
+    commandStreamReceiver.flushReturnValue = SubmissionStatus::failed;
+    commandStreamReceiver.isGpuHangDetectedReturnValue = false;
+    EXPECT_EQ(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, commandListImmediate.executeCommandListImmediateWithFlushTask(false, false, false, NEO::AppendOperations::nonKernel, false, false, nullptr, nullptr));
+    auto &residencyContainer = commandListImmediate.getCmdContainer().getResidencyContainer();
+    EXPECT_NE(residencyContainer.end(), std::find(residencyContainer.begin(), residencyContainer.end(), &allocation));
+    commandListImmediate.getCmdContainer().clearResidencyContainer();
+}
+
 HWTEST_F(CommandListExecuteImmediate, givenFailedFlushWhenNextFlushSucceedsThenSubmittedCommandsEndWithSingleBatchBufferEnd) {
     using MI_BATCH_BUFFER_END = typename FamilyType::MI_BATCH_BUFFER_END;
 
@@ -578,7 +614,7 @@ HWTEST_F(CommandListTest, givenCooperativeDescriptorWithTrueValueWhenObtainLaunc
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
-    ze_result_t result = commandList->obtainLaunchParamsFromExtensions(desc, launchParams, nullptr);
+    ze_result_t result = commandList->obtainLaunchParamsFromExtensions(desc, launchParams);
     EXPECT_EQ(ZE_RESULT_SUCCESS, result);
     EXPECT_TRUE(launchParams.isCooperative);
 }
@@ -597,7 +633,7 @@ HWTEST_F(CommandListTest, givenUnrecognizedDescriptorWhenObtainLaunchParamsFromE
     {
         DebugManagerStateRestore restorer{};
         debugManager.flags.PrintDebugMessages.set(true);
-        ze_result_t result = commandList->obtainLaunchParamsFromExtensions(&baseDesc, launchParams, nullptr);
+        ze_result_t result = commandList->obtainLaunchParamsFromExtensions(&baseDesc, launchParams);
         EXPECT_EQ(ZE_RESULT_ERROR_UNSUPPORTED_FEATURE, result);
     }
     std::string output = capture.getCapturedStderr();
@@ -1075,6 +1111,39 @@ HWTEST_F(CommandListTest, given4GBOrGreater3dDstRegionWhenAppendMemoryCopyRegion
     EXPECT_EQ(sizeof(uint64_t) * 3, passedArgSizeDstOrigin);
     EXPECT_EQ(sizeof(uint64_t) * 2, passedArgSizeSrcPitch);
     EXPECT_EQ(sizeof(uint64_t) * 2, passedArgSizeDstPitch);
+}
+
+HWTEST2_F(CommandListTest, givenImmediateCommandListWhenCopyingBetweenImageAndMemoryThenEachCopyIsFlushedOnce, ImageSupport) {
+    DebugManagerStateRestore restorer;
+    debugManager.flags.EnableCopyWithStagingBuffers.set(0);
+
+    for (auto builtIn : {ImageBuiltIn::copyBufferToImage3dBytes, ImageBuiltIn::copyImage3dToBufferBytes}) {
+        auto kernel = device->getBuiltinFunctionsLib()->getImageFunction(builtIn, getDefaultBuiltInMode());
+        static_cast<Mock<::L0::KernelImp> *>(kernel)->setArgRedescribedImageCallBase = false;
+    }
+
+    ze_command_queue_desc_t queueDesc = {};
+    auto queue = std::make_unique<Mock<CommandQueue>>(device, device->getNEODevice()->getDefaultEngine().commandStreamReceiver, &queueDesc);
+    MockCommandListImmediateHw<FamilyType::gfxCoreFamily> cmdList;
+    cmdList.cmdQImmediate = queue.get();
+    cmdList.initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+
+    ze_image_desc_t zeDesc = {};
+    zeDesc.stype = ZE_STRUCTURE_TYPE_IMAGE_DESC;
+    auto imageHw = std::make_unique<WhiteBox<::L0::ImageCoreFamily<FamilyType::gfxCoreFamily>>>();
+    imageHw->initialize(device, &zeDesc);
+
+    alignas(MemoryConstants::cacheLineSize) uint8_t hostData[MemoryConstants::cacheLineSize] = {};
+    ze_image_region_t region = {0, 0, 0, 1, 1, 1};
+    CmdListMemoryCopyParams copyParams = {};
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyFromMemory(imageHw->toHandle(), hostData, &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(1u, cmdList.executeCommandListImmediateWithFlushTaskCalledCount);
+
+    EXPECT_EQ(ZE_RESULT_SUCCESS, cmdList.appendImageCopyToMemory(hostData, imageHw->toHandle(), &region, nullptr, 0, nullptr, copyParams));
+    EXPECT_EQ(2u, cmdList.executeCommandListImmediateWithFlushTaskCalledCount);
+
+    cmdList.getCsr(false)->getInternalAllocationStorage()->getTemporaryAllocations().freeAllGraphicsAllocations(device->getNEODevice());
 }
 
 HWTEST2_F(CommandListTest, givenComputeCommandListWhenCopyFromImageToImageTheBuiltinFlagIsSet, ImageSupport) {
@@ -2024,7 +2093,7 @@ HWTEST_F(CommandListTest, givenComputeCommandListWhenMemoryCopyInUsmDeviceAlloca
     context->freeMem(dstBuffer);
 }
 
-HWTEST_F(CommandListTest, givenComputeCommandListWhenMemoryCopyWithReservedDeviceAllocationThenResidencyContainerHasNoUntouchedMappedAllocations) {
+HWTEST_F(CommandListTest, givenComputeCommandListWhenMemoryCopyWithReservedDeviceAllocationThenMappedPhysicalAllocationsAreNotAddedToResidencyContainer) {
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
 
@@ -2047,28 +2116,20 @@ HWTEST_F(CommandListTest, givenComputeCommandListWhenMemoryCopyWithReservedDevic
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
     res = context->mapVirtualMem(dstBuffer, size, phPhysicalMemory, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
-    void *offsetAddress = reinterpret_cast<void *>(reinterpret_cast<uint64_t>(dstBuffer) + size);
+    void *offsetAddress = ptrOffset(dstBuffer, size);
     res = context->mapVirtualMem(offsetAddress, size, phPhysicalMemory2, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
 
     void *srcPtr = reinterpret_cast<void *>(0x1234);
 
-    auto isPhys2Resident = [&](auto &cmdList) {
-        for (auto alloc : cmdList->getCmdContainer().getResidencyContainer()) {
-            if (alloc && alloc->getGpuAddress() == reinterpret_cast<uint64_t>(offsetAddress)) {
-                return true;
-            }
-        }
-        return false;
+    commandList->appendMemoryCopy(dstBuffer, srcPtr, 2 * size, nullptr, 0, nullptr, copyParams);
+
+    auto isMappedPhysicalAllocation = [&](const NEO::GraphicsAllocation *alloc) {
+        return alloc && (alloc->getGpuAddress() == reinterpret_cast<uint64_t>(dstBuffer) ||
+                         alloc->getGpuAddress() == reinterpret_cast<uint64_t>(offsetAddress));
     };
-
-    commandList->appendMemoryCopy(dstBuffer, srcPtr, size, nullptr, 0, nullptr, copyParams);
-    EXPECT_FALSE(isPhys2Resident(commandList));
-
-    auto commandList2 = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
-    commandList2->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
-    commandList2->appendMemoryCopy(dstBuffer, srcPtr, 2 * size, nullptr, 0, nullptr, copyParams);
-    EXPECT_TRUE(isPhys2Resident(commandList2));
+    const auto &residencyContainer = commandList->getCmdContainer().getResidencyContainer();
+    EXPECT_TRUE(std::none_of(residencyContainer.begin(), residencyContainer.end(), isMappedPhysicalAllocation));
 
     res = context->unMapVirtualMem(dstBuffer, size);
     EXPECT_EQ(ZE_RESULT_SUCCESS, res);
@@ -2252,32 +2313,20 @@ struct CommandListReservationResidencyTest : CommandListTest {
     std::vector<NEO::GraphicsAllocation *> chunkAllocations;
 };
 
-HWTEST_F(CommandListReservationResidencyTest, givenReservationWithManyDeviceMappingsWhenResolvingAlignedAllocationThenOnlyTouchedChunksAreAddedToResidency) {
+HWTEST_F(CommandListReservationResidencyTest, givenReservationWithManyDeviceMappingsWhenResolvingAlignedAllocationAcrossChunksThenNoChunksAreAddedToResidency) {
     constexpr size_t deviceChunkSize = MemoryConstants::pageSize64k;
     constexpr size_t chunkCount = 8u;
     reserveAndMapChunks(deviceChunkSize, chunkCount, 0u);
     ASSERT_EQ(chunkCount, chunkAllocations.size());
 
-    struct {
-        size_t offset;
-        size_t size;
-        size_t firstChunk;
-        size_t lastChunk;
-    } testCases[] = {
-        {3 * deviceChunkSize + MemoryConstants::pageSize, MemoryConstants::pageSize, 3, 3},
-        {3 * deviceChunkSize + deviceChunkSize / 2, deviceChunkSize, 3, 4},
-        {3 * deviceChunkSize + deviceChunkSize / 2, 2 * deviceChunkSize, 3, 5},
-    };
-
     auto commandList = std::make_unique<WhiteBox<::L0::CommandListCoreFamily<FamilyType::gfxCoreFamily>>>();
     commandList->initialize(device, NEO::EngineGroupType::renderCompute, 0u);
+    commandList->getCmdContainer().clearResidencyContainer();
 
-    for (const auto &testCase : testCases) {
-        commandList->getCmdContainer().clearResidencyContainer();
-        auto outData = commandList->resolveAlignedAllocation(device, ptrOffset(reservedBuffer, testCase.offset), testCase.size, nullptr, {});
-        commandList->getCmdContainer().addToResidencyContainer(outData.alloc);
-        expectOnlyChunksResident(*commandList, testCase.firstChunk, testCase.lastChunk);
-    }
+    auto outData = commandList->resolveAlignedAllocation(device, ptrOffset(reservedBuffer, 3 * deviceChunkSize + deviceChunkSize / 2), 2 * deviceChunkSize, nullptr, {});
+    commandList->getCmdContainer().addToResidencyContainer(outData.alloc);
+
+    EXPECT_TRUE(commandList->getCmdContainer().getResidencyContainer().empty());
 }
 
 HWTEST_F(CommandListReservationResidencyTest, givenReservationWithHostMappingsWhenResolvingAlignedAllocationAcrossChunkBoundaryThenOnlyTouchedChunksAreAddedToResidency) {

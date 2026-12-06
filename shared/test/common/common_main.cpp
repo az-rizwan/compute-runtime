@@ -9,38 +9,43 @@
 #include "shared/source/device/device.h"
 #include "shared/source/gmm_helper/gmm_helper.h"
 #include "shared/source/gmm_helper/gmm_interface.h"
-#include "shared/source/helpers/api_specific_config.h"
+#include "shared/source/helpers/non_copyable_or_moveable.h"
 #include "shared/source/helpers/product_config_helper.h"
 #include "shared/source/helpers/stdio.h"
 #include "shared/source/helpers/string.h"
 #include "shared/source/utilities/allocation_logger.h"
 #include "shared/source/utilities/cpu_info.h"
-#include "shared/source/utilities/debug_settings_reader.h"
+#include "shared/source/utilities/io_functions.h"
 #include "shared/source/utilities/logger.h"
 #include "shared/test/common/helpers/custom_event_listener.h"
-#include "shared/test/common/helpers/debug_variables_listener.h"
 #include "shared/test/common/helpers/default_hw_info.inl"
-#include "shared/test/common/helpers/memory_leak_listener.h"
+#include "shared/test/common/helpers/inject_debug_keys.h"
 #include "shared/test/common/helpers/mock_sip_listener.h"
+#include "shared/test/common/helpers/skipped_aub_test_file_remover.h"
 #include "shared/test/common/helpers/test_files.h"
 #include "shared/test/common/helpers/ult_hw_config.inl"
-#include "shared/test/common/helpers/virtual_file_system_listener.h"
+#include "shared/test/common/helpers/ult_main_helpers.h"
+#include "shared/test/common/helpers/ult_output_guard_listener.h"
+#include "shared/test/common/helpers/variable_backup.h"
 #include "shared/test/common/libult/signal_utils.h"
+#include "shared/test/common/mocks/mock_builtin_binaries.h"
 #include "shared/test/common/mocks/mock_compilers.h"
 #include "shared/test/common/mocks/mock_gmm_client_context.h"
 #include "shared/test/common/mocks/mock_os_thread.h"
 #include "shared/test/common/mocks/mock_sip.h"
-#include "shared/test/common/test_stats.h"
 #include "shared/test/common/tests_configuration.h"
 
 #include "gtest/gtest.h"
 #include "hw_cmds_default.h"
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <thread>
 #if !defined(__linux__)
 #include <regex>
@@ -52,8 +57,6 @@
 #include "shared/test/common/helpers/mock_file_io.h"
 
 namespace NEO {
-extern std::map<std::string, std::stringstream> virtualFileList;
-extern std::map<std::string, std::stringstream> virtualFileListTestKernelsOnly;
 
 namespace PagaFaultManagerTestConfig {
 bool disabled = false;
@@ -84,6 +87,19 @@ bool checkAubTestsExecutionPathValidity() {
     }
     return valid;
 }
+
+struct RealIoFunctionsScope : NonCopyableAndNonMovableClass {
+    VariableBackup<IoFunctions::fopenFuncPtr> fopenBackup{&IoFunctions::fopenPtr, [](const char *filename, const char *mode) -> FILE * {
+                                                              FILE *pFile = nullptr;
+                                                              fopen_s(&pFile, filename, mode);
+                                                              return pFile;
+                                                          }};
+    VariableBackup<IoFunctions::fseekFuncPtr> fseekBackup{&IoFunctions::fseekPtr, &fseek};
+    VariableBackup<IoFunctions::ftellFuncPtr> ftellBackup{&IoFunctions::ftellPtr, &ftell};
+    VariableBackup<IoFunctions::freadFuncPtr> freadBackup{&IoFunctions::freadPtr, &fread};
+    VariableBackup<IoFunctions::fcloseFuncPtr> fcloseBackup{&IoFunctions::fclosePtr, &fclose};
+    VariableBackup<IoFunctions::getenvFuncPtr> getenvBackup{&IoFunctions::getenvPtr, &getenv};
+};
 
 } // namespace NEO
 
@@ -177,12 +193,9 @@ int main(int argc, char **argv) {
                        << std::hex << 5;
 #endif
     int retVal = 0;
-    bool useDefaultListener = false;
+    UltCommandLineOptions ultOptions;
     bool enableAbrt = true;
     bool enableSegv = true;
-    bool showTestStats = false;
-    bool dumpTestStats = false;
-    std::string dumpTestStatsFileName = "";
     applyWorkarounds();
     applyCommonWorkarounds();
 
@@ -229,19 +242,10 @@ int main(int argc, char **argv) {
     auto baseTestFilesApiSpecific = testFilesApiSpecific;
 
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp("--disable_default_listener", argv[i])) {
-            useDefaultListener = false;
-        } else if (!strcmp("--enable_default_listener", argv[i])) {
-            useDefaultListener = true;
-        } else if (!strcmp("--disable_alarm", argv[i])) {
-            enableAlarm = false;
-        } else if (!strcmp("--show_test_stats", argv[i])) {
-            showTestStats = true;
-        } else if (!strcmp("--dump_test_stats", argv[i])) {
-            dumpTestStats = true;
-            ++i;
-            dumpTestStatsFileName = std::string(argv[i]);
-        } else if (!strcmp("--disable_pagefaulting_tests", argv[i])) { // disable tests which raise page fault signal during execution
+        if (parseCommonUltOption(argc, argv, i, ultOptions, enableAlarm)) {
+            continue;
+        }
+        if (!strcmp("--disable_pagefaulting_tests", argv[i])) { // disable tests which raise page fault signal during execution
             NEO::PagaFaultManagerTestConfig::disabled = true;
         } else if (!strcmp("--tbx", argv[i])) {
             if (isAubTestMode(testMode)) {
@@ -317,10 +321,8 @@ int main(int argc, char **argv) {
         } else if (!strcmp("--generate_random_inputs", argv[i])) {
             generateRandomInput = true;
         } else if (!strcmp("--read-config", argv[i]) && isAubTestMode(testMode)) {
-            if (debugManager.registryReadAvailable()) {
-                debugManager.setReaderImpl(SettingsReader::create(ApiSpecificConfig::getRegistryPath()));
-                debugManager.injectSettingsFromReader();
-            }
+            RealIoFunctionsScope realIoFunctionsScope;
+            readDebugSettingsFromConfig(debugManager);
         } else if (!strcmp("--dump_buffer_format", argv[i]) && isAubTestMode(testMode)) {
             ++i;
             std::string dumpBufferFormat(argv[i]);
@@ -349,7 +351,6 @@ int main(int argc, char **argv) {
     }
 
     auto &listeners = ::testing::UnitTest::GetInstance()->listeners();
-    auto defaultListener = listeners.default_result_printer();
 
     defaultHwInfo = std::make_unique<HardwareInfo>();
 
@@ -416,27 +417,23 @@ int main(int argc, char **argv) {
 
         *defaultHwInfo = hwInfoForTests;
 
-        if (!useDefaultListener) {
-            if (!customEventListener) {
-                customEventListener = new CCustomEventListener(defaultListener);
-            }
-            customEventListener->setHwPrefix(hardwarePrefix[productFamily]);
-        }
-
         if (!ultListenersInitialized) {
-            if (!useDefaultListener) {
-                listeners.Release(defaultListener);
-
-                listeners.Append(customEventListener);
+            if (!ultOptions.useDefaultListener) {
+                customEventListener = replaceDefaultResultPrinter(listeners);
+                listeners.Append(new UltOutputGuardListener(!isAubTestMode(testMode), ultOptions.allowOutput));
             }
 
             listeners.Append(new MockSipListener);
-            listeners.Append(new MemoryLeakListener);
-            listeners.Append(new DebugVariablesListener);
-            listeners.Append(new NEO::VirtualFileSystemListener);
+            appendCommonUltListeners(listeners);
+            if (testMode == TestMode::aubTests || testMode == TestMode::aubTestsWithTbx) {
+                listeners.Append(new SkippedAubTestFileRemover);
+            }
 
             addUltListener(listeners);
             ultListenersInitialized = true;
+        }
+        if (customEventListener) {
+            customEventListener->setHwPrefix(hardwarePrefix[productFamily]);
         }
 
         setupExternalDependencies();
@@ -450,6 +447,10 @@ int main(int argc, char **argv) {
             memcpy_s(mockBuiltInIrPlaceholder, sizeof(mockBuiltInIrPlaceholder), NEO::spirvMagic.data(), NEO::spirvMagic.size());
             fclDebugVars.binaryToReturn = mockBuiltInIrPlaceholder;
             fclDebugVars.binaryToReturnSize = sizeof(mockBuiltInIrPlaceholder);
+
+            static auto mockSipStateSaveAreaHeader = MockSipData::createStateSaveAreaHeaderV3WithoutHeapless();
+            igcDebugVars.stateSaveAreaHeaderToReturn = mockSipStateSaveAreaHeader.data();
+            igcDebugVars.stateSaveAreaHeaderToReturnSize = mockSipStateSaveAreaHeader.size();
 
             NEO::fclPushDebugVars(fclDebugVars);
             NEO::igcPushDebugVars(igcDebugVars);
@@ -494,15 +495,7 @@ int main(int argc, char **argv) {
         }
 
         {
-            VariableBackup<decltype(NEO::IoFunctions::fopenPtr)> mockFopenSetter(&NEO::IoFunctions::fopenPtr, [](const char *filename, const char *mode) -> FILE * {
-                FILE *pFile = nullptr;
-                fopen_s(&pFile, filename, mode);
-                return pFile;
-            });
-            VariableBackup<decltype(NEO::IoFunctions::fseekPtr)> mockFseekSetter(&NEO::IoFunctions::fseekPtr, [](FILE *stream, long int offset, int origin) -> int { return fseek(stream, offset, origin); });
-            VariableBackup<decltype(NEO::IoFunctions::ftellPtr)> mockFtellSetter(&NEO::IoFunctions::ftellPtr, [](FILE *stream) -> long int { return ftell(stream); });
-            VariableBackup<decltype(NEO::IoFunctions::freadPtr)> mockFreadSetter(&NEO::IoFunctions::freadPtr, [](void *ptr, size_t size, size_t count, FILE *stream) -> size_t { return fread(ptr, size, count, stream); });
-            VariableBackup<decltype(NEO::IoFunctions::fclosePtr)> mockFcloseSetter(&NEO::IoFunctions::fclosePtr, [](FILE *stream) -> int { return fclose(stream); });
+            RealIoFunctionsScope realIoFunctionsScope;
             if (isAubTestMode(testMode)) {
                 for (const std::string binaryFileCommonName : {"simple_kernels", "CopyBuffer_simd32",
                                                                "stateless_kernel", "simple_nonuniform", "CopyBuffer_simd8", "CopyBuffer_simd16",
@@ -528,21 +521,26 @@ int main(int argc, char **argv) {
             }
         }
 
+        std::optional<DebugVariables> flagsBeforeDebugKeys;
+        if (!isAubTestMode(testMode)) {
+            MockBuiltinBinaries::registerForDevice(hwInfoForTests);
+        } else {
+            std::string debugKeysEnvNamePrefix = std::string("NEO_AUB_TESTS_") + hardwarePrefix[productFamily] + "_";
+            std::transform(debugKeysEnvNamePrefix.begin(), debugKeysEnvNamePrefix.end(), debugKeysEnvNamePrefix.begin(), ::toupper);
+            flagsBeforeDebugKeys = debugManager.flags;
+            VariableBackup<decltype(NEO::IoFunctions::getenvPtr)> getenvBackup(&NEO::IoFunctions::getenvPtr, &getenv);
+            injectDebugKeys(debugManager.flags, debugKeysEnvNamePrefix);
+        }
+
         retVal = RUN_ALL_TESTS();
+        if (flagsBeforeDebugKeys) {
+            debugManager.flags = *flagsBeforeDebugKeys;
+        }
         cleanupSignals();
 
         virtualFileListTestKernelsOnly.clear();
 
-        if (showTestStats) {
-            std::cout << getTestStats() << std::endl;
-        }
-
-        if (dumpTestStats) {
-            std::ofstream dumpTestStatsFile;
-            dumpTestStatsFile.open(dumpTestStatsFileName);
-            dumpTestStatsFile << getTestStatsJson();
-            dumpTestStatsFile.close();
-        }
+        reportTestStats(ultOptions);
         cleanTestHelpers();
 
         if (retVal != 0) {

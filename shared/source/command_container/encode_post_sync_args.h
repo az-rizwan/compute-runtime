@@ -25,12 +25,12 @@ struct EncodePostSyncArgs {
     uint64_t inOrderIncrementGpuAddress = 0;
     uint64_t inOrderIncrementValue = 0;
     uint64_t dummyPostSyncAddress = 0;
+    uint32_t inOrderHostCounterSlot = 0;
     Device *device = nullptr;
     NEO::InOrderExecInfo *inOrderExecInfo = nullptr;
     NEO::TagNodeBase *tsNode = nullptr;
     bool dcFlushEnable = false;
     bool interruptEvent = false;
-    bool isCounterBasedEvent = false;
     bool isFlushL3ForExternalAllocationRequired = false;
     bool isFlushL3ForHostUsmRequired = false;
     bool isHostScopeSignalEvent = false;

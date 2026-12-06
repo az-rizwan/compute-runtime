@@ -22,8 +22,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
-#include <unordered_map>
 #include <vector>
 
 static_assert(IsCompliantWithDdiHandlesExt<_ze_driver_handle_t>);
@@ -72,6 +70,8 @@ class DriverHandle : public BaseDriver, public NEO::NonCopyableAndNonMovableClas
     ze_result_t getExtensionFunctionAddress(const char *pFuncName, void **pfunc) override;
     MOCKABLE_VIRTUAL ze_result_t getExtensionProperties(uint32_t *pCount,
                                                         ze_driver_extension_properties_t *pExtensionProperties);
+    std::vector<std::pair<std::string, uint32_t>> getStandardExtensions() const;
+    std::vector<std::pair<std::string, uint32_t>> getExperimentalExtensions() const;
 
     MOCKABLE_VIRTUAL NEO::MemoryManager *getMemoryManager();
     MOCKABLE_VIRTUAL void setMemoryManager(NEO::MemoryManager *memoryManager);
@@ -138,9 +138,9 @@ class DriverHandle : public BaseDriver, public NEO::NonCopyableAndNonMovableClas
     MOCKABLE_VIRTUAL ze_result_t getErrorDescription(const char **ppString);
     MOCKABLE_VIRTUAL ze_result_t clearErrorDescription();
 
-    MOCKABLE_VIRTUAL void *importFdHandle(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory, uint64_t physicalOffset);
-    MOCKABLE_VIRTUAL void *importFdHandles(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, const std::vector<NEO::osHandle> &handles, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &mappedPeerAllocData, bool compressedMemory, const std::vector<uint64_t> &physicalOffsets);
-    MOCKABLE_VIRTUAL std::pair<NEO::GraphicsAllocation *, void *> importNTHandle(ze_device_handle_t hDevice, void *handle, const void *name, NEO::ExternalMemoryType type, size_t size, NEO::AllocationType allocationType, bool isHostIpcAllocation, uint32_t parentProcessId, bool compressedMemory, uint64_t physicalOffset);
+    MOCKABLE_VIRTUAL void *importFdHandle(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, uint64_t handle, NEO::AllocationType allocationType, bool isHostIpcAllocation, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &importedAllocData, bool compressedMemory, uint64_t physicalOffset);
+    MOCKABLE_VIRTUAL void *importFdHandles(NEO::Device *neoDevice, ze_ipc_memory_flags_t flags, const std::vector<NEO::osHandle> &handles, void *basePointer, NEO::GraphicsAllocation **pAlloc, NEO::SvmAllocationData &importedAllocData, bool compressedMemory, const std::vector<uint64_t> &physicalOffsets);
+    MOCKABLE_VIRTUAL std::pair<NEO::GraphicsAllocation *, void *> importNTHandle(ze_device_handle_t hDevice, void *handle, const void *name, NEO::ExternalMemoryType type, size_t size, NEO::AllocationType allocationType, bool isHostIpcAllocation, uint32_t parentProcessId, bool compressedMemory, uint64_t physicalOffset, NEO::SvmAllocationData &importedAllocData);
     MOCKABLE_VIRTUAL bool initializeIpcSocketServer();
     MOCKABLE_VIRTUAL bool registerIpcHandleWithServer(uint64_t handleId, int fd);
 
@@ -158,6 +158,8 @@ class DriverHandle : public BaseDriver, public NEO::NonCopyableAndNonMovableClas
     void initDeviceUsmAllocPool(NEO::Device &device, bool multiDevice);
     void initDeviceUsmAllocPoolOnce();
     void initUsmPooling();
+    uint64_t getRecycledDeviceMemorySize(NEO::Device &device);
+    bool releaseRecycledDeviceMemory(NEO::Device &device);
     NEO::UsmMemAllocPoolsFacade::CustomCleanupFn getPoolCleanupFn();
     NEO::PeerAllocationsFn getPeerAllocationsFn();
     NEO::UsmPoolLookupResult getHostUsmPoolOwningPtr(const void *ptr);
@@ -180,8 +182,8 @@ class DriverHandle : public BaseDriver, public NEO::NonCopyableAndNonMovableClas
 
     std::mutex rtasLock;
 
-    // Spec extensions
-    static const std::vector<std::pair<std::string, uint32_t>> extensionsSupported;
+    static const std::vector<std::pair<std::string, uint32_t>> standardExtensions;
+    static const std::vector<std::pair<std::string, uint32_t>> experimentalExtensions;
 
     uint64_t uuidTimestamp = 0u;
     unsigned int pid = 0;
@@ -224,11 +226,6 @@ class DriverHandle : public BaseDriver, public NEO::NonCopyableAndNonMovableClas
     bool enableIpcHandleSharingByDefault = true;
     std::once_flag hostUsmPoolOnceFlag;
     std::once_flag deviceUsmPoolOnceFlag;
-
-    // Error messages per thread, variable initialized / destroyed per thread,
-    // not based on the lifetime of the object of a class.
-    std::unordered_map<std::thread::id, std::string> errorDescs;
-    std::mutex errorDescsMutex;
 
     ze_context_handle_t getDefaultContext() const {
         return defaultContext;

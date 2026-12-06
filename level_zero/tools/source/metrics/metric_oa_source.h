@@ -39,8 +39,9 @@ class OaMetricSourceImp : public MetricSource {
     Device &getDevice();
     MetricsLibrary &getMetricsLibrary();
     MetricEnumeration &getMetricEnumeration();
-    MetricStreamer *getMetricStreamer();
-    void setMetricStreamer(MetricStreamer *pMetricStreamer);
+    MetricStreamer *getMetricStreamer(const uint32_t domain) const;
+    void setMetricStreamer(const uint32_t domain, MetricStreamer *pMetricStreamer);
+    bool isOaOrOaMertMetricStreamerOpen() const;
     std::unique_ptr<MetricsLibrary> &getMetricsLibraryObject() { return metricsLibrary; }
     std::unique_ptr<MetricEnumeration> &getMetricEnumerationObject() { return metricEnumeration; }
 
@@ -78,6 +79,10 @@ class OaMetricSourceImp : public MetricSource {
                                     zet_intel_metric_calculation_operation_exp_handle_t *phCalculationOperation) override {
         return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
     }
+    ze_result_t getMetricTypeIpBits(uint32_t *pApiCount, zet_intel_metric_type_ip_bits_exp_t *pMetricTypeIpBits) override {
+        *pApiCount = 0;
+        return ZE_RESULT_SUCCESS;
+    }
     bool canDisable() override;
     ze_result_t initMetricScopes(MetricDeviceContext &metricDeviceContext) override;
     ze_result_t getTimerResolution(uint64_t &resolution);
@@ -90,7 +95,7 @@ class OaMetricSourceImp : public MetricSource {
     const MetricDeviceContext &metricDeviceContext;
     std::unique_ptr<MetricEnumeration> metricEnumeration;
     std::unique_ptr<MetricsLibrary> metricsLibrary;
-    MetricStreamer *pMetricStreamer = nullptr;
+    std::map<uint32_t, MetricStreamer *> metricStreamers{};
     bool useCompute = false;
     std::unique_ptr<MultiDomainDeferredActivationTracker> activationTracker{};
     void getTimestampValidBits(uint64_t &validBits);

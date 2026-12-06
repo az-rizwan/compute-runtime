@@ -162,7 +162,7 @@ void ClDevice::initializeCaps() {
         deviceInfo.packedYuvExtension = true;
     }
 
-    auto sharingAllowed = (getNumGenericSubDevices() <= 1u) && hwInfo.caps.sharingWith3dOrMediaAllowed;
+    auto sharingAllowed = (getNumGenericSubDevices() <= 1u) && hwInfo.capabilityTable.supportsImages;
     if (sharingAllowed) {
         deviceExtensions += sharingFactory.getExtensions(getDriverInfo());
     }
@@ -184,6 +184,10 @@ void ClDevice::initializeCaps() {
 
     if (CommandBuffer::isSupported()) {
         deviceExtensions += "cl_khr_command_buffer ";
+    }
+
+    if (isPeerAccessExtensionSupported()) {
+        deviceExtensions += "cl_intel_peer_access ";
     }
 
     deviceExtensions += "cl_intel_level_zero_interop ";

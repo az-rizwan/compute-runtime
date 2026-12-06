@@ -1280,9 +1280,8 @@ const std::map<std::string, std::map<std::string, uint64_t>> *SysmanProductHelpe
 }
 
 template <>
-bool SysmanProductHelperHw<gfxProduct>::isPmtBasedPowerSupported(zes_power_domain_t powerDomain) {
-    // Card and Package energy counters are read from hwmon
-    return (powerDomain == ZES_POWER_DOMAIN_GPU) || (powerDomain == ZES_POWER_DOMAIN_MEMORY);
+bool SysmanProductHelperHw<gfxProduct>::isPmtBasedPowerSupported() {
+    return true;
 }
 
 template <>
@@ -1471,6 +1470,24 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getPciStats(zes_pci_stats_t *pSta
     return result;
 };
 
+static ze_result_t readHwmonTemperatureFromSysfs(LinuxSysmanImp *pLinuxSysmanImp, NodeName temperatureNode, uint32_t subdeviceId, double *pTemperature) {
+    const bool isSubdevice = pLinuxSysmanImp->getSubDeviceCount() > 0;
+    const std::string temperatureFile = pLinuxSysmanImp->getIntelGraphicsHwmonFile(subdeviceId, isSubdevice, temperatureNode);
+    if (temperatureFile.empty()) {
+        return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;
+    }
+
+    int32_t temperature = 0;
+    const ze_result_t result = pLinuxSysmanImp->getSysmanKmdInterface()->getFsAccess()->read(temperatureFile, temperature);
+    if (result != ZE_RESULT_SUCCESS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): FsAccess->read() failed to read %s and returning error:0x%x \n", NEO_FUNCTION_NAME, temperatureFile.c_str(), result);
+        return result;
+    }
+
+    *pTemperature = static_cast<double>(temperature) / milliFactor;
+    return ZE_RESULT_SUCCESS;
+}
+
 static ze_result_t readGpuMaxTemperature(const std::map<std::string, uint64_t> &keyOffsetMap, std::unordered_map<std::string, std::string> &keyTelemInfoMap,
                                          double *pTemperature) {
     uint32_t gpuMaxTemperature = 0;
@@ -1486,6 +1503,11 @@ static ze_result_t readGpuMaxTemperature(const std::map<std::string, uint64_t> &
 
 template <>
 ze_result_t SysmanProductHelperHw<gfxProduct>::getGpuMaxTemperature(LinuxSysmanImp *pLinuxSysmanImp, double *pTemperature, uint32_t subdeviceId) {
+    const ze_result_t hwmonResult = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::gpuTemperature, subdeviceId, pTemperature);
+    if (hwmonResult != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        return hwmonResult;
+    }
+
     std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
     std::map<std::string, uint64_t> keyOffsetMap;
     std::unordered_map<std::string, std::string> keyTelemInfoMap;
@@ -1525,6 +1547,11 @@ static ze_result_t readMemoryMaxTemperature(const std::map<std::string, uint64_t
 
 template <>
 ze_result_t SysmanProductHelperHw<gfxProduct>::getMemoryMaxTemperature(LinuxSysmanImp *pLinuxSysmanImp, double *pTemperature, uint32_t subdeviceId) {
+    const ze_result_t hwmonResult = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::memoryTemperature, subdeviceId, pTemperature);
+    if (hwmonResult != ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        return hwmonResult;
+    }
+
     std::string &rootPath = pLinuxSysmanImp->getPciRootPath();
     std::map<std::string, uint64_t> keyOffsetMap;
     std::unordered_map<std::string, std::string> keyTelemInfoMap;
@@ -1561,19 +1588,30 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getGlobalMaxTemperature(LinuxSysm
     }
 
     double gpuMaxTemperature = 0;
-    result = readGpuMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuMaxTemperature);
+    result = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::gpuTemperature, subdeviceId, &gpuMaxTemperature);
+    if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        result = readGpuMaxTemperature(keyOffsetMap, keyTelemInfoMap, &gpuMaxTemperature);
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
 
     double memoryMaxTemperature = 0;
-    result = readMemoryMaxTemperature(keyOffsetMap, keyTelemInfoMap, &memoryMaxTemperature);
+    result = readHwmonTemperatureFromSysfs(pLinuxSysmanImp, NodeName::memoryTemperature, subdeviceId, &memoryMaxTemperature);
+    if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        result = readMemoryMaxTemperature(keyOffsetMap, keyTelemInfoMap, &memoryMaxTemperature);
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
 
     double vrMaxTemperature = 0;
     result = readVoltageRegulatorMaxTemperature(keyOffsetMap, keyTelemInfoMap, &vrMaxTemperature);
+    if (result == ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS) {
+        PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "%s(): No permission to read voltage regulator temperature, reporting max of GPU and memory temperatures \n", NEO_FUNCTION_NAME);
+        *pTemperature = std::max(gpuMaxTemperature, memoryMaxTemperature);
+        return ZE_RESULT_SUCCESS;
+    }
     if (result != ZE_RESULT_SUCCESS) {
         return result;
     }
@@ -1914,13 +1952,20 @@ ze_result_t SysmanProductHelperHw<gfxProduct>::getPowerUsage(LinuxSysmanImp *pLi
 
     // Instantaneous power calculation
     if (pInstantPower != nullptr) {
-        uint64_t instantaneousPowerValue = 0;
         std::string key = "INSTANTANEOUS_POWER_CONTAINER"; // 64-bit container with Instantaneous power values at different bit offsets
-        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, instantaneousPowerValue);
+        uint32_t instantaneousPowerLower = 0;
+        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, 0, instantaneousPowerLower);
         if (result != ZE_RESULT_SUCCESS) {
             PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Instantaneous Power from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
             return result;
         }
+        uint32_t instantaneousPowerUpper = 0;
+        result = PlatformMonitoringTech::readValue(keyOffsetMap, keyTelemInfoMap[key], key, sizeof(uint32_t), instantaneousPowerUpper);
+        if (result != ZE_RESULT_SUCCESS) {
+            PRINT_STRING(NEO::debugManager.flags.PrintDebugMessages.get(), stderr, "Error@ %s(): Failed to read Instantaneous Power from Telemetry, returning error:0x%x \n", NEO_FUNCTION_NAME, result);
+            return result;
+        }
+        const uint64_t instantaneousPowerValue = (static_cast<uint64_t>(instantaneousPowerUpper) << 32) | instantaneousPowerLower;
 
         // Instantaneous power values are in U13.3 format (13 integer bits + 3 fractional bits = 16 bits) and in Watts
         if (powerDomain == ZES_POWER_DOMAIN_PACKAGE) {

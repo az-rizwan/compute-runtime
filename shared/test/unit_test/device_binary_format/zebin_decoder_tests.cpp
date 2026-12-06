@@ -521,6 +521,23 @@ TEST(ExtractZebinSections, GivenSpecConstantsValuesSectionThenCapturesItProperly
     ASSERT_EQ(1U, sections.specConstantsValuesSection.size());
 }
 
+TEST(DecodeSingleDeviceBinaryZebin, GivenMissingElfHeaderWhenDecodingThenReturnInvalidBinaryAndPreserveError) {
+    NEO::Elf::Elf<NEO::Elf::EI_CLASS_32> elf32;
+    NEO::Elf::Elf<NEO::Elf::EI_CLASS_64> elf64;
+    NEO::ProgramInfo programInfo;
+    const std::string elfError = "ELF decoding failed";
+    std::string errors = elfError;
+    std::string warnings;
+
+    EXPECT_EQ(NEO::DecodeError::invalidBinary, decodeZebin(programInfo, elf32, errors, warnings));
+    EXPECT_EQ(elfError, errors);
+    EXPECT_TRUE(warnings.empty());
+
+    EXPECT_EQ(NEO::DecodeError::invalidBinary, decodeZebin(programInfo, elf64, errors, warnings));
+    EXPECT_EQ(elfError, errors);
+    EXPECT_TRUE(warnings.empty());
+}
+
 TEST(DecodeSingleDeviceBinaryZebin, WhenZeInfoSectionIsEmptyThenEmitsWarning) {
     NEO::MockExecutionEnvironment mockExecutionEnvironment{};
     auto &gfxCoreHelper = mockExecutionEnvironment.rootDeviceEnvironments[0]->getHelper<NEO::GfxCoreHelper>();
@@ -2167,6 +2184,7 @@ kernels:
     EXPECT_EQ(Defaults::requiredSubGroupSize, execEnv.requiredSubGroupSize);
     EXPECT_EQ(Defaults::slmSize, execEnv.slmSize);
     EXPECT_EQ(Defaults::slmAllocMode, execEnv.slmAllocMode);
+    EXPECT_EQ(Defaults::crossThreadLoadSize, execEnv.crossThreadLoadSize);
     EXPECT_EQ(Defaults::subgroupIndependentForwardProgress, execEnv.subgroupIndependentForwardProgress);
     EXPECT_EQ(Defaults::requiredWorkGroupSize[0], execEnv.requiredWorkGroupSize[0]);
     EXPECT_EQ(Defaults::requiredWorkGroupSize[1], execEnv.requiredWorkGroupSize[1]);
@@ -2323,6 +2341,32 @@ kernels:
 
     verifySlmAllocMode(yamlMode0, NEO::Zebin::ZeInfo::Types::Kernel::ExecutionEnv::Constants::compilerResolved);
     verifySlmAllocMode(yamlMode1, NEO::Zebin::ZeInfo::Types::Kernel::ExecutionEnv::Constants::runtimeAdjusted);
+}
+
+TEST(ReadZeInfoExecutionEnvironment, GivenCrossThreadLoadSizeThenSetProperValue) {
+    NEO::ConstStringRef yaml = R"===(---
+kernels:
+  - name:            some_kernel
+    execution_env:
+        simd_size : 32
+        cross_thread_load_size : 128
+...
+)===";
+    std::string parserErrors;
+    std::string parserWarnings;
+    NEO::Yaml::YamlParser parser;
+    bool success = parser.parse(yaml, parserErrors, parserWarnings);
+    ASSERT_TRUE(success);
+    auto &execEnvNode = *parser.findNodeWithKeyDfs("execution_env");
+    std::string errors;
+    std::string warnings;
+    NEO::Zebin::ZeInfo::Types::Kernel::ExecutionEnv::ExecutionEnvBaseT execEnv{};
+
+    auto err = NEO::Zebin::ZeInfo::readZeInfoExecutionEnvironment(parser, execEnvNode, execEnv, "some_kernel", errors, warnings);
+    EXPECT_EQ(NEO::DecodeError::success, err);
+    EXPECT_TRUE(errors.empty()) << errors;
+    EXPECT_TRUE(warnings.empty()) << warnings;
+    EXPECT_EQ(128, execEnv.crossThreadLoadSize);
 }
 
 TEST(ReadZeInfoAttributes, GivenValidYamlEntriesThenSetProperMembers) {
@@ -4949,6 +4993,36 @@ TEST(DecodeZeInfoL1CachePolicyValueTest, givenZeInfoWithoutOrInvalidL1CachePolic
     EXPECT_EQ(L1CachePolicyUnknown, NEO::Zebin::ZeInfo::decodeZeInfoL1CachePolicyValue("@5\n"));
 }
 
+TEST(DecodeZebinTest, givenIgcaTargetInZeInfoWhenDecodingZebinThenItIsAccepted) {
+    for (const auto igcaTarget : {"15ra", "'15ra'", "abc"}) {
+        std::string errors, warnings;
+        ZebinTestData::ValidEmptyProgram zebin(std::string{"---\nversion : '"} + versionToString(NEO::Zebin::ZeInfo::zeInfoDecoderVersion) + "'\nigca_target : " + igcaTarget + ZebinTestData::ValidEmptyProgram<>::defaultZeInfo);
+        auto elf = NEO::Elf::decodeElf(zebin.storage, errors, warnings);
+
+        NEO::ProgramInfo programInfo;
+        EXPECT_EQ(NEO::DecodeError::success, decodeZebin(programInfo, elf, errors, warnings)) << igcaTarget;
+        EXPECT_TRUE(errors.empty()) << errors;
+    }
+}
+
+TEST(DecodeZeInfoIgcaTargetValueTest, givenZeInfoWhenExtractingIgcaTargetThenOnlyValidValueIsReturned) {
+    const auto zeInfoHeader = std::string{"---\nversion : '"} + versionToString(NEO::Zebin::ZeInfo::zeInfoDecoderVersion) + "'\n";
+    const std::pair<std::string, std::string> testCases[] = {
+        {zeInfoHeader + "igca_target : 40r\n", "40r"},
+        {zeInfoHeader + "igca_target : '15ra'\n", "15ra"},
+        {zeInfoHeader + "igca_target : \"60c\"\n", "60c"},
+        {zeInfoHeader + "igca_target : 10\n", "10"},
+        {zeInfoHeader, ""},
+        {zeInfoHeader + "igca_target : abc\n", ""},
+        {zeInfoHeader + "igca_target : '1/0'\n", ""},
+        {"", ""},
+        {"@5\n", ""},
+    };
+    for (const auto &[zeInfo, expectedIgcaTarget] : testCases) {
+        EXPECT_EQ(expectedIgcaTarget, NEO::Zebin::ZeInfo::decodeZeInfoIgcaTargetValue(zeInfo)) << zeInfo;
+    }
+}
+
 TEST(DecodeZebinTest, givenTextSectionThenTreatItAsExternalFunctions) {
     std::string errors, warnings;
     ZebinTestData::ValidEmptyProgram zebin;
@@ -5627,6 +5701,27 @@ TEST_F(decodeZeInfoKernelEntryTest, GivenArgTypeByPointerWithSlmAlignmentSetThen
     ASSERT_EQ(1u, kernelDescriptor->payloadMappings.explicitArgs.size());
     const auto &arg = kernelDescriptor->payloadMappings.explicitArgs[0].as<ArgDescPointer>();
     EXPECT_EQ(8, arg.requiredSlmAlignment);
+}
+
+TEST_F(decodeZeInfoKernelEntryTest, GivenArgTypeByPointerWithSlmAlignmentAbove255ThenPopulatesKernelDescriptor) {
+    ConstStringRef zeinfo = R"===(
+        kernels:
+            - name : some_kernel
+              execution_env:
+                simd_size: 32
+              payload_arguments:
+               - arg_type : arg_bypointer
+                 offset : 0
+                 size : 8
+                 arg_index	: 0
+                 addrmode	: slm
+                 slm_alignment: 8192
+)===";
+    auto res = decodeZeInfoKernelEntry(zeinfo);
+    EXPECT_EQ(NEO::DecodeError::success, res);
+    ASSERT_EQ(1u, kernelDescriptor->payloadMappings.explicitArgs.size());
+    const auto &arg = kernelDescriptor->payloadMappings.explicitArgs[0].as<ArgDescPointer>();
+    EXPECT_EQ(8192, arg.requiredSlmAlignment);
 }
 
 TEST_F(decodeZeInfoKernelEntryTest, GivenArgTypeEnqueuedLocalSizeWhenArgSizeValidThenPopulatesKernelDescriptor) {
@@ -7408,7 +7503,7 @@ TEST(ValidateTargetDeviceTests, givenMismatechAotConfigWhenValidatingTargetDevic
     targetDevice.aotConfig.value = 0x00001234;
     targetDevice.maxPointerSizeInBytes = 8u;
 
-    auto mismatchedAotConfig = static_cast<AOT::PRODUCT_CONFIG>(0x00004321); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+    auto mismatchedAotConfig = static_cast<AOT::PRODUCT_CONFIG>(0x00004321);
     Zebin::Elf::ZebinTargetFlags targetMetadata;
     auto res = validateTargetDevice(targetDevice, Zebin::Elf::EI_CLASS_64, productFamily, renderCoreFamily, mismatchedAotConfig, targetMetadata);
     EXPECT_FALSE(res);

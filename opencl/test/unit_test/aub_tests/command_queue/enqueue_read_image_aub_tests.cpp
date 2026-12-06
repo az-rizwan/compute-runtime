@@ -18,22 +18,10 @@
 
 using namespace NEO;
 
-struct ReadImageParams {
-    cl_mem_object_type imageType;
-    size_t offsets[3];
-} readImageParams[] = {
-    {CL_MEM_OBJECT_IMAGE1D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE1D, {1u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE2D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE2D, {1u, 2u, 0u}},
-    {CL_MEM_OBJECT_IMAGE3D, {0u, 0u, 0u}},
-    {CL_MEM_OBJECT_IMAGE3D, {1u, 2u, 3u}},
-};
-
 template <bool enableBlitter>
 struct AUBReadImage
     : public ImageAubFixture,
-      public ::testing::WithParamInterface<std::tuple<uint32_t /*cl_channel_type*/, uint32_t /*cl_channel_order*/, ReadImageParams>>,
+      public ::testing::WithParamInterface<ImageAubFormatRegionParams>,
       public ::testing::Test {
     void SetUp() override {
         debugManager.flags.EnableFreeMemory.set(false);
@@ -103,12 +91,11 @@ struct AUBReadImage
         size_t slicePitch = rowPitch * testHeight;
 
         // Generate initial dst memory but make it unaligned to page size
-        auto dstMemoryAligned = alignedMalloc(4 + elementSize * numPixels, MemoryConstants::pageSize);
-        auto dstMemoryUnaligned = ptrOffset(reinterpret_cast<uint8_t *>(dstMemoryAligned), 4);
+        auto dstMemoryAligned = allocateAlignedMemory(4 + elementSize * numPixels, MemoryConstants::pageSize);
+        auto dstMemoryUnaligned = ptrOffset(dstMemoryAligned.get(), 4);
 
         auto sizeMemory = testWidth * alignUp(testHeight, 4) * testDepth * elementSize;
-        auto srcMemoryAligned = alignedMalloc(sizeMemory, 4);
-        auto srcMemory = reinterpret_cast<uint8_t *>(srcMemoryAligned);
+        std::vector<uint8_t> srcMemory(sizeMemory);
         for (auto i = 0u; i < sizeMemory; ++i) {
             srcMemory[i] = static_cast<uint8_t>(i);
         }
@@ -125,7 +112,7 @@ struct AUBReadImage
             0,
             surfaceFormat,
             &imageDesc,
-            srcMemory,
+            srcMemory.data(),
             retVal));
         ASSERT_NE(nullptr, srcImage.get());
 
@@ -153,7 +140,7 @@ struct AUBReadImage
         retVal = pCmdQ->finish(false);
         EXPECT_EQ(CL_SUCCESS, retVal);
 
-        auto imageMemory = srcMemory;
+        auto imageMemory = srcMemory.data();
         auto memoryPool = srcImage->getGraphicsAllocation(context->getDevice(0)->getRootDeviceIndex())->getMemoryPool();
         bool isGpuCopy = srcImage->isTiledAllocation() || !MemoryPoolHelper::isSystemMemoryPool(memoryPool);
         if (!isGpuCopy) {
@@ -189,9 +176,6 @@ struct AUBReadImage
 
             pDstMemory = ptrOffset(dstMemoryUnaligned, testWidth * testHeight * elementSize);
         }
-
-        alignedFree(dstMemoryAligned);
-        alignedFree(srcMemoryAligned);
     }
 
     template <typename FamilyType>
@@ -236,8 +220,8 @@ struct AUBReadImage
         imageDesc.num_samples = 0;
         imageDesc.mem_object = NULL;
 
-        auto srcMemoryAligned = alignedMalloc(4 + pixelSize * numPixels, 4);
-        auto srcMemoryUnaligned = reinterpret_cast<uint8_t *>(ptrOffset(srcMemoryAligned, 4));
+        std::vector<uint8_t> srcMemory(4 + pixelSize * numPixels);
+        auto srcMemoryUnaligned = ptrOffset(srcMemory.data(), 4);
         for (auto i = 0u; i < pixelSize * numPixels; ++i) {
             srcMemoryUnaligned[i] = static_cast<uint8_t>(i);
         }
@@ -309,7 +293,6 @@ struct AUBReadImage
             AUBCommandStreamFixture::expectMemory<FamilyType>(ptrOffset(readCase.dstMemoryGpuPtr, readCase.offset + readCase.size * pixelSize), referenceMemory.data(), dstMemorySize - readCase.offset - readCase.size * pixelSize);
             alignedFree(readCase.dstMemory);
         }
-        alignedFree(srcMemoryAligned);
     }
     DebugManagerStateRestore restorer;
     std::unique_ptr<Image> srcImage;
@@ -327,12 +310,7 @@ HWTEST2_P(AUBReadImageCCS, GivenUnalignedMemoryWhenReadingImageThenExpectationsA
 
 INSTANTIATE_TEST_SUITE_P(
     AUBReadImage_simple, AUBReadImageCCS,
-    ::testing::Combine(::testing::Values( // formats
-                           CL_UNORM_INT8, CL_SIGNED_INT16, CL_UNSIGNED_INT32,
-                           CL_HALF_FLOAT, CL_FLOAT),
-                       ::testing::Values( // channels
-                           CL_R, CL_RG, CL_RGBA),
-                       ::testing::ValuesIn(readImageParams)));
+    ::testing::ValuesIn(getImageAubFormatRegionParams()));
 
 using AUBReadImageBCS = AUBReadImage<true>;
 
@@ -354,9 +332,4 @@ HWTEST2_P(AUBReadImageBCSParam, GivenUnalignedMemoryWhenReadingImageWithBlitterE
 
 INSTANTIATE_TEST_SUITE_P(
     AUBReadImage_simple, AUBReadImageBCSParam,
-    ::testing::Combine(::testing::Values( // formats
-                           CL_UNORM_INT8, CL_SIGNED_INT16, CL_UNSIGNED_INT32,
-                           CL_HALF_FLOAT, CL_FLOAT),
-                       ::testing::Values( // channels
-                           CL_R, CL_RG, CL_RGBA),
-                       ::testing::ValuesIn(readImageParams)));
+    ::testing::ValuesIn(getImageAubFormatRegionParams()));

@@ -19,7 +19,6 @@ add_executable(neo_shared_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                ${CMAKE_CURRENT_SOURCE_DIR}/api_specific_config_ult.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/ult_specific_config.cpp
-               ${NEO_SHARED_DIRECTORY}/helpers/allow_deferred_deleter.cpp
                ${NEO_SHARED_TEST_DIRECTORY}/common/common_main.cpp
                ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/mock_sip_listener.cpp
                ${NEO_SHARED_TEST_DIRECTORY}/common/helpers/virtual_file_system_listener.cpp
@@ -75,7 +74,7 @@ add_subdirectories()
 
 target_sources(neo_shared_tests PRIVATE
                $<TARGET_OBJECTS:neo_unit_tests_config>
-               $<TARGET_OBJECTS:${BUILTINS_BINARIES_LIB_NAME}>
+               $<TARGET_OBJECTS:${BUILTINS_SOURCES_LIB_NAME}>
 )
 add_dependencies(unit_tests neo_shared_tests)
 

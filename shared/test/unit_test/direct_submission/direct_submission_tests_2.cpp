@@ -484,6 +484,70 @@ HWTEST_F(DirectSubmissionDispatchBufferTest, givenCopyCommandBufferIntoRingWhenD
     EXPECT_EQ(nullptr, bbStart);
 }
 
+HWTEST_F(DirectSubmissionDispatchBufferTest, givenCopyCommandBufferIntoRingAndTaskStreamLargerThanRingBufferWhenDispatchCommandBufferThenTaskStreamIsNotCopiedAndBatchBufferStartIsDispatched) {
+    using MI_BATCH_BUFFER_START = typename FamilyType::MI_BATCH_BUFFER_START;
+    using MI_SEMAPHORE_WAIT = typename FamilyType::MI_SEMAPHORE_WAIT;
+    using Dispatcher = RenderDispatcher<FamilyType>;
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.DirectSubmissionFlatRingBuffer.set(-1);
+
+    FlushStampTracker flushStamp(true);
+    MockDirectSubmissionHw<FamilyType, Dispatcher> directSubmission(*pDevice->getDefaultEngine().commandStreamReceiver);
+    bool ret = directSubmission.initialize(true);
+    EXPECT_TRUE(ret);
+
+    const auto ringBufferSize = directSubmission.ringCommandStream.getMaxAvailableSpace();
+    std::vector<uint8_t> taskStreamBuffer(ringBufferSize + MemoryConstants::pageSize);
+    LinearStream taskStream(taskStreamBuffer.data(), taskStreamBuffer.size());
+    taskStream.getSpace(taskStreamBuffer.size());
+    batchBuffer.stream = &taskStream;
+    batchBuffer.usedSize = taskStream.getUsed();
+    EXPECT_TRUE(directSubmission.copyCommandBufferIntoRing(batchBuffer));
+
+    size_t sizeUsed = directSubmission.ringCommandStream.getUsed();
+    ret = directSubmission.dispatchCommandBuffer(batchBuffer, flushStamp);
+    EXPECT_TRUE(ret);
+    EXPECT_TRUE(batchBuffer.disableFlatRingBuffer);
+    EXPECT_FALSE(directSubmission.copyCommandBufferIntoRing(batchBuffer));
+    EXPECT_EQ(taskStreamBuffer.size(), taskStream.getUsed());
+
+    HardwareParse hwParse;
+    hwParse.parseCommands<FamilyType>(directSubmission.ringCommandStream, sizeUsed);
+    auto semaphoreIt = find<MI_SEMAPHORE_WAIT *>(hwParse.cmdList.begin(), hwParse.cmdList.end());
+
+    MI_BATCH_BUFFER_START *bbStart = hwParse.getCommand<MI_BATCH_BUFFER_START>(hwParse.cmdList.begin(), semaphoreIt);
+    ASSERT_NE(nullptr, bbStart);
+    EXPECT_EQ(ptrOffset(batchBuffer.commandBufferAllocation->getGpuAddress(), batchBuffer.startOffset), bbStart->getBatchBufferStartAddress());
+}
+
+HWTEST_F(DirectSubmissionDispatchBufferTest, givenCopyCommandBufferIntoRingAndTaskStreamFittingIntoRingBufferWhenDispatchCommandBufferThenTaskStreamIsCopied) {
+    using Dispatcher = RenderDispatcher<FamilyType>;
+
+    DebugManagerStateRestore restorer;
+    debugManager.flags.DirectSubmissionFlatRingBuffer.set(-1);
+
+    FlushStampTracker flushStamp(true);
+    MockDirectSubmissionHw<FamilyType, Dispatcher> directSubmission(*pDevice->getDefaultEngine().commandStreamReceiver);
+    bool ret = directSubmission.initialize(true);
+    EXPECT_TRUE(ret);
+
+    const auto ringBufferSize = directSubmission.ringCommandStream.getMaxAvailableSpace();
+    std::vector<uint8_t> taskStreamBuffer(ringBufferSize / 2);
+    LinearStream taskStream(taskStreamBuffer.data(), taskStreamBuffer.size());
+    taskStream.getSpace(taskStreamBuffer.size());
+    batchBuffer.stream = &taskStream;
+    batchBuffer.usedSize = taskStream.getUsed();
+    batchBuffer.endCmdPtr = ptrOffset(taskStream.getCpuBase(), taskStream.getUsed());
+
+    size_t sizeUsed = directSubmission.ringCommandStream.getUsed();
+    ret = directSubmission.dispatchCommandBuffer(batchBuffer, flushStamp);
+    EXPECT_TRUE(ret);
+    EXPECT_FALSE(batchBuffer.disableFlatRingBuffer);
+    EXPECT_EQ(0u, taskStream.getUsed());
+    EXPECT_LE(sizeUsed + taskStreamBuffer.size(), directSubmission.ringCommandStream.getUsed());
+}
+
 HWTEST_F(DirectSubmissionDispatchBufferTest, givenDefaultDirectSubmissionFlatRingBufferAndSingleTileDirectSubmissionWhenSubmitSystemMemNotChainedBatchBufferWithoutRelaxingDependenciesThenCopyIntoRing) {
     using Dispatcher = RenderDispatcher<FamilyType>;
 
@@ -1062,12 +1126,12 @@ bool DirectSubmissionRelaxedOrderingTests::verifyStaticSchedulerProgramming(Grap
     }
 
     auto miMathCmd = reinterpret_cast<MI_MATH *>(++lriCmd);
-    if (miMathCmd->DW0.BitField.DwordLength != 9) {
+    if (miMathCmd->getDwordLength() != 9) {
         return false;
     }
 
     if constexpr (FamilyType::isUsingMiMathMocs) {
-        if (miMathCmd->DW0.BitField.MemoryObjectControlState != miMathMocs) {
+        if (miMathCmd->getMemoryObjectControlState() != miMathMocs) {
             return false;
         }
     }
@@ -1167,12 +1231,12 @@ bool DirectSubmissionRelaxedOrderingTests::verifyStaticSchedulerProgramming(Grap
     }
 
     miMathCmd = reinterpret_cast<MI_MATH *>(++lriCmd);
-    if (miMathCmd->DW0.BitField.DwordLength != 13) {
+    if (miMathCmd->getDwordLength() != 13) {
         return false;
     }
 
     if constexpr (FamilyType::isUsingMiMathMocs) {
-        if (miMathCmd->DW0.BitField.MemoryObjectControlState != miMathMocs) {
+        if (miMathCmd->getMemoryObjectControlState() != miMathMocs) {
             return false;
         }
     }
@@ -1294,12 +1358,12 @@ bool DirectSubmissionRelaxedOrderingTests::verifyStaticSchedulerProgramming(Grap
     }
 
     miMathCmd = reinterpret_cast<MI_MATH *>(++lriCmd);
-    if (miMathCmd->DW0.BitField.DwordLength != 3) {
+    if (miMathCmd->getDwordLength() != 3) {
         return false;
     }
 
     if constexpr (FamilyType::isUsingMiMathMocs) {
-        if (miMathCmd->DW0.BitField.MemoryObjectControlState != miMathMocs) {
+        if (miMathCmd->getMemoryObjectControlState() != miMathMocs) {
             return false;
         }
     }
@@ -1691,10 +1755,10 @@ HWTEST_F(DirectSubmissionRelaxedOrderingTests, whenDispatchingWorkThenDispatchTa
     EXPECT_TRUE(RelaxedOrderingCommandsHelper::verifyLri<FamilyType>(++lriCmd, RegisterOffsets::csGprR8 + 4, 0));
 
     auto miMathCmd = reinterpret_cast<MI_MATH *>(++lriCmd);
-    EXPECT_EQ(8u, miMathCmd->DW0.BitField.DwordLength);
+    EXPECT_EQ(8u, miMathCmd->getDwordLength());
 
     if constexpr (FamilyType::isUsingMiMathMocs) {
-        EXPECT_EQ(miMathCmd->DW0.BitField.MemoryObjectControlState, pDevice->getRootDeviceEnvironment().getGmmHelper()->getL3EnabledMOCS());
+        EXPECT_EQ(miMathCmd->getMemoryObjectControlState(), pDevice->getRootDeviceEnvironment().getGmmHelper()->getL3EnabledMOCS());
     }
 
     auto miAluCmd = reinterpret_cast<MI_MATH_ALU_INST_INLINE *>(++miMathCmd);

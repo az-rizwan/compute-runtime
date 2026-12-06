@@ -21,11 +21,6 @@ namespace NEO {
 using Family = Gen12LpFamily;
 
 template <typename GfxFamily>
-uint64_t UnitTestHelper<GfxFamily>::getAtomicMemoryAddress(const typename GfxFamily::MI_ATOMIC &atomic) {
-    return atomic.getMemoryAddress() | ((static_cast<uint64_t>(atomic.getMemoryAddressHigh())) << 32);
-}
-
-template <typename GfxFamily>
 const uint32_t UnitTestHelper<GfxFamily>::smallestTestableSimdSize = 8;
 
 template <typename GfxFamily>
@@ -105,8 +100,8 @@ bool UnitTestHelper<GfxFamily>::evaluateGshAddressForScratchSpace(uint64_t usedS
 }
 
 template <typename GfxFamily>
-auto UnitTestHelper<GfxFamily>::getCoherencyTypeSupported(COHERENCY_TYPE coherencyType) -> decltype(coherencyType) {
-    return coherencyType;
+uint32_t UnitTestHelper<GfxFamily>::getCoherencyTypeSupported(bool cpuCoherent) {
+    return cpuCoherent ? GfxFamily::RENDER_SURFACE_STATE::COHERENCY_TYPE_IA_COHERENT : GfxFamily::RENDER_SURFACE_STATE::COHERENCY_TYPE_GPU_COHERENT;
 }
 
 template <typename GfxFamily>
@@ -211,12 +206,12 @@ uint32_t UnitTestHelper<Family>::getDebugModeRegisterOffset() {
 
 template <>
 bool UnitTestHelperWithHeap<Family>::getDisableFusionStateFromFrontEndCommand(const typename Family::FrontEndStateCommand &feCmd) {
-    return feCmd.getDisableSlice0Subslice2();
+    return feCmd.getFusedEuDispatch() == Family::FrontEndStateCommand::FUSED_EU_DISPATCH_LEGACY_MODE_THREADS_ARE_NOT_FUSED;
 }
 
 template <>
 bool UnitTestHelper<Family>::getSystolicFlagValueFromPipelineSelectCommand(const typename Family::PIPELINE_SELECT &pipelineSelectCmd) {
-    return pipelineSelectCmd.getSpecialModeEnable();
+    return pipelineSelectCmd.getSystolicModeEnable();
 }
 
 template <>

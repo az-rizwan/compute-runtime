@@ -27,7 +27,6 @@ if(TESTS_XEHP_AND_LATER)
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_encode_grf_mode_xe_hp_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_encode_math_xehp_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_encode_media_interface_descriptor_xehp_and_later.cpp
-                 ${CMAKE_CURRENT_SOURCE_DIR}/test_encode_mi_flush_dw_xehp_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_implicit_scaling_xehp_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/walker_partition_fixture_xehp_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/walker_partition_fixture_xehp_and_later.h
@@ -72,6 +71,10 @@ if(TESTS_XE2_AND_LATER)
                  ${CMAKE_CURRENT_SOURCE_DIR}/command_encoder_tests_xe2_and_later.cpp
                  ${CMAKE_CURRENT_SOURCE_DIR}/test_encode_slm_xe2_and_later.cpp
   )
+endif()
+
+if(TESTS_XE3_AND_LATER)
+  target_sources(neo_shared_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/command_encoder_tests_xe3_and_later.cpp)
 endif()
 
 if(TESTS_XE3P_AND_LATER)

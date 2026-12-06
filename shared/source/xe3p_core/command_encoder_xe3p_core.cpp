@@ -7,9 +7,11 @@
 
 #include "shared/source/command_container/command_encoder.h"
 #include "shared/source/command_container/command_encoder.inl"
+#include "shared/source/command_container/command_encoder_3dstate_btd_xe3_and_later.inl"
 #include "shared/source/command_container/command_encoder_from_xe3_and_later.inl"
 #include "shared/source/command_container/command_encoder_from_xe3p_and_later.inl"
 #include "shared/source/command_container/command_encoder_heapless_addressing.inl"
+#include "shared/source/command_container/command_encoder_surface_state_xe3p_and_later.inl"
 #include "shared/source/command_container/command_encoder_tgllp_and_later.inl"
 #include "shared/source/command_container/command_encoder_xe2_hpg_core_and_later.inl"
 #include "shared/source/command_container/command_encoder_xe_hpc_core_and_later.inl"
@@ -225,7 +227,7 @@ void EncodePostSync<Family>::setPostSyncData(PostSyncT &postSyncData, typename P
     postSyncData.setMocs(mocs);
     postSyncData.setSystemMemoryFenceRequest(requiresSystemMemoryFence);
 
-    postSyncData.setAtomicOpcode(static_cast<typename POSTSYNC_DATA_2::ATOMIC_OPCODE>(atomicOpcode)); // NOLINT(clang-analyzer-optin.core.EnumCastOutOfRange)
+    postSyncData.setAtomicOpcode(static_cast<typename POSTSYNC_DATA_2::ATOMIC_OPCODE>(atomicOpcode));
     postSyncData.setAtomicDataSize(POSTSYNC_DATA_2::ATOMIC_DATA_SIZE_QWORD);
     postSyncData.setInterruptSignalEnable(interrupt);
 
@@ -257,90 +259,6 @@ inline auto &EncodePostSync<Family>::getPostSync(CommandType &cmd, size_t index)
 }
 
 template <typename Family>
-void EncodeSemaphore<Family>::programMiSemaphoreWait(MI_SEMAPHORE_WAIT *cmd,
-                                                     uint64_t compareAddress,
-                                                     uint64_t compareData,
-                                                     COMPARE_OPERATION compareMode,
-                                                     bool registerPollMode,
-                                                     bool waitMode,
-                                                     bool useQwordData,
-                                                     bool indirect,
-                                                     bool switchOnUnsuccessful,
-                                                     bool native64bCmd) {
-    if (debugManager.flags.ForceSwitchQueueOnUnsuccessful.get() != -1) {
-        switchOnUnsuccessful = debugManager.flags.ForceSwitchQueueOnUnsuccessful.get() == 1;
-    }
-
-    if (native64bCmd) {
-        UNRECOVERABLE_IF(!waitMode) // WAIT_MODE_SIGNAL_MODE is not supported
-
-        MI_SEMAPHORE_WAIT localCmd = Family::cmdInitMiSemaphoreWait;
-        localCmd.setCompareOperation(compareMode);
-        localCmd.setSemaphoreDataDword(compareData);
-        localCmd.setSemaphoreGraphicsAddress(compareAddress);
-        localCmd.setRegisterPollMode(registerPollMode ? MI_SEMAPHORE_WAIT::REGISTER_POLL_MODE::REGISTER_POLL_MODE_REGISTER_POLL : MI_SEMAPHORE_WAIT::REGISTER_POLL_MODE::REGISTER_POLL_MODE_MEMORY_POLL);
-        localCmd.setIndirectSemaphoreDataDword(indirect);
-        localCmd.set64BCompareDisable(useQwordData ? MI_SEMAPHORE_WAIT::_64B_COMPARE_DISABLE::_64B_COMPARE_DISABLE_64B_COMPARE : MI_SEMAPHORE_WAIT::_64B_COMPARE_DISABLE::_64B_COMPARE_DISABLE_32B_COMPARE);
-
-        bool commandControlledInhibitContextSwitch = true;
-        if (debugManager.flags.OverrideCommandControlledInhibitContextSwitch.get() != -1) {
-            commandControlledInhibitContextSwitch = debugManager.flags.OverrideCommandControlledInhibitContextSwitch.get() == 1;
-        }
-        localCmd.setCommandControlledInhibitContextSwitch(commandControlledInhibitContextSwitch);
-
-        bool semaphoreInterrupt = true;
-        if (debugManager.flags.OverrideSemaphoreInterrupt.get() != -1) {
-            semaphoreInterrupt = debugManager.flags.OverrideSemaphoreInterrupt.get() == 1;
-        }
-        localCmd.setSemaphoreInterrupt(semaphoreInterrupt);
-
-        bool fastModePoll = false;
-        if (debugManager.flags.OverrideFastModePoll.get() != -1) {
-            fastModePoll = debugManager.flags.OverrideFastModePoll.get() == 1;
-        }
-        localCmd.setFastModePoll(fastModePoll);
-
-        if (switchOnUnsuccessful) {
-            localCmd.setQueueSwitchMode(MI_SEMAPHORE_WAIT::QUEUE_SWITCH_MODE::QUEUE_SWITCH_MODE_SWITCH_QUEUE_ON_UNSUCCESSFUL);
-        }
-
-        if (indirect && useQwordData) {
-            localCmd.setSemaphoreDataDword(0);
-        }
-
-        EncodeCommandLevelMocs<Family>::apply(localCmd);
-        *cmd = localCmd;
-    } else {
-        using MI_SEMAPHORE_WAIT_LEGACY = typename Family::MI_SEMAPHORE_WAIT_LEGACY;
-        using COMPARE_OPERATION_LEGACY = typename MI_SEMAPHORE_WAIT_LEGACY::COMPARE_OPERATION;
-        using _64B_COMPARE_ENABLE_WITH_GPR = typename MI_SEMAPHORE_WAIT_LEGACY::_64B_COMPARE_ENABLE_WITH_GPR;
-
-        MI_SEMAPHORE_WAIT_LEGACY localCmd = Family::cmdInitMiSemaphoreWaitLegacy;
-        localCmd.setCompareOperation(static_cast<COMPARE_OPERATION_LEGACY>(compareMode));
-        localCmd.setSemaphoreDataDword(static_cast<uint32_t>(compareData));
-        localCmd.setSemaphoreGraphicsAddress(compareAddress);
-        localCmd.setWaitMode(waitMode ? MI_SEMAPHORE_WAIT_LEGACY::WAIT_MODE::WAIT_MODE_POLLING_MODE : MI_SEMAPHORE_WAIT_LEGACY::WAIT_MODE::WAIT_MODE_SIGNAL_MODE);
-        localCmd.setRegisterPollMode(registerPollMode ? MI_SEMAPHORE_WAIT_LEGACY::REGISTER_POLL_MODE::REGISTER_POLL_MODE_REGISTER_POLL : MI_SEMAPHORE_WAIT_LEGACY::REGISTER_POLL_MODE::REGISTER_POLL_MODE_MEMORY_POLL);
-        localCmd.setIndirectSemaphoreDataDword(indirect);
-
-        if (indirect && useQwordData) {
-            localCmd.set64BCompareEnableWithGpr(_64B_COMPARE_ENABLE_WITH_GPR::_64B_COMPARE_ENABLE_WITH_GPR_64B_GPR_COMPARE);
-            localCmd.setIndirectSemaphoreDataDword(false);
-            localCmd.setSemaphoreDataDword(0);
-        }
-
-        if (switchOnUnsuccessful) {
-            localCmd.setQueueSwitchMode(MI_SEMAPHORE_WAIT_LEGACY::QUEUE_SWITCH_MODE::QUEUE_SWITCH_MODE_SWITCH_QUEUE_ON_UNSUCCESSFUL);
-        }
-
-        EncodeCommandLevelMocs<Family>::apply(localCmd);
-        static_assert(sizeof(MI_SEMAPHORE_WAIT) == sizeof(typename Family::MI_SEMAPHORE_WAIT_LEGACY));
-        static_assert(std::is_trivially_copyable_v<MI_SEMAPHORE_WAIT_LEGACY>);
-        memcpy(cmd, &localCmd, sizeof(MI_SEMAPHORE_WAIT));
-    }
-}
-
-template <typename Family>
 template <typename CommandType>
 void EncodePostSync<Family>::setCommandLevelInterrupt(CommandType &cmd, bool interrupt) {}
 
@@ -348,6 +266,12 @@ template <>
 bool EncodeDispatchKernel<Family>::isHwLocalIdsGenerationWithNonEmittedDimensionsSupported() {
     return true;
 }
+
+template <>
+size_t EncodeMemoryPrefetch<Family>::getSizeForAdditionalMemoryPrefetch(const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment) { return 0u; }
+
+template <>
+void EncodeMemoryPrefetch<Family>::programAdditionalMemoryPrefetch(LinearStream &commandStream, const GraphicsAllocation &graphicsAllocation, size_t size, size_t offset, const RootDeviceEnvironment &rootDeviceEnvironment) {}
 
 template <>
 uint32_t ContextTimestampRegister<Family>::getRegisterOffsetLow() {

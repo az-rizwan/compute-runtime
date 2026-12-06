@@ -56,6 +56,26 @@ namespace NEO {
 
 using AllocationStatus = MemoryManager::AllocationStatus;
 
+namespace {
+bool isMappedPerHandle(const WddmAllocation &allocation) {
+    return allocation.getNumGmms() > 1 && allocation.storageInfo.multiStorage;
+}
+
+uint32_t getMappedGmmCount(const WddmAllocation &allocation) {
+    return isMappedPerHandle(allocation) ? allocation.getNumGmms() : 1u;
+}
+
+void freeGpuVirtualAddressMappings(Wddm &wddm, const WddmAllocation &allocation, uint32_t mappedGmmCount) {
+    auto gpuAddress = allocation.getGpuAddressWithoutOffset();
+    for (auto handleId = 0u; handleId < mappedGmmCount; handleId++) {
+        auto gmm = allocation.getGmm(handleId);
+        const auto mappedSize = gmm->gmmResourceInfo->getSizeAllocation();
+        wddm.freeGmmGpuVirtualAddress(gmm, gpuAddress, mappedSize, false);
+        gpuAddress += mappedSize;
+    }
+}
+} // namespace
+
 template bool WddmMemoryManager::adjustGpuPtrToHostAddressSpace<is32bit>(WddmAllocation &wddmAllocation, void *&requiredGpuVa);
 
 WddmMemoryManager::~WddmMemoryManager() = default;
@@ -107,16 +127,12 @@ GfxMemoryAllocationMethod WddmMemoryManager::getPreferredAllocationMethod(const 
     return preferredAllocationMethod;
 }
 
-bool WddmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext, uint32_t rootDeviceIndex) {
+bool WddmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, OsContext *osContext) {
     auto mappedAllocation = multiGraphicsAllocation.getGraphicsAllocation(physicalAllocation->getRootDeviceIndex());
     if (mappedAllocation == nullptr) {
         return false;
     }
 
-    const auto wddm = static_cast<OsContextWin *>(osContext)->getWddm();
-    const bool isReservationRestored = restoreGpuVirtualAddressReservation(*wddm, gpuRange, bufferSize, rootDeviceIndex);
-
-    // Parked on both paths, as a re-reservation failure must not orphan the mapping allocation.
     const auto mappedRootDeviceIndex = mappedAllocation->getRootDeviceIndex();
     multiGraphicsAllocation.removeAllocation(mappedRootDeviceIndex);
     removeAllocationFromResidencyControllers(*mappedAllocation);
@@ -137,31 +153,13 @@ bool WddmMemoryManager::unMapPhysicalDeviceMemoryFromVirtualMemory(MultiGraphics
         freeGraphicsMemory(release.physicalAllocationToRelease);
     }
 
-    return isReservationRestored;
-}
-
-bool WddmMemoryManager::restoreGpuVirtualAddressReservation(Wddm &wddm, uint64_t gpuRange, size_t bufferSize, uint32_t rootDeviceIndex) {
-    // freeGpuVirtualAddress clears the address it is given, and gpuRange is still needed below.
-    D3DGPU_VIRTUAL_ADDRESS addressToFree = gpuRange;
-    wddm.freeGpuVirtualAddress(addressToFree, bufferSize);
-
-    const auto decanonizedAddress = getGmmHelper(rootDeviceIndex)->decanonize(gpuRange);
-    auto gfxPartition = getGfxPartition(rootDeviceIndex);
-    HeapIndex heapIndex = HeapIndex::heapStandard64KB;
-    size_t heapPageSize = 0u;
-    // In the SVM range the GPU VA mirrors a CPU address reservation, so there is no GPU VA reservation to
-    // restore. The OS rejects freeing a mapping placed there; the next map at that address replaces it.
-    if (!gfxPartition->getHeapIndexAndPageSizeBasedOnAddress(decanonizedAddress, heapIndex, heapPageSize) || heapIndex == HeapIndex::heapSvm) {
-        return true;
-    }
-    uint64_t reservedAddress = 0u;
-    return wddm.reserveGpuVirtualAddress(decanonizedAddress, gfxPartition->getHeapMinimalAddress(heapIndex), gfxPartition->getHeapLimit(heapIndex), bufferSize, &reservedAddress) == STATUS_SUCCESS;
+    return true;
 }
 
 void WddmMemoryManager::removeAllocationFromResidencyControllers(GraphicsAllocation &allocation) {
     for (auto &engine : getRegisteredEngines(allocation.getRootDeviceIndex())) {
         auto &residencyController = static_cast<OsContextWin *>(engine.osContext)->getResidencyController();
-        residencyController.removeAllocation(residencyController.getEvictionAllocations(), &allocation);
+        residencyController.removeAllocation(&allocation);
     }
 }
 
@@ -179,7 +177,23 @@ void WddmMemoryManager::destroyParkedPhysicalMemoryMapping(GraphicsAllocation &m
     MemoryManager::destroyParkedPhysicalMemoryMapping(mappedAllocation);
 }
 
-bool WddmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool keepReservationPlaceholder) {
+HeapIndex WddmMemoryManager::selectHeapForPhysicalHostMemoryMapping(uint32_t rootDeviceIndex, uint64_t decanonizedGpuAddress) {
+    auto heapIndex = HeapIndex::heapStandard64KB;
+    size_t pageSize = 0u;
+    this->getGfxPartition(rootDeviceIndex)->getHeapIndexAndPageSizeBasedOnAddress(decanonizedGpuAddress, heapIndex, pageSize);
+    return heapIndex;
+}
+
+std::pair<D3DGPU_VIRTUAL_ADDRESS, D3DGPU_VIRTUAL_ADDRESS> WddmMemoryManager::getGpuVaLimitsOfHeap(uint32_t rootDeviceIndex, HeapIndex heap) {
+    if (heap == HeapIndex::heapStandard64KB) {
+        const auto &adapterStandard64KB = this->getWddm(rootDeviceIndex).getGfxPartition().Standard64KB;
+        return {adapterStandard64KB.Base, adapterStandard64KB.Limit};
+    }
+    auto *const gfxPartition = this->getGfxPartition(rootDeviceIndex);
+    return {gfxPartition->getHeapMinimalAddress(heap), gfxPartition->getHeapLimit(heap)};
+}
+
+bool WddmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, bool isSvmReservation) {
     bool success = true;
     for (auto alloc : multiGraphicsAllocation.getGraphicsAllocations()) {
         if (alloc == nullptr) {
@@ -188,35 +202,44 @@ bool WddmMemoryManager::unMapPhysicalHostMemoryFromVirtualMemory(MultiGraphicsAl
 
         auto rootDeviceIndex = alloc->getRootDeviceIndex();
         auto &wddm = getWddm(rootDeviceIndex);
-        auto gmmHelper = getGmmHelper(rootDeviceIndex);
-        auto gfxPartition = getGfxPartition(rootDeviceIndex);
 
-        auto mappedGpuAddress = alloc->getGpuAddress();
-        if (!wddm.freeGpuVirtualAddress(mappedGpuAddress, bufferSize)) {
+        if (!this->destroyPhysicalHostMemoryMapping(multiGraphicsAllocation, *alloc, bufferSize, isSvmReservation)) {
             success = false;
         }
 
-        auto requestedGpuAddress = gmmHelper->decanonize(gpuRange);
-        uint64_t reservedAddress = 0u;
-        auto reserveStatus = wddm.reserveGpuVirtualAddress(
-            requestedGpuAddress,
-            gfxPartition->getHeapMinimalAddress(HeapIndex::heapStandard64KB),
-            gfxPartition->getHeapLimit(HeapIndex::heapStandard64KB),
-            bufferSize, &reservedAddress);
-        auto requestedGpuAddressCanonical = gmmHelper->canonize(requestedGpuAddress);
-        auto reservedAddressCanonical = gmmHelper->canonize(reservedAddress);
-        if (reserveStatus != STATUS_SUCCESS || reservedAddressCanonical != requestedGpuAddressCanonical) {
-            success = false;
+        if (!isSvmReservation) {
+            auto gmmHelper = getGmmHelper(rootDeviceIndex);
+            auto gfxPartition = getGfxPartition(rootDeviceIndex);
+            auto requestedGpuAddress = gmmHelper->decanonize(gpuRange);
+            auto heapIndex = selectHeapForPhysicalHostMemoryMapping(rootDeviceIndex, requestedGpuAddress);
+            uint64_t reservedAddress = 0u;
+            auto reserveStatus = wddm.reserveGpuVirtualAddress(
+                requestedGpuAddress,
+                gfxPartition->getHeapMinimalAddress(heapIndex),
+                gfxPartition->getHeapLimit(heapIndex),
+                bufferSize, &reservedAddress);
+            if (reserveStatus != STATUS_SUCCESS) {
+                success = false;
+            }
         }
-
-        multiGraphicsAllocation.removeAllocation(rootDeviceIndex);
-        delete alloc;
     }
     return success;
 }
 
+bool WddmMemoryManager::destroyPhysicalHostMemoryMapping(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation &mappedAllocation, size_t size, bool isSvmReservation) {
+    const auto rootDeviceIndex = mappedAllocation.getRootDeviceIndex();
+    this->unmapPhysicalHostMemoryFromCpuAddress(static_cast<WddmAllocation &>(mappedAllocation));
+    // KMD frees the SVM range only as a whole, so a mapping inside it is not freed.
+    const bool isGpuVaReleased = isSvmReservation || this->getWddm(rootDeviceIndex).freeGmmGpuVirtualAddress(mappedAllocation.getDefaultGmm(), mappedAllocation.getGpuAddress(), size, true) == STATUS_SUCCESS;
+    multiGraphicsAllocation.removeAllocation(rootDeviceIndex);
+    this->removeAllocationFromResidencyControllers(mappedAllocation);
+    this->unregisterPhysicalMemoryMapping(mappedAllocation);
+    delete &mappedAllocation;
+    return isGpuVaReleased;
+}
+
 bool WddmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, const MemoryFlags *memoryflags, size_t offset) {
-    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize, false)) {
+    if (auto parkedAllocation = takeParkedPhysicalMemoryMapping(*physicalAllocation, gpuRange, bufferSize)) {
         auto parkedWddmAllocation = static_cast<WddmAllocation *>(parkedAllocation);
         // A failed map must not destroy the D3DKMT handles the mapping shares with the physical allocation.
         parkedWddmAllocation->setMappedPhysicalMemoryReservation(true);
@@ -224,6 +247,7 @@ bool WddmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllo
             parkPhysicalMemoryMapping(*parkedAllocation, gpuRange, bufferSize);
             return false;
         }
+        parkedAllocation->setSize(bufferSize);
         multiGraphicsAllocation.addAllocation(parkedAllocation);
         return true;
     }
@@ -241,8 +265,8 @@ bool WddmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllo
     mappedAllocation->storageInfo = physicalWddmAllocation->storageInfo;
     mappedAllocation->setMappedPhysicalMemoryReservation(true);
     mappedAllocation->setSharedPhysicalMemoryMapping(true);
+    mappedAllocation->setMappedPhysicalAllocation(physicalAllocation);
     for (uint32_t handleId = 0; handleId < physicalAllocation->getNumGmms(); handleId++) {
-        mappedAllocation->setGmm(physicalAllocation->getGmm(handleId), handleId);
         mappedAllocation->setHandle(physicalWddmAllocation->getHandle(handleId), handleId);
     }
 
@@ -250,7 +274,7 @@ bool WddmMemoryManager::mapPhysicalDeviceMemoryToVirtualMemory(MultiGraphicsAllo
         return false;
     }
 
-    registerPhysicalMemoryMapping(*physicalAllocation, *mappedAllocation);
+    registerPhysicalMemoryMapping(*physicalAllocation);
     multiGraphicsAllocation.addAllocation(mappedAllocation.release());
 
     return true;
@@ -273,11 +297,8 @@ bool WddmMemoryManager::appliesVirtualMemoryAccessFlags(const GraphicsAllocation
     return physicalAllocation.getAllocationType() == AllocationType::buffer;
 }
 
-bool WddmMemoryManager::updatePhysicalDeviceMemoryMappingAccess(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, size_t bufferSize, const MemoryFlags *memoryFlags, size_t offset, uint32_t rootDeviceIndex) {
+bool WddmMemoryManager::updatePhysicalDeviceMemoryMappingAccess(GraphicsAllocation &mappedAllocation, uint64_t gpuRange, const MemoryFlags *memoryFlags, size_t offset) {
     auto &wddmMappedAllocation = static_cast<WddmAllocation &>(mappedAllocation);
-    if (!restoreGpuVirtualAddressReservation(getWddm(mappedAllocation.getRootDeviceIndex()), gpuRange, bufferSize, rootDeviceIndex)) {
-        return false;
-    }
 
     // mapGpuVirtualAddress rather than mapPhysicalMemoryToGpuVa: a failed map must keep the mapping
     // marked as such, or the failure path would destroy the handles it shares with the physical allocation.
@@ -287,18 +308,14 @@ bool WddmMemoryManager::updatePhysicalDeviceMemoryMappingAccess(GraphicsAllocati
     return isMapped;
 }
 
-bool WddmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool keepReservationPlaceholder) {
+bool WddmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesContainer &rootDeviceIndices, MultiGraphicsAllocation &multiGraphicsAllocation, GraphicsAllocation *physicalAllocation, uint64_t gpuRange, size_t bufferSize, size_t offset, bool isSvmReservation) {
     auto wddmPhysical = static_cast<WddmAllocation *>(physicalAllocation);
     D3DKMT_HANDLE physicalHandle = wddmPhysical->getDefaultHandle();
     Gmm *physicalGmm = wddmPhysical->getDefaultGmm();
     auto cleanupMappedAllocations = [&]() {
         for (auto alloc : multiGraphicsAllocation.getGraphicsAllocations()) {
             if (alloc) {
-                auto allocRootDeviceIndex = alloc->getRootDeviceIndex();
-                auto gpuAddr = alloc->getGpuAddress();
-                getWddm(allocRootDeviceIndex).freeGpuVirtualAddress(gpuAddr, bufferSize);
-                multiGraphicsAllocation.removeAllocation(allocRootDeviceIndex);
-                delete alloc;
+                this->destroyPhysicalHostMemoryMapping(multiGraphicsAllocation, *alloc, bufferSize, isSvmReservation);
             }
         }
     };
@@ -309,8 +326,9 @@ bool WddmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCo
         auto decanonizedAddress = gmmHelper->decanonize(gpuRange);
         auto gfxPartition = getGfxPartition(rootDeviceIndex);
 
-        D3DGPU_VIRTUAL_ADDRESS minimumAddress = gfxPartition->getHeapMinimalAddress(HeapIndex::heapStandard64KB);
-        D3DGPU_VIRTUAL_ADDRESS maximumAddress = gfxPartition->getHeapLimit(HeapIndex::heapStandard64KB);
+        auto heapIndex = selectHeapForPhysicalHostMemoryMapping(rootDeviceIndex, decanonizedAddress);
+        D3DGPU_VIRTUAL_ADDRESS minimumAddress = gfxPartition->getHeapMinimalAddress(heapIndex);
+        D3DGPU_VIRTUAL_ADDRESS maximumAddress = gfxPartition->getHeapLimit(heapIndex);
         D3DGPU_SIZE_T offsetInPages = static_cast<D3DGPU_SIZE_T>(offset / MemoryConstants::pageSize);
         D3DGPU_SIZE_T sizeInPages = static_cast<D3DGPU_SIZE_T>(bufferSize / MemoryConstants::pageSize);
 
@@ -353,8 +371,14 @@ bool WddmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCo
         }
 
         mappedGpuAddress = gmmHelper->canonize(mapGPUVA.VirtualAddress);
-        if (mappedGpuAddress != gpuRange) {
-            wddm.freeGpuVirtualAddress(mappedGpuAddress, bufferSize);
+        UNRECOVERABLE_IF(mappedGpuAddress != gpuRange);
+
+        if (!wddm.mapGpuVirtualAddressOnPeerAdapters(mapGPUVA, physicalGmm)) {
+            if (!isSvmReservation) {
+                wddm.freeGmmGpuVirtualAddress(physicalGmm, mappedGpuAddress, bufferSize, true);
+                uint64_t reservedAddress = 0u;
+                wddm.reserveGpuVirtualAddress(decanonizedAddress, minimumAddress, maximumAddress, bufferSize, &reservedAddress);
+            }
             cleanupMappedAllocations();
             return false;
         }
@@ -368,8 +392,19 @@ bool WddmMemoryManager::mapPhysicalHostMemoryToVirtualMemory(RootDeviceIndicesCo
         mappingAlloc->setCpuPtrAndGpuAddress(static_cast<char *>(physicalAllocation->getUnderlyingBuffer()) + offset, mappedGpuAddress);
         mappingAlloc->setReservedAddressRange(reinterpret_cast<void *>(mappedGpuAddress), bufferSize);
         mappingAlloc->setMappedPhysicalMemoryReservation(true);
+        mappingAlloc->setSharedPhysicalMemoryMapping(true);
+        mappingAlloc->setMappedPhysicalAllocation(physicalAllocation);
 
+        this->registerPhysicalMemoryMapping(*physicalAllocation);
         multiGraphicsAllocation.addAllocation(mappingAlloc.release());
+    }
+
+    if (isSvmReservation) {
+        auto cpuViewOwner = static_cast<WddmAllocation *>(multiGraphicsAllocation.getGraphicsAllocation(rootDeviceIndices[0]));
+        if (!this->mapPhysicalHostMemoryToCpuAddress(*wddmPhysical, *cpuViewOwner, offset)) {
+            cleanupMappedAllocations();
+            return false;
+        }
     }
 
     return true;
@@ -388,13 +423,12 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalDeviceMemory(const Alloca
                                                        allocationData.type, nullptr, 0, allocationData.size, nullptr,
                                                        MemoryPool::systemCpuInaccessible, allocationData.flags.shareable, maxOsContextCount);
     allocation->setipcSupportedAllocationByDefault(allocationData.flags.ipcSupportedAllocationByDefault);
-    allocation->setDefaultGmm(gmm.get());
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->storageInfo = allocationData.storageInfo;
     if (!createPhysicalAllocation(allocation.get())) {
         return nullptr;
     }
 
-    gmm.release();
     status = AllocationStatus::Success;
     return allocation.release();
 }
@@ -416,7 +450,7 @@ GraphicsAllocation *WddmMemoryManager::allocateMemoryByKMD(const AllocationData 
                                                        allocationData.type, nullptr, 0, allocationData.size, nullptr,
                                                        MemoryPool::systemCpuInaccessible, allocationData.flags.shareable, maxOsContextCount);
     allocation->setipcSupportedAllocationByDefault(allocationData.flags.ipcSupportedAllocationByDefault);
-    allocation->setDefaultGmm(gmm.get());
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->storageInfo = allocationData.storageInfo;
     void *requiredGpuVa = nullptr;
     if (!adjustGpuPtrToHostAddressSpace(*allocation.get(), requiredGpuVa)) {
@@ -425,8 +459,6 @@ GraphicsAllocation *WddmMemoryManager::allocateMemoryByKMD(const AllocationData 
     if (!createWddmAllocation(allocation.get(), requiredGpuVa)) {
         return nullptr;
     }
-
-    gmm.release();
 
     return allocation.release();
 }
@@ -438,12 +470,10 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryForImageImpl(const 
                                                        nullptr, MemoryPool::systemCpuInaccessible,
                                                        0u, // shareable
                                                        maxOsContextCount);
-    allocation->setDefaultGmm(gmm.get());
+    allocation->setDefaultGmm(std::move(gmm));
     if (!createWddmAllocation(allocation.get(), nullptr)) {
         return nullptr;
     }
-
-    gmm.release();
 
     return allocation.release();
 }
@@ -496,29 +526,26 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryUsingKmdAndMapItToC
         gmmRequirements.overriderCpuCacheable.value = true;
     }
 
-    auto gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(), nullptr,
-                       sizeAligned, allocationData.alignment,
-                       CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *hwInfo),
-                       storageInfo,
-                       gmmRequirements);
-    wddmAllocation->setDefaultGmm(gmm);
-    wddmAllocation->setFlushL3Required(allocationData.flags.flushL3);
+    wddmAllocation->setDefaultGmm(std::make_unique<Gmm>(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(), nullptr,
+                                                        sizeAligned, allocationData.alignment,
+                                                        CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *hwInfo),
+                                                        storageInfo,
+                                                        gmmRequirements));
     wddmAllocation->storageInfo = storageInfo;
 
     if (!createGpuAllocationsWithRetry(wddmAllocation.get())) {
-        delete gmm;
         return nullptr;
     }
 
-    auto cpuPtr = gmm->isCompressionEnabled() ? nullptr : lockResource(wddmAllocation.get());
+    auto cpuPtr = wddmAllocation->getDefaultGmm()->isCompressionEnabled() ? nullptr : lockResource(wddmAllocation.get());
 
-    [[maybe_unused]] auto status = true;
+    auto status = true;
 
-    if ((!(alignGpuAddressTo64KB) && executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getHardwareInfo()->capabilityTable.gpuAddressSpace >= MemoryConstants::max64BitAppAddress) || is32bit) {
+    if (!alignGpuAddressTo64KB || is32bit) {
         void *requiredGpuVa = cpuPtr;
         if (!cpuPtr) {
             if (!adjustGpuPtrToHostAddressSpace(*wddmAllocation.get(), requiredGpuVa)) {
-                freeGraphicsMemoryImpl(wddmAllocation.release());
+                destroyAllocationHandles(*wddmAllocation);
                 return nullptr;
             }
         }
@@ -526,13 +553,16 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryUsingKmdAndMapItToC
     } else {
         status = mapGpuVirtualAddress(wddmAllocation.get(), nullptr, nullptr, 0u);
 
-        if (alignGpuAddressTo64KB) {
-            void *tempCPUPtr = cpuPtr;
-            cpuPtr = alignUp(cpuPtr, std::max(allocationData.alignment, MemoryConstants::pageSize64k));
-            wddmAllocation->setGpuAddress(wddmAllocation->getGpuAddress() + ptrDiff(cpuPtr, tempCPUPtr));
-        }
+        void *tempCPUPtr = cpuPtr;
+        cpuPtr = alignUp(cpuPtr, std::max(allocationData.alignment, MemoryConstants::pageSize64k));
+        wddmAllocation->setGpuAddress(wddmAllocation->getGpuAddress() + ptrDiff(cpuPtr, tempCPUPtr));
     }
-    DEBUG_BREAK_IF(!status);
+    if (!status) {
+        if (wddmAllocation->getReservedAddressPtr()) {
+            releaseReservedCpuAddressRange(wddmAllocation->getReservedAddressPtr(), wddmAllocation->getReservedAddressSize(), wddmAllocation->getRootDeviceIndex());
+        }
+        return nullptr;
+    }
     wddmAllocation->setCpuAddress(cpuPtr);
     return wddmAllocation.release();
 }
@@ -585,10 +615,10 @@ GraphicsAllocation *WddmMemoryManager::allocateHugeGraphicsMemory(const Allocati
         GmmRequirements gmmRequirements{};
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
-        auto gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(),
-                           static_cast<char *>(alignedPtr) + gmmId * chunkSize, size, 0u,
-                           CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!uncacheable, productHelper, *gmmHelper->getHardwareInfo()), allocationData.storageInfo, gmmRequirements);
-        wddmAllocation->setGmm(gmm, gmmId);
+        wddmAllocation->setGmm(std::make_unique<Gmm>(gmmHelper,
+                                                     static_cast<char *>(alignedPtr) + gmmId * chunkSize, size, 0u,
+                                                     CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!uncacheable, productHelper, *gmmHelper->getHardwareInfo()), allocationData.storageInfo, gmmRequirements),
+                               gmmId);
         sizeRemaining -= size;
     }
 
@@ -602,9 +632,6 @@ GraphicsAllocation *WddmMemoryManager::allocateHugeGraphicsMemory(const Allocati
         size_t reserveSizeAligned = alignedSize + allocationData.alignment;
         bool ret = getWddm(wddmAllocation->getRootDeviceIndex()).reserveValidAddressRange(reserveSizeAligned, mapPtr);
         if (!ret) {
-            for (auto gmmId = 0u; gmmId < wddmAllocation->getNumGmms(); ++gmmId) {
-                delete wddmAllocation->getGmm(gmmId);
-            }
             freeSystemMemory(wddmAllocation->getDriverAllocatedCpuPtr());
             return nullptr;
         }
@@ -615,9 +642,6 @@ GraphicsAllocation *WddmMemoryManager::allocateHugeGraphicsMemory(const Allocati
     }
 
     if (!createWddmAllocation(wddmAllocation.get(), wddmAllocGpuPtr)) {
-        for (auto gmmId = 0u; gmmId < wddmAllocation->getNumGmms(); ++gmmId) {
-            delete wddmAllocation->getGmm(gmmId);
-        }
         freeSystemMemory(wddmAllocation->getDriverAllocatedCpuPtr());
         return nullptr;
     }
@@ -648,8 +672,6 @@ GraphicsAllocation *WddmMemoryManager::allocateSystemMemoryAndCreateGraphicsAllo
     void *pSysMem = allocateSystemMemory(sizeAligned, newAlignment);
     zeroCpuMemoryIfRequested(allocationData, pSysMem, sizeAligned);
 
-    Gmm *gmm = nullptr;
-
     if (pSysMem == nullptr) {
         return nullptr;
     }
@@ -669,18 +691,15 @@ GraphicsAllocation *WddmMemoryManager::allocateSystemMemoryAndCreateGraphicsAllo
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = allocationData.flags.preferCompressed;
 
-    gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(), pSysMem, sizeAligned, 0u,
-                  CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
-                  allocationData.storageInfo, gmmRequirements);
-
-    wddmAllocation->setDefaultGmm(gmm);
+    wddmAllocation->setDefaultGmm(std::make_unique<Gmm>(gmmHelper, pSysMem, sizeAligned, 0u,
+                                                        CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
+                                                        allocationData.storageInfo, gmmRequirements));
     void *mapPtr = wddmAllocation->getAlignedCpuPtr();
     if (allocationData.type == AllocationType::svmCpu) {
         // add  padding in case mapPtr is not aligned
         size_t reserveSizeAligned = sizeAligned + allocationData.alignment;
         bool ret = getWddm(wddmAllocation->getRootDeviceIndex()).reserveValidAddressRange(reserveSizeAligned, mapPtr);
         if (!ret) {
-            delete gmm;
             freeSystemMemory(pSysMem);
             return nullptr;
         }
@@ -688,9 +707,7 @@ GraphicsAllocation *WddmMemoryManager::allocateSystemMemoryAndCreateGraphicsAllo
         mapPtr = alignUp(mapPtr, newAlignment);
     }
 
-    mapPtr = isLimitedGPU(allocationData.rootDeviceIndex) ? nullptr : mapPtr;
     if (!createWddmAllocation(wddmAllocation.get(), mapPtr)) {
-        delete gmm;
         freeSystemMemory(pSysMem);
         return nullptr;
     }
@@ -704,22 +721,27 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryForNonSvmHostPtr(co
         return allocateHugeGraphicsMemory(allocationData, false);
     }
 
-    auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
-    auto canonizedAddress = gmmHelper->canonize(castToUint64(const_cast<void *>(allocationData.hostPtr)));
-    auto wddmAllocation = std::make_unique<WddmAllocation>(allocationData.rootDeviceIndex,
-                                                           1u, // numGmms
-                                                           allocationData.type, const_cast<void *>(allocationData.hostPtr), canonizedAddress,
-                                                           allocationData.size, nullptr, MemoryPool::system4KBPages,
-                                                           0u, // shareable
-                                                           maxOsContextCount);
-
-    auto alignedPtr = alignDown(allocationData.hostPtr, MemoryConstants::pageSize);
-    auto offsetInPage = ptrDiff(allocationData.hostPtr, alignedPtr);
-    wddmAllocation->setAllocationOffset(offsetInPage);
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex];
     auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
     auto &releaseHelper = rootDeviceEnvironment.getReleaseHelper();
     const auto &hwInfo = *rootDeviceEnvironment.getHardwareInfo();
+
+    auto alignedPtr = alignDown(allocationData.hostPtr, MemoryConstants::pageSize);
+    auto usageType = CacheSettingsHelper::getGmmUsageTypeForUserPtr(allocationData.flags.flushL3, allocationData.hostPtr, allocationData.size, hwInfo, releaseHelper);
+    // Only the first and last page can share a cacheline with memory outside the buffer.
+    // Imported host pointers are mapped once, so only they can afford the extra mappings.
+    const bool mapInnerPagesCached = allocationData.flags.isImportedHostPtr && CacheSettingsHelper::isUncachedType(usageType) && alignedSize > 2 * MemoryConstants::pageSize;
+
+    auto gmmHelper = getGmmHelper(allocationData.rootDeviceIndex);
+    auto canonizedAddress = gmmHelper->canonize(castToUint64(const_cast<void *>(allocationData.hostPtr)));
+    auto wddmAllocation = std::make_unique<WddmAllocation>(allocationData.rootDeviceIndex,
+                                                           mapInnerPagesCached ? 3u : 1u, // numGmms
+                                                           allocationData.type, const_cast<void *>(allocationData.hostPtr), canonizedAddress,
+                                                           allocationData.size, nullptr, MemoryPool::system4KBPages,
+                                                           0u, // shareable
+                                                           maxOsContextCount);
+    wddmAllocation->setAllocationOffset(ptrDiff(allocationData.hostPtr, alignedPtr));
+    wddmAllocation->storageInfo = allocationData.storageInfo;
 
     GmmRequirements gmmRequirements{};
     gmmRequirements.allowLargePages = true;
@@ -728,15 +750,23 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryForNonSvmHostPtr(co
         gmmRequirements.overriderCpuCacheable.enableOverride = true;
         gmmRequirements.overriderCpuCacheable.value = true;
     }
+    auto createGmm = [&](const void *ptr, size_t size, GmmResourceUsageType usage) {
+        return std::make_unique<Gmm>(rootDeviceEnvironment.getGmmHelper(), ptr, size, 0u, usage, allocationData.storageInfo, gmmRequirements);
+    };
 
-    auto gmm = new Gmm(rootDeviceEnvironment.getGmmHelper(), alignedPtr, alignedSize, 0u,
-                       CacheSettingsHelper::getGmmUsageTypeForUserPtr(allocationData.flags.flushL3, allocationData.hostPtr, allocationData.size, hwInfo, releaseHelper), allocationData.storageInfo, gmmRequirements);
-
-    wddmAllocation->setDefaultGmm(gmm);
-    wddmAllocation->storageInfo = allocationData.storageInfo;
+    if (mapInnerPagesCached) {
+        auto innerPtr = ptrOffset(alignedPtr, MemoryConstants::pageSize);
+        auto innerSize = alignedSize - 2 * MemoryConstants::pageSize;
+        auto innerUsageType = CacheSettingsHelper::getGmmUsageTypeForUserPtr(allocationData.flags.flushL3, innerPtr, innerSize, hwInfo, releaseHelper);
+        wddmAllocation->setGmm(createGmm(alignedPtr, MemoryConstants::pageSize, usageType), 0u);
+        wddmAllocation->setGmm(createGmm(innerPtr, innerSize, innerUsageType), 1u);
+        wddmAllocation->setGmm(createGmm(ptrOffset(innerPtr, innerSize), MemoryConstants::pageSize, usageType), 2u);
+        wddmAllocation->storageInfo.multiStorage = true;
+    } else {
+        wddmAllocation->setDefaultGmm(createGmm(alignedPtr, alignedSize, usageType));
+    }
 
     if (!createWddmAllocation(wddmAllocation.get(), nullptr)) {
-        delete gmm;
         return nullptr;
     }
 
@@ -779,21 +809,19 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryWithHostPtr(const A
         gmmRequirements.allowLargePages = true;
         gmmRequirements.preferCompressed = false;
 
-        Gmm *gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(), ptrAligned, sizeAligned, 0u,
-                           CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()), allocationData.storageInfo, gmmRequirements);
-        allocation->setDefaultGmm(gmm);
+        allocation->setDefaultGmm(std::make_unique<Gmm>(gmmHelper, ptrAligned, sizeAligned, 0u,
+                                                        CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()), allocationData.storageInfo, gmmRequirements));
         allocation->storageInfo = allocationData.storageInfo;
         if (createWddmAllocation(allocation, reserve)) {
             return allocation;
         }
-        freeGraphicsMemory(allocation);
+        freeGraphicsMemoryImpl(allocation);
         return nullptr;
     }
     return MemoryManager::allocateGraphicsMemoryWithHostPtr(allocationData);
 }
 
 GraphicsAllocation *WddmMemoryManager::allocate32BitGraphicsMemoryImpl(const AllocationData &allocationData) {
-    Gmm *gmm = nullptr;
     const void *ptrAligned = nullptr;
     size_t sizeAligned = allocationData.size;
     void *pSysMem = nullptr;
@@ -838,13 +866,11 @@ GraphicsAllocation *WddmMemoryManager::allocate32BitGraphicsMemoryImpl(const All
     gmmRequirements.allowLargePages = true;
     gmmRequirements.preferCompressed = false;
 
-    gmm = new Gmm(executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex]->getGmmHelper(), ptrAligned, sizeAligned, 0u,
-                  CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *hwInfo), storageInfo, gmmRequirements);
-    wddmAllocation->setDefaultGmm(gmm);
+    wddmAllocation->setDefaultGmm(std::make_unique<Gmm>(gmmHelper, ptrAligned, sizeAligned, 0u,
+                                                        CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), !!allocationData.flags.uncacheable, productHelper, *hwInfo), storageInfo, gmmRequirements));
     wddmAllocation->storageInfo = storageInfo;
 
     if (!createWddmAllocation(wddmAllocation.get(), nullptr)) {
-        delete gmm;
         freeSystemMemory(pSysMem);
         return nullptr;
     }
@@ -937,11 +963,13 @@ GraphicsAllocation *WddmMemoryManager::createGraphicsAllocationFromSharedHandle(
     // Shared objects are passed without size
     size_t size = allocation->getDefaultGmm()->gmmResourceInfo->getSizeAllocation();
     allocation->setSize(size);
+    this->registerSysMemAlloc(allocation.get());
 
     if (mapPointer == nullptr) {
         if (is32bit) {
             void *ptr = nullptr;
             if (!getWddm(properties.rootDeviceIndex).reserveValidAddressRange(size, ptr)) {
+                freeGraphicsMemoryImpl(allocation.release());
                 return nullptr;
             }
             allocation->setReservedAddressRange(ptr, size);
@@ -950,7 +978,6 @@ GraphicsAllocation *WddmMemoryManager::createGraphicsAllocationFromSharedHandle(
     } else {
         status = mapPhysicalMemoryToGpuVa(allocation.get(), reinterpret_cast<uint64_t>(mapPointer), size, nullptr, static_cast<size_t>(osHandleData.physicalOffset));
     }
-    this->registerSysMemAlloc(allocation.get());
     DEBUG_BREAK_IF(!status);
     if (!status) {
         freeGraphicsMemoryImpl(allocation.release());
@@ -1020,9 +1047,8 @@ GraphicsAllocation *WddmMemoryManager::createImageAllocationFromSection(const Sh
                                                        size, nullptr, MemoryPool::system4KBPages,
                                                        0u, // shareable
                                                        maxOsContextCount);
-    allocation->setDefaultGmm(gmm.release());
+    allocation->setDefaultGmm(std::move(gmm));
     if (!createWddmAllocation(allocation.get(), nullptr)) {
-        delete allocation->getDefaultGmm();
         return nullptr;
     }
 
@@ -1061,6 +1087,9 @@ void WddmMemoryManager::removeAllocationFromHostPtrManager(GraphicsAllocation *g
 
 void *WddmMemoryManager::lockResourceImpl(GraphicsAllocation &graphicsAllocation) {
     auto &wddmAllocation = static_cast<WddmAllocation &>(graphicsAllocation);
+    if (wddmAllocation.getMemoryPool() == MemoryPool::localMemory && wddmAllocation.getNumGmms() > 1 && wddmAllocation.storageInfo.multiStorage) {
+        return nullptr;
+    }
     auto makeResidentPriorToLockRequired = this->peekExecutionEnvironment().rootDeviceEnvironments[wddmAllocation.getRootDeviceIndex()]->getHelper<GfxCoreHelper>().makeResidentBeforeLockNeeded(wddmAllocation.needsMakeResidentBeforeLock());
     if (makeResidentPriorToLockRequired) {
         wddmAllocation.setMakeResidentBeforeLockRequired(true);
@@ -1100,7 +1129,6 @@ void WddmMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation
         return;
     }
     WddmAllocation *input = static_cast<WddmAllocation *>(gfxAllocation);
-    DEBUG_BREAK_IF(!validateAllocation(input));
 
     if (gfxAllocation->isExplicitlyMadeResident()) {
         freeAssociatedResourceImpl(*gfxAllocation);
@@ -1109,45 +1137,39 @@ void WddmMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation
     removeAllocationFromResidencyControllers(*gfxAllocation);
 
     auto &registeredEngines = getRegisteredEngines(gfxAllocation->getRootDeviceIndex());
+    const bool isCreatedFromHostPtrFragments = input->peekSharedHandle() == false &&
+                                               input->getDriverAllocatedCpuPtr() == nullptr &&
+                                               input->getFragmentCount() > 0;
+    const bool hasGpuVirtualAddress = input->getGpuAddress() != 0u && !isCreatedFromHostPtrFragments;
     auto defaultGmm = gfxAllocation->getDefaultGmm();
     auto hwInfo = executionEnvironment.rootDeviceEnvironments[gfxAllocation->getRootDeviceIndex()]->getHardwareInfo();
     auto &productHelper = executionEnvironment.rootDeviceEnvironments[gfxAllocation->getRootDeviceIndex()]->getHelper<ProductHelper>();
-    if (gfxAllocation->isCompressionEnabled() && productHelper.isPageTableManagerSupported(*hwInfo)) {
+    if (hasGpuVirtualAddress && gfxAllocation->isCompressionEnabled() && productHelper.isPageTableManagerSupported(*hwInfo)) {
         for (auto &engine : registeredEngines) {
-            if (engine.commandStreamReceiver->pageTableManager.get()) {
-                std::unique_lock<CommandStreamReceiver::MutexType> lock;
-                if (engine.commandStreamReceiver->isAnyDirectSubmissionEnabled()) {
-                    engine.commandStreamReceiver->stopDirectSubmission(true, true);
-                }
-                [[maybe_unused]] auto status = engine.commandStreamReceiver->pageTableManager->updateAuxTable(input->getGpuAddress(), defaultGmm, false);
-                DEBUG_BREAK_IF(!status);
+            auto pageTableManager = engine.commandStreamReceiver->pageTableManager.get();
+            UNRECOVERABLE_IF(pageTableManager == nullptr);
+            if (engine.commandStreamReceiver->isAnyDirectSubmissionEnabled()) {
+                engine.commandStreamReceiver->stopDirectSubmission(true, true);
             }
+            [[maybe_unused]] auto status = pageTableManager->updateAuxTable(input->getGpuAddress(), defaultGmm, false);
+            DEBUG_BREAK_IF(!status);
         }
     }
-    for (auto handleId = 0u; handleId < gfxAllocation->getNumGmms(); handleId++) {
-        auto gmm = gfxAllocation->getGmm(handleId);
-        if (gmm) {
-            auto gpuAddress = input->getGpuAddress();
-            getWddm(gfxAllocation->getRootDeviceIndex()).freeGmmGpuVirtualAddress(gfxAllocation->getGmm(handleId), gpuAddress, input->getAlignedSize());
-        }
-        delete gmm;
+    if (hasGpuVirtualAddress) {
+        freeGpuVirtualAddressMappings(this->getWddm(gfxAllocation->getRootDeviceIndex()), *input, getMappedGmmCount(*input));
     }
     uint64_t handle = 0;
-    int ret = input->peekInternalHandle(nullptr, handle, nullptr);
-    if (ret == 0) {
-        [[maybe_unused]] auto status = SysCalls::closeHandle(reinterpret_cast<void *>(reinterpret_cast<uintptr_t *>(handle)));
-        DEBUG_BREAK_IF(!status);
+    if (input->peekInternalHandle(nullptr, handle, nullptr) == 0) {
+        closeInternalHandle(handle, 0u, input);
     }
 
-    if (input->peekSharedHandle() == false &&
-        input->getDriverAllocatedCpuPtr() == nullptr &&
-        input->fragmentsStorage.fragmentCount > 0) {
+    if (isCreatedFromHostPtrFragments) {
         cleanGraphicsMemoryCreatedFromHostPtr(gfxAllocation);
     } else {
         if (input->getResourceHandle() != 0) {
             [[maybe_unused]] auto status = tryDeferDeletions(nullptr, 0, input->getResourceHandle(), gfxAllocation->getRootDeviceIndex(), gfxAllocation->getAllocationType());
             DEBUG_BREAK_IF(!status);
-        } else {
+        } else if (input->getDefaultHandle() != 0) {
             [[maybe_unused]] auto status = tryDeferDeletions(input->getHandles().data(), static_cast<uint32_t>(input->getHandles().size()), 0, gfxAllocation->getRootDeviceIndex(), gfxAllocation->getAllocationType());
             DEBUG_BREAK_IF(!status);
         }
@@ -1162,26 +1184,41 @@ void WddmMemoryManager::freeGraphicsMemoryImpl(GraphicsAllocation *gfxAllocation
     }
 
     if (input->isAllocInFrontWindowPool()) {
-        auto heapIndex = selectHeap(input, false, is32bit || executionEnvironment.rootDeviceEnvironments[input->getRootDeviceIndex()]->isFullRangeSvm(), input->isAllocInFrontWindowPool());
+        auto heapIndex = selectHeap(input, false, input->isAllocInFrontWindowPool());
         auto alignedSize = input->getAlignedSize();
         auto gfxPartition = getGfxPartition(input->getRootDeviceIndex());
         gfxPartition->heapFree(heapIndex, input->getGpuAddress(), alignedSize);
     }
 
-    if (gfxAllocation->isAllocatedInLocalMemoryPool()) {
-        DEBUG_BREAK_IF(gfxAllocation->getUnderlyingBufferSize() > localMemAllocsSize[gfxAllocation->getRootDeviceIndex()]);
-        localMemAllocsSize[gfxAllocation->getRootDeviceIndex()] -= gfxAllocation->getUnderlyingBufferSize();
-    } else if (MemoryPool::memoryNull != gfxAllocation->getMemoryPool()) {
-        DEBUG_BREAK_IF(gfxAllocation->getUnderlyingBufferSize() > sysMemAllocsSize);
-        sysMemAllocsSize -= gfxAllocation->getUnderlyingBufferSize();
+    if (input->isMemoryUsageRegistered()) {
+        if (gfxAllocation->isAllocatedInLocalMemoryPool()) {
+            DEBUG_BREAK_IF(gfxAllocation->getUnderlyingBufferSize() > localMemAllocsSize[gfxAllocation->getRootDeviceIndex()]);
+            localMemAllocsSize[gfxAllocation->getRootDeviceIndex()] -= gfxAllocation->getUnderlyingBufferSize();
+        } else if (MemoryPool::memoryNull != gfxAllocation->getMemoryPool()) {
+            DEBUG_BREAK_IF(gfxAllocation->getUnderlyingBufferSize() > sysMemAllocsSize);
+            sysMemAllocsSize -= gfxAllocation->getUnderlyingBufferSize();
+        }
     }
 
     if (input->getSectionView()) {
         [[maybe_unused]] auto unmapStatus = SysCalls::unmapViewOfFile(input->getSectionView());
         DEBUG_BREAK_IF(!unmapStatus);
     }
+    if (input->getSectionHandle()) {
+        SysCalls::closeHandle(input->getSectionHandle());
+    }
 
     delete gfxAllocation;
+}
+
+MemoryManager::AllocationStatus WddmMemoryManager::registerSysMemAlloc(GraphicsAllocation *allocation) {
+    static_cast<WddmAllocation *>(allocation)->setMemoryUsageRegistered();
+    return MemoryManager::registerSysMemAlloc(allocation);
+}
+
+MemoryManager::AllocationStatus WddmMemoryManager::registerLocalMemAlloc(GraphicsAllocation *allocation, uint32_t rootDeviceIndex) {
+    static_cast<WddmAllocation *>(allocation)->setMemoryUsageRegistered();
+    return MemoryManager::registerLocalMemAlloc(allocation, rootDeviceIndex);
 }
 
 void WddmMemoryManager::handleFenceCompletion(GraphicsAllocation *allocation) {
@@ -1197,13 +1234,13 @@ void WddmMemoryManager::handleFenceCompletion(GraphicsAllocation *allocation) {
 }
 
 bool WddmMemoryManager::tryDeferDeletions(const D3DKMT_HANDLE *handles, uint32_t allocationCount, D3DKMT_HANDLE resourceHandle, uint32_t rootDeviceIndex, AllocationType type) {
-    bool status = true;
     if (deferredDeleter) {
-        deferredDeleter->deferDeletion(DeferrableDeletion::create(&getWddm(rootDeviceIndex), handles, allocationCount, resourceHandle, type));
-    } else {
-        status = getWddm(rootDeviceIndex).destroyAllocations(handles, allocationCount, resourceHandle);
+        std::unique_ptr<DeferrableDeletion> deletion(DeferrableDeletion::create(&getWddm(rootDeviceIndex), handles, allocationCount, resourceHandle, type));
+        if (deferredDeleter->deferDeletionIfHasClients(deletion)) {
+            return true;
+        }
     }
-    return status;
+    return getWddm(rootDeviceIndex).destroyAllocations(handles, allocationCount, resourceHandle);
 }
 
 bool WddmMemoryManager::isMemoryBudgetExhausted() const {
@@ -1215,20 +1252,6 @@ bool WddmMemoryManager::isMemoryBudgetExhausted() const {
         }
     }
     return false;
-}
-
-bool WddmMemoryManager::validateAllocation(WddmAllocation *alloc) {
-    if (alloc == nullptr) {
-        return false;
-    }
-    // A physical reservation has no GPU VA of its own; its mappings are separate allocations.
-    if (alloc->isPhysicalMemoryReservation()) {
-        return true;
-    }
-    if (alloc->getGpuAddress() == 0u || (alloc->getDefaultHandle() == 0 && alloc->fragmentsStorage.fragmentCount == 0)) {
-        return false;
-    }
-    return true;
 }
 
 MemoryManager::AllocationStatus WddmMemoryManager::populateOsHandles(OsHandleStorage &handleStorage, uint32_t rootDeviceIndex) {
@@ -1286,7 +1309,7 @@ void WddmMemoryManager::cleanOsHandles(OsHandleStorage &handleStorage, uint32_t 
             if (handle) {
                 handles[allocationCount++] = handle;
             }
-            std::fill(handleStorage.fragmentStorageData[i].residency->resident.begin(), handleStorage.fragmentStorageData[i].residency->resident.end(), false);
+            handleStorage.fragmentStorageData[i].residency->resident = false;
         }
     }
 
@@ -1316,7 +1339,10 @@ GraphicsAllocation *WddmMemoryManager::createGraphicsAllocation(OsHandleStorage 
                                          allocationData.size, nullptr, MemoryPool::system4KBPages,
                                          0u, // shareable
                                          maxOsContextCount);
-    allocation->fragmentsStorage = handleStorage;
+    constexpr bool forceUncached = false;
+    constexpr bool isSystemMemory = true;
+    allocation->setDefaultGmm(gmmHelper->createBufferGmm(allocationData.type, forceUncached, isSystemMemory, allocationData.size));
+    allocation->fragmentsStorage = std::make_unique<OsHandleStorage>(handleStorage);
     return allocation;
 }
 
@@ -1403,25 +1429,62 @@ AddressRange WddmMemoryManager::reserveGpuAddressOnHeap(const uint64_t requiredS
     return AddressRange{gpuVa, reservedSize};
 }
 
+AddressRange WddmMemoryManager::reserveGpuAddressOnRootDevices(const uint64_t requiredStartAddress, size_t size, const RootDeviceIndicesContainer &rootDeviceIndices, RootDeviceIndicesContainer &reservedOnRootDeviceIndices, HeapIndex heap, size_t alignment) {
+    const auto addressRange = this->reserveSameGpuAddressOnRootDevices(requiredStartAddress, size, rootDeviceIndices, reservedOnRootDeviceIndices, heap, alignment);
+    if (addressRange.address != 0u || requiredStartAddress == 0u) {
+        return addressRange;
+    }
+    return this->reserveSameGpuAddressOnRootDevices(0u, size, rootDeviceIndices, reservedOnRootDeviceIndices, HeapIndex::heapStandard64KB, alignment);
+}
+
+AddressRange WddmMemoryManager::reserveSameGpuAddressOnRootDevices(const uint64_t requiredStartAddress, size_t size, const RootDeviceIndicesContainer &rootDeviceIndices, RootDeviceIndicesContainer &reservedOnRootDeviceIndices, HeapIndex heap, size_t alignment) {
+    const auto addressRange = MemoryManager::reserveGpuAddressOnRootDevices(requiredStartAddress, size, rootDeviceIndices, reservedOnRootDeviceIndices, heap, alignment);
+    if (addressRange.address == 0u) {
+        return addressRange;
+    }
+    const auto firstRootDeviceIndex = reservedOnRootDeviceIndices[0];
+    const auto decanonizedAddress = this->getGmmHelper(firstRootDeviceIndex)->decanonize(addressRange.address);
+    for (const auto rootDeviceIndex : rootDeviceIndices) {
+        if (rootDeviceIndex == firstRootDeviceIndex) {
+            continue;
+        }
+        const auto [minimumAddress, maximumAddress] = this->getGpuVaLimitsOfHeap(rootDeviceIndex, heap);
+        D3DGPU_VIRTUAL_ADDRESS reservedAddress = 0u;
+        if (this->getWddm(rootDeviceIndex).reserveGpuVirtualAddress(decanonizedAddress, minimumAddress, maximumAddress, addressRange.size, &reservedAddress) != STATUS_SUCCESS) {
+            this->freeGpuAddressOnRootDevices(addressRange, reservedOnRootDeviceIndices);
+            reservedOnRootDeviceIndices = RootDeviceIndicesContainer{};
+            return AddressRange{0u, 0u};
+        }
+        reservedOnRootDeviceIndices.pushUnique(rootDeviceIndex);
+    }
+    return addressRange;
+}
+
 void WddmMemoryManager::freeGpuAddress(AddressRange addressRange, uint32_t rootDeviceIndex) {
     getWddm(rootDeviceIndex).freeGpuVirtualAddress(addressRange.address, addressRange.size);
 }
 
-AddressRange WddmMemoryManager::reserveCpuAddress(const uint64_t requiredStartAddress, size_t size) {
-    void *ptr = osMemory->osReserveCpuAddressRange(addrToPtr(requiredStartAddress), size, false);
-    return {castToUint64(ptr), size};
-}
-
-void WddmMemoryManager::freeCpuAddress(AddressRange addressRange) {
-    osMemory->osReleaseCpuAddressRange(addrToPtr(addressRange.address), addressRange.size);
+void WddmMemoryManager::destroyAllocationHandles(WddmAllocation &allocation) {
+    if (allocation.isLocked()) {
+        freeAssociatedResourceImpl(allocation);
+        allocation.unlock();
+    }
+    uint64_t ntHandle = 0;
+    if (allocation.peekInternalHandle(nullptr, ntHandle, nullptr) == 0) {
+        closeInternalHandle(ntHandle, 0u, &allocation);
+    }
+    if (!getWddm(allocation.getRootDeviceIndex()).destroyAllocations(allocation.getHandles().data(), allocation.getNumGmms(), allocation.getResourceHandle())) {
+        return;
+    }
+    for (auto handleId = 0u; handleId < allocation.getNumGmms(); handleId++) {
+        allocation.getHandleToModify(handleId) = 0;
+    }
+    allocation.setResourceHandle(0);
 }
 
 bool WddmMemoryManager::mapGpuVaForOneHandleAllocation(WddmAllocation *allocation, const void *preferredGpuVirtualAddress, const MemoryFlags *flags, size_t offset) {
     D3DGPU_VIRTUAL_ADDRESS addressToMap = castToUint64(preferredGpuVirtualAddress);
-    auto heapIndex = selectHeap(allocation, preferredGpuVirtualAddress != nullptr, is32bit || executionEnvironment.rootDeviceEnvironments[allocation->getRootDeviceIndex()]->isFullRangeSvm(), allocation->isAllocInFrontWindowPool());
-    if (!executionEnvironment.rootDeviceEnvironments[allocation->getRootDeviceIndex()]->isFullRangeSvm() && !is32bit) {
-        addressToMap = 0u;
-    }
+    auto heapIndex = selectHeap(allocation, preferredGpuVirtualAddress != nullptr, allocation->isAllocInFrontWindowPool());
     if (allocation->getReservedGpuVirtualAddress()) {
         addressToMap = allocation->getReservedGpuVirtualAddress();
     }
@@ -1460,7 +1523,7 @@ bool WddmMemoryManager::mapGpuVaForOneHandleAllocation(WddmAllocation *allocatio
         }
         // A physical allocation outlives a failed map and keeps owning its handles, also those its mappings share.
         if (!allocation->isPhysicalMemoryReservation() && !allocation->isMappedPhysicalMemoryReservation()) {
-            getWddm(allocation->getRootDeviceIndex()).destroyAllocations(&allocation->getHandles()[0], allocation->getNumGmms(), allocation->getResourceHandle());
+            destroyAllocationHandles(*allocation);
         }
         return false;
     }
@@ -1482,16 +1545,22 @@ bool WddmMemoryManager::mapMultiHandleAllocationWithRetry(WddmAllocation *alloca
 
     auto alignedSize = allocation->getAlignedSize();
     uint64_t addressToMap = 0;
-    HeapIndex heapIndex = preferredGpuVirtualAddress ? HeapIndex::heapSvm : HeapIndex::heapStandard64KB;
+    HeapIndex heapIndex = HeapIndex::heapSvm;
 
     if (preferredGpuVirtualAddress) {
         addressToMap = castToUint64(preferredGpuVirtualAddress);
         allocation->getGpuAddressToModify() = addressToMap;
     } else {
+        heapIndex = allocation->getMemoryPool() == MemoryPool::system4KBPages ? HeapIndex::heapStandard : HeapIndex::heapStandard64KB;
         allocation->setReservedSizeForGpuVirtualAddress(alignUp(alignedSize, MemoryConstants::pageSize64k));
         auto status = wddm.reserveGpuVirtualAddress(0ull, gfxPartition->getHeapMinimalAddress(heapIndex), gfxPartition->getHeapLimit(heapIndex),
                                                     allocation->getReservedSizeForGpuVirtualAddress(), &allocation->getReservedGpuVirtualAddressToModify());
-        UNRECOVERABLE_IF(status != STATUS_SUCCESS);
+        if (status != STATUS_SUCCESS) {
+            if (!allocation->isPhysicalMemoryReservation() && !allocation->isMappedPhysicalMemoryReservation()) {
+                destroyAllocationHandles(*allocation);
+            }
+            return false;
+        }
         auto gmmHelper = getGmmHelper(allocation->getRootDeviceIndex());
         allocation->getGpuAddressToModify() = gmmHelper->canonize(allocation->getReservedGpuVirtualAddress());
         addressToMap = allocation->getReservedGpuVirtualAddress();
@@ -1508,13 +1577,15 @@ bool WddmMemoryManager::mapMultiHandleAllocationWithRetry(WddmAllocation *alloca
                                                gfxPartition->getHeapMinimalAddress(heapIndex), gfxPartition->getHeapLimit(heapIndex), addressToMap, gpuAddress, allocation->getAllocationType(), flags, 0u);
         }
         if (!status) {
+            const bool handlesSharedWithPhysicalAllocation = allocation->isPhysicalMemoryReservation() || allocation->isMappedPhysicalMemoryReservation();
+            if (!handlesSharedWithPhysicalAllocation) {
+                freeGpuVirtualAddressMappings(wddm, *allocation, currentHandle);
+            }
             if (allocation->getReservedGpuVirtualAddress()) {
                 wddm.freeGpuVirtualAddress(allocation->getReservedGpuVirtualAddressToModify(), allocation->getReservedSizeForGpuVirtualAddress());
             }
-            if (!allocation->isPhysicalMemoryReservation() && !allocation->isMappedPhysicalMemoryReservation()) {
-                wddm.destroyAllocations(&allocation->getHandles()[0], allocation->getNumGmms(), allocation->getResourceHandle());
-            } else if (allocation->isMappedPhysicalMemoryReservation() && currentHandle > 0u) {
-                restoreGpuVirtualAddressReservation(wddm, castToUint64(preferredGpuVirtualAddress), allocation->getUnderlyingBufferSize(), allocation->getRootDeviceIndex());
+            if (!handlesSharedWithPhysicalAllocation) {
+                destroyAllocationHandles(*allocation);
             }
             return false;
         }
@@ -1706,13 +1777,13 @@ void createColouredGmms(GmmHelper *gmmHelper, WddmAllocation &allocation, const 
         remainingSize -= currentSize;
         StorageInfo limitedStorageInfo = storageInfo;
         limitedStorageInfo.memoryBanks &= static_cast<uint32_t>(1u << handleId);
-        auto gmm = new Gmm(gmmHelper,
-                           nullptr,
-                           currentSize,
-                           0u,
-                           CacheSettingsHelper::getGmmUsageType(allocation.getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()),
-                           limitedStorageInfo, gmmRequirements);
-        allocation.setGmm(gmm, handleId);
+        allocation.setGmm(std::make_unique<Gmm>(gmmHelper,
+                                                nullptr,
+                                                currentSize,
+                                                0u,
+                                                CacheSettingsHelper::getGmmUsageType(allocation.getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()),
+                                                limitedStorageInfo, gmmRequirements),
+                          handleId);
     }
 }
 
@@ -1727,9 +1798,9 @@ void fillGmmsInAllocation(GmmHelper *gmmHelper, WddmAllocation *allocation, cons
         StorageInfo limitedStorageInfo = storageInfo;
         limitedStorageInfo.memoryBanks &= static_cast<uint32_t>(1u << handleId);
         limitedStorageInfo.pageTablesVisibility &= static_cast<uint32_t>(1u << handleId);
-        auto gmm = new Gmm(gmmHelper, nullptr, allocation->getAlignedSize(), 0u,
-                           CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), limitedStorageInfo, gmmRequirements);
-        allocation->setGmm(gmm, handleId);
+        allocation->setGmm(std::make_unique<Gmm>(gmmHelper, nullptr, allocation->getAlignedSize(), 0u,
+                                                 CacheSettingsHelper::getGmmUsageType(allocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), limitedStorageInfo, gmmRequirements),
+                           handleId);
     }
 }
 
@@ -1743,9 +1814,9 @@ void splitGmmsInAllocation(GmmHelper *gmmHelper, WddmAllocation *wddmAllocation,
 
     for (auto gmmId = 0u; gmmId < wddmAllocation->getNumGmms(); ++gmmId) {
         auto size = sizeRemaining > chunkSize ? chunkSize : sizeRemaining;
-        auto gmm = new Gmm(gmmHelper, nullptr, size, alignment,
-                           CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), storageInfo, gmmRequirements);
-        wddmAllocation->setGmm(gmm, gmmId);
+        wddmAllocation->setGmm(std::make_unique<Gmm>(gmmHelper, nullptr, size, alignment,
+                                                     CacheSettingsHelper::getGmmUsageType(wddmAllocation->getAllocationType(), false, productHelper, *gmmHelper->getHardwareInfo()), storageInfo, gmmRequirements),
+                               gmmId);
         sizeRemaining -= size;
     }
     storageInfo.multiStorage = true;
@@ -1799,7 +1870,7 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalLocalDeviceMemory(const A
         if (numGmms > 1) {
             splitGmmsInAllocation(gmmHelper, wddmAllocation.get(), alignment, chunkSize, const_cast<StorageInfo &>(allocationData.storageInfo), allocationData.flags.preferCompressed);
         } else {
-            wddmAllocation->setDefaultGmm(gmm.release());
+            wddmAllocation->setDefaultGmm(std::move(gmm));
         }
     } else if (allocationData.storageInfo.multiStorage) {
         createColouredGmms(gmmHelper, *wddmAllocation, allocationData.storageInfo, allocationData.flags.preferCompressed);
@@ -1807,15 +1878,11 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalLocalDeviceMemory(const A
         fillGmmsInAllocation(gmmHelper, wddmAllocation.get(), allocationData.storageInfo, allocationData.flags.preferCompressed);
     }
     wddmAllocation->storageInfo = allocationData.storageInfo;
-    wddmAllocation->setFlushL3Required(allocationData.flags.flushL3);
     wddmAllocation->setMakeResidentBeforeLockRequired(true);
 
     auto &wddm = getWddm(allocationData.rootDeviceIndex);
 
     if (!createPhysicalAllocation(wddmAllocation.get())) {
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete wddmAllocation->getGmm(handleId);
-        }
         status = AllocationStatus::Error;
         return nullptr;
     }
@@ -1823,7 +1890,7 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalLocalDeviceMemory(const A
     auto handles = wddmAllocation->getHandles();
 
     if (!wddm.setAllocationPriority(handles.data(), static_cast<UINT>(handles.size()), getPriorityForAllocation(allocationData.type))) {
-        freeGraphicsMemory(wddmAllocation.release());
+        freeGraphicsMemoryImpl(wddmAllocation.release());
         status = AllocationStatus::Error;
         return nullptr;
     }
@@ -1832,9 +1899,7 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalLocalDeviceMemory(const A
     return wddmAllocation.release();
 }
 
-GraphicsAllocation *WddmMemoryManager::allocatePhysicalHostMemory(const AllocationData &allocationData, AllocationStatus &status) {
-    status = AllocationStatus::Error;
-
+std::unique_ptr<WddmAllocation> WddmMemoryManager::createPhysicalHostAllocation(const AllocationData &allocationData, void *systemMemory) {
     auto &rootDeviceEnvironment = *executionEnvironment.rootDeviceEnvironments[allocationData.rootDeviceIndex];
     auto &productHelper = rootDeviceEnvironment.getHelper<ProductHelper>();
     auto gmmHelper = rootDeviceEnvironment.getGmmHelper();
@@ -1846,30 +1911,20 @@ GraphicsAllocation *WddmMemoryManager::allocatePhysicalHostMemory(const Allocati
     StorageInfo storageInfo{};
     storageInfo.isLockable = true;
 
-    auto gmm = std::make_unique<Gmm>(gmmHelper, nullptr, allocationData.size, allocationData.alignment,
+    auto gmm = std::make_unique<Gmm>(gmmHelper, systemMemory, allocationData.size, allocationData.alignment,
                                      CacheSettingsHelper::getGmmUsageType(allocationData.type, !!allocationData.flags.uncacheable, productHelper, *gmmHelper->getHardwareInfo()),
                                      storageInfo, gmmRequirements);
 
     auto allocation = std::make_unique<WddmAllocation>(allocationData.rootDeviceIndex, 1u, allocationData.type,
-                                                       nullptr, 0, allocationData.size, nullptr,
+                                                       systemMemory, 0, allocationData.size, nullptr,
                                                        MemoryPool::system64KBPages, 0u, maxOsContextCount);
-    allocation->setDefaultGmm(gmm.get());
+    allocation->setDefaultGmm(std::move(gmm));
     allocation->storageInfo = storageInfo;
 
     if (!createPhysicalAllocation(allocation.get())) {
         return nullptr;
     }
-
-    auto cpuPtr = lockResource(allocation.get());
-    if (!cpuPtr) {
-        getWddm(allocationData.rootDeviceIndex).destroyAllocations(&allocation->getHandles()[0], 1u, allocation->getResourceHandle());
-        return nullptr;
-    }
-
-    allocation->setCpuAddress(cpuPtr);
-    gmm.release();
-    status = AllocationStatus::Success;
-    return allocation.release();
+    return allocation;
 }
 
 GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const AllocationData &allocationData, AllocationStatus &status) {
@@ -1924,7 +1979,8 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
         }
     }
 
-    const auto chunkSize = alignDown(getHugeGfxMemoryChunkSize(GfxMemoryAllocationMethod::allocateByKmd, true), alignment);
+    const bool useLocalMemoryChunkSize = !allocationData.storageInfo.isLockable;
+    const auto chunkSize = alignDown(getHugeGfxMemoryChunkSize(GfxMemoryAllocationMethod::allocateByKmd, useLocalMemoryChunkSize), alignment);
     const size_t numGmms = isSplitAllowed ? static_cast<size_t>((static_cast<uint64_t>(sizeAligned) + chunkSize - 1) / chunkSize) : 1;
 
     auto wddmAllocation = std::make_unique<WddmAllocation>(allocationData.rootDeviceIndex, singleBankAllocation ? numGmms : numBanks,
@@ -1934,7 +1990,7 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
         if (numGmms > 1) {
             splitGmmsInAllocation(gmmHelper, wddmAllocation.get(), alignment, chunkSize, const_cast<StorageInfo &>(allocationData.storageInfo), allocationData.flags.preferCompressed);
         } else {
-            wddmAllocation->setDefaultGmm(gmm.release());
+            wddmAllocation->setDefaultGmm(std::move(gmm));
         }
     } else if (allocationData.storageInfo.multiStorage) {
         createColouredGmms(gmmHelper, *wddmAllocation, allocationData.storageInfo, allocationData.flags.preferCompressed);
@@ -1942,7 +1998,6 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
         fillGmmsInAllocation(gmmHelper, wddmAllocation.get(), allocationData.storageInfo, allocationData.flags.preferCompressed);
     }
     wddmAllocation->storageInfo = allocationData.storageInfo;
-    wddmAllocation->setFlushL3Required(allocationData.flags.flushL3);
     wddmAllocation->setMakeResidentBeforeLockRequired(true);
     if (heapAssigners[allocationData.rootDeviceIndex]->use32BitHeap(allocationData.type)) {
         wddmAllocation->setAllocInFrontWindowPool(allocationData.flags.use32BitFrontWindow);
@@ -1957,18 +2012,12 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
 
     if (!heapAssigners[allocationData.rootDeviceIndex]->use32BitHeap(allocationData.type)) {
         if (!adjustGpuPtrToHostAddressSpace(*wddmAllocation.get(), requiredGpuVa)) {
-            for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-                delete wddmAllocation->getGmm(handleId);
-            }
             status = AllocationStatus::Error;
             return nullptr;
         }
     }
 
     if (!createWddmAllocation(wddmAllocation.get(), requiredGpuVa)) {
-        for (auto handleId = 0u; handleId < allocationData.storageInfo.getNumBanks(); handleId++) {
-            delete wddmAllocation->getGmm(handleId);
-        }
         status = AllocationStatus::Error;
         return nullptr;
     }
@@ -1976,7 +2025,7 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
     auto handles = wddmAllocation->getHandles();
 
     if (!wddm.setAllocationPriority(handles.data(), static_cast<UINT>(handles.size()), getPriorityForAllocation(allocationData.type))) {
-        freeGraphicsMemory(wddmAllocation.release());
+        freeGraphicsMemoryImpl(wddmAllocation.release());
         status = AllocationStatus::Error;
         return nullptr;
     }
@@ -1989,7 +2038,7 @@ GraphicsAllocation *WddmMemoryManager::allocateGraphicsMemoryInDevicePool(const 
 }
 
 bool WddmMemoryManager::mapGpuVirtualAddress(WddmAllocation *allocation, const void *requiredPtr, const MemoryFlags *flags, size_t offset) {
-    if (allocation->getNumGmms() > 1 && allocation->storageInfo.multiStorage) {
+    if (isMappedPerHandle(*allocation)) {
         // The multi-handle path spreads the allocation across several GMMs/chunks and has
         // no per-handle offset, so a non-zero offset cannot be honored here. Reject it
         // explicitly rather than silently mapping the whole allocation at offset 0.
@@ -2040,22 +2089,19 @@ bool WddmMemoryManager::isStatelessAccessRequired(AllocationType type) {
 template <bool is32Bit>
 bool WddmMemoryManager::adjustGpuPtrToHostAddressSpace(WddmAllocation &wddmAllocation, void *&requiredGpuVa) {
     if constexpr (is32Bit) {
-        auto rootDeviceIndex = wddmAllocation.getRootDeviceIndex();
-        if (executionEnvironment.rootDeviceEnvironments[rootDeviceIndex]->isFullRangeSvm()) {
-            if (isStatelessAccessRequired(wddmAllocation.getAllocationType())) {
-                size_t reserveSizeAligned = wddmAllocation.getUnderlyingBufferSize();
-                auto isLocalMemory = wddmAllocation.getMemoryPool() == MemoryPool::localMemory;
-                if (isLocalMemory) {
-                    // add 2MB padding to make sure there are no overlaps between system and local memory
-                    reserveSizeAligned += 2 * MemoryConstants::megaByte;
-                }
-                auto &wddm = getWddm(rootDeviceIndex);
-                if (!wddm.reserveValidAddressRange(reserveSizeAligned, requiredGpuVa)) {
-                    return false;
-                }
-                wddmAllocation.setReservedAddressRange(requiredGpuVa, reserveSizeAligned);
-                requiredGpuVa = isLocalMemory ? alignUp(requiredGpuVa, 2 * MemoryConstants::megaByte) : requiredGpuVa;
+        if (isStatelessAccessRequired(wddmAllocation.getAllocationType())) {
+            size_t reserveSizeAligned = wddmAllocation.getUnderlyingBufferSize();
+            auto isLocalMemory = wddmAllocation.getMemoryPool() == MemoryPool::localMemory;
+            if (isLocalMemory) {
+                // add 2MB padding to make sure there are no overlaps between system and local memory
+                reserveSizeAligned += 2 * MemoryConstants::megaByte;
             }
+            auto &wddm = getWddm(wddmAllocation.getRootDeviceIndex());
+            if (!wddm.reserveValidAddressRange(reserveSizeAligned, requiredGpuVa)) {
+                return false;
+            }
+            wddmAllocation.setReservedAddressRange(requiredGpuVa, reserveSizeAligned);
+            requiredGpuVa = isLocalMemory ? alignUp(requiredGpuVa, 2 * MemoryConstants::megaByte) : requiredGpuVa;
         }
     }
     return true;

@@ -168,13 +168,13 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     ExecutionEnvironment *getExecutionEnvironment() const { return executionEnvironment; }
     const RootDeviceEnvironment &getRootDeviceEnvironment() const;
     RootDeviceEnvironment &getRootDeviceEnvironmentRef() const;
-    bool isFullRangeSvm() const;
     static bool isBlitSplitEnabled();
     static bool isInitDeviceWithFirstSubmissionEnabled(CommandStreamReceiverType csrType);
     static std::vector<DeviceVector> groupDevices(DeviceVector devices);
     bool isBcsSplitSupported();
     bool isInitDeviceWithFirstSubmissionSupported(CommandStreamReceiverType csrType);
     bool areSharedSystemAllocationsAllowed() const;
+    static bool areSharedSystemAllocationsAllowed(const HardwareInfo &hwInfo);
     template <typename SpecializedDeviceT>
     void setSpecializedDevice(SpecializedDeviceT *specializedDevice) {
         this->specializedDevice = reinterpret_cast<uintptr_t>(specializedDevice);
@@ -184,7 +184,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
         return reinterpret_cast<SpecializedDeviceT *>(specializedDevice);
     }
     MOCKABLE_VIRTUAL CompilerInterface *getCompilerInterface() const;
-    MOCKABLE_VIRTUAL SipExternalLib *getSipExternalLibInterface() const;
+    SipExternalLib *getSipExternalLibInterface() const;
     BuiltIns *getBuiltIns() const;
     void allocateSyncBufferHandler();
 
@@ -214,7 +214,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     void allocateRTDispatchGlobals(uint32_t maxBvhLevels);
 
     MOCKABLE_VIRTUAL uint64_t getGlobalMemorySize(uint32_t deviceBitfield) const;
-    uint64_t getUsableMemorySize() const;
+    uint64_t getUsableMemorySize(uint64_t recycledMemorySize) const;
     const std::vector<SubDevice *> &getSubDevices() const { return subdevices; }
     bool getUuid(std::array<uint8_t, CommonConstants::uuidSize> &uuid);
     void generateUuid(std::array<uint8_t, CommonConstants::uuidSize> &uuid);
@@ -237,6 +237,9 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     }
     TimestampPoolAllocator &getDeviceTimestampPoolAllocator() {
         return deviceTimestampPoolAllocator;
+    }
+    TimestampViewPoolAllocator &getDeviceTimestampViewPoolAllocator() {
+        return deviceTimestampViewPoolAllocator;
     }
     GlobalSurfacePoolAllocator &getGlobalSurfacePoolAllocator() {
         return globalSurfacePoolAllocator;
@@ -261,9 +264,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     MOCKABLE_VIRTUAL void pollForCompletion();
     bool isAnyDirectSubmissionEnabled() const;
     bool isAnyDirectSubmissionLightEnabled() const;
-    bool isStateSipRequired() const {
-        return (getPreemptionMode() == PreemptionMode::MidThread || getDebugger() != nullptr) && getCompilerInterface();
-    }
+    bool isStateSipRequired() const;
 
     MOCKABLE_VIRTUAL EngineControl *getSecondaryEngineCsr(EngineTypeUsage engineTypeUsage, std::optional<uint32_t> hwPriority);
     EngineControl *getSecondaryEngineCsrWithoutSharedContextPriorityOverride(EngineTypeUsage engineTypeUsage, std::optional<uint32_t> hwPriority);
@@ -280,6 +281,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     void stopDirectSubmissionForCopyEngine();
 
     bool shouldLimitAllocationsReuse() const;
+    bool shouldLimitAllocationsReuse(size_t additionalSize) const;
 
     uint32_t getMicrosecondResolution() const {
         return microsecondResolution;
@@ -343,6 +345,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     template <typename T>
     static T *createDeviceInternals(T *device) {
         if (false == device->createDeviceImpl()) {
+            device->releaseDebuggerOfRootDevice();
             delete device;
             return nullptr;
         }
@@ -350,6 +353,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     }
 
     MOCKABLE_VIRTUAL bool createDeviceImpl();
+    void releaseDebuggerOfRootDevice();
     bool initDeviceWithEngines();
     bool initializeCommonResources();
     bool initDeviceFully();
@@ -359,7 +363,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     void addEngineToEngineGroup(EngineControl &engine);
     MOCKABLE_VIRTUAL bool createEngine(EngineTypeUsage engineTypeUsage);
     MOCKABLE_VIRTUAL bool initializeEngines();
-    MOCKABLE_VIRTUAL bool createSecondaryEngine(CommandStreamReceiver *primaryCsr, EngineTypeUsage engineTypeUsage);
+    MOCKABLE_VIRTUAL bool createSecondaryEngine(CommandStreamReceiver *primaryCsr, EngineTypeUsage engineTypeUsage, SecondaryContexts &secondaryEnginesForType);
 
     MOCKABLE_VIRTUAL std::unique_ptr<CommandStreamReceiver> createCommandStreamReceiver() const;
     MOCKABLE_VIRTUAL SubDevice *createSubDevice(uint32_t subDeviceIndex);
@@ -373,6 +377,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     bool genericSubDevicesAllowed();
     void finalizeRayTracing();
     bool createSecondaryContexts(const EngineControl &primaryEngine, SecondaryContexts &secondaryEnginesForType, uint32_t contextCount, uint32_t highPriorityContextCount);
+    bool createLowPrioritySecondaryContexts(const EngineControl &primaryEngine);
     MOCKABLE_VIRTUAL bool initializeSecondaryEngine(const EngineControl &engineControl);
     bool isInternalEngineFromSecondaryContextEnabled() const;
     EngineControl *tryGetInternalSecondaryEngine(aub_stream::EngineType engineType);
@@ -386,6 +391,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     EnginesT allEngines;
 
     std::unordered_map<aub_stream::EngineType, SecondaryContexts> secondaryEngines;
+    std::unordered_map<aub_stream::EngineType, SecondaryContexts> lowPrioritySecondaryEngines;
     CsrContainer secondaryCsrs;
 
     EngineGroupsT regularEngineGroups;
@@ -422,6 +428,7 @@ class Device : public ReferenceTrackedObject<Device>, NEO::NonCopyableAndNonMova
     ConstantSurfacePoolAllocator constantSurfacePoolAllocator;
     CommandBufferPoolAllocator commandBufferPoolAllocator;
     SemaphorePoolAllocator semaphorePoolAllocator;
+    TimestampViewPoolAllocator deviceTimestampViewPoolAllocator;
     std::unique_ptr<UsmMemAllocPoolsFacade> deviceUsmMemAllocPoolFacade;
     std::unique_ptr<UsmMemAllocPool> usmConstantSurfaceAllocPool;
     std::unique_ptr<UsmMemAllocPool> usmGlobalSurfaceAllocPool;
